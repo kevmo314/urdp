@@ -72,7 +72,8 @@ static void coded_padding(AVCodecContext *c, int *right, int *bottom) {
 
 static AVFrame *alloc_frame(AVCodecContext *c, int *err) {
 	AVFrame *f = av_frame_alloc();
-	f->format = c->pix_fmt;
+	if (!f) { *err = AVERROR(ENOMEM); return NULL; }
+	f->format = AV_PIX_FMT_NV12;
 	f->width = c->width;
 	f->height = c->height;
 	if ((*err = av_frame_get_buffer(f, 64)) < 0) { av_frame_free(&f); return NULL; }
@@ -200,8 +201,7 @@ type libavEncoder struct {
 	buf   []byte
 	// verified is set once enough frames have come out synchronously.
 	verified int
-	// gpu: the encoder takes frames in GPU memory (see libav_windows.go):
-	// hw is the frame handed to it, bgra stages CPU frames for upload.
+	// GPU encoders submit hw. On Windows bgra stages CPU frames for upload.
 	gpu    bool
 	device any
 	// blocking: receive_packet waits in the driver, so poll without sleeping.
@@ -292,10 +292,9 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 			return nil, err
 		}
 		e.ctx = ctx
-		e.nv12 = NV12{Width: w, Height: h}
-		if e.frame = C.alloc_frame(ctx, &cerr); e.frame == nil {
+		if err := e.allocCPU(); err != nil {
 			C.avcodec_free_context(&e.ctx)
-			return nil, averr("frame", cerr)
+			return nil, err
 		}
 	}
 	e.pkt = C.av_packet_alloc()
@@ -324,21 +323,44 @@ func (e *libavEncoder) Encode(f *capture.Frame, ptsMs int64, keyframe bool) ([]b
 	if f.Pix == nil {
 		return nil, false, errors.New("libav: frame has no CPU pixels")
 	}
+	if err := e.convertCPU(f); err != nil {
+		return nil, false, err
+	}
+	if err := e.submit(e.frame, ptsMs, keyframe); err != nil {
+		return nil, false, err
+	}
+	return e.receive()
+}
+
+func (e *libavEncoder) allocCPU() error {
+	var err C.int
+	if e.frame = C.alloc_frame(e.ctx, &err); e.frame == nil {
+		return averr("frame", err)
+	}
+	e.nv12 = NV12{Width: e.w, Height: e.h}
+	return nil
+}
+
+func (e *libavEncoder) convertCPU(f *capture.Frame) error {
 	// Convert straight into the encoder frame. If the codec retained a
 	// reference, make_writable copies the previous pixels to a new buffer,
 	// preserving untouched regions. Refresh both views and strides afterward.
 	if r := C.av_frame_make_writable(e.frame); r < 0 {
-		return nil, false, averr("frame", r)
+		return averr("frame", r)
 	}
 	p := &e.nv12
 	p.YStride, p.UVStride = int(e.frame.linesize[0]), int(e.frame.linesize[1])
 	p.Y = unsafe.Slice((*byte)(unsafe.Pointer(e.frame.data[0])), p.YStride*e.h)
 	p.UV = unsafe.Slice((*byte)(unsafe.Pointer(e.frame.data[1])), p.UVStride*e.h/2)
 	p.Convert(f)
-	if r := C.send(e.ctx, e.frame, C.int64_t(ptsMs), cbool(keyframe)); r < 0 {
-		return nil, false, averr("send frame", r)
+	return nil
+}
+
+func (e *libavEncoder) submit(frame *C.AVFrame, ptsMs int64, keyframe bool) error {
+	if r := C.send(e.ctx, frame, C.int64_t(ptsMs), cbool(keyframe)); r < 0 {
+		return averr("send frame", r)
 	}
-	return e.receive()
+	return nil
 }
 
 // receive waits for the packet of the frame just sent.

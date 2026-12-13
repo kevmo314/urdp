@@ -15,6 +15,8 @@ package encoder
 
 /*
 #cgo CFLAGS: -O2
+#cgo vadri3 CFLAGS: -DURDP_VADRI3
+#cgo vadri3 pkg-config: xcb-dri3 xcb
 #cgo LDFLAGS: -ldl
 #include <dlfcn.h>
 #include <errno.h>
@@ -129,6 +131,9 @@ typedef struct {
 	VAConfigID cfg;
 	VAContextID ctx;
 	VASurfaceID input, recon[2];
+	VASurfaceID rgb;
+	VAConfigID vpp_cfg;
+	VAContextID vpp;
 	VABufferID coded;
 	int w, h, cw, ch; // visible and coded sizes
 	int fps, kbps, rc_mode, packed, lowpower;
@@ -144,6 +149,15 @@ typedef struct {
 
 #define CHECK(call, what) do { VAStatus s_ = (call); if (s_ != VA_STATUS_SUCCESS) { \
 	snprintf(e->err, sizeof e->err, "%s: %s", what, va.ErrorStr(s_)); return -1; } } while (0)
+
+#ifdef URDP_VADRI3
+enum { have_dri3 = 1 };
+#include "vadri3_linux.h"
+#else
+enum { have_dri3 = 0 };
+static int open_vpp(vaenc *e, uint32_t pix) { return -1; }
+static int convert_vpp(vaenc *e) { return -1; }
+#endif
 
 static int has_entrypoint(VADisplay dpy, VAProfile p, VAEntrypoint want) {
 	int n = va.MaxNumEntrypoints(dpy), got = 0;
@@ -168,6 +182,9 @@ static int open_display(vaenc *e, const char *dev) {
 
 static void vaenc_close(vaenc *e) {
 	if (e->dpy) {
+		if (e->vpp != VA_INVALID_ID) va.DestroyContext(e->dpy, e->vpp);
+		if (e->vpp_cfg != VA_INVALID_ID) va.DestroyConfig(e->dpy, e->vpp_cfg);
+		if (e->rgb != VA_INVALID_SURFACE) va.DestroySurfaces(e->dpy, &e->rgb, 1);
 		if (e->derived == 2) va.DestroyImage(e->dpy, e->img.image_id);
 		if (e->coded != VA_INVALID_ID) va.DestroyBuffer(e->dpy, e->coded);
 		if (e->ctx != VA_INVALID_ID) va.DestroyContext(e->dpy, e->ctx);
@@ -263,6 +280,7 @@ static vaenc *vaenc_open(int codec, const char *dev, int w, int h, int fps, int 
 	vaenc *e = calloc(1, sizeof *e);
 	e->fd = -1;
 	e->cfg = e->ctx = e->coded = VA_INVALID_ID;
+	e->vpp = e->vpp_cfg = e->rgb = VA_INVALID_ID;
 	e->input = e->recon[0] = e->recon[1] = VA_INVALID_SURFACE;
 	e->codec = codec; e->w = w; e->h = h; e->fps = fps; e->kbps = kbps;
 	const char *lerr = va_load();
@@ -822,14 +840,16 @@ func vaapiDevice() (string, error) {
 }
 
 type vaapiEncoder struct {
-	e      *C.vaenc
-	codec  Codec
-	pic    *NV12
-	w, h   int
-	keyint int64
-	frames int64
-	lastKF int64
-	buf    []byte
+	pixmap     uint64
+	disableGPU func()
+	e          *C.vaenc
+	codec      Codec
+	pic        *NV12
+	w, h       int
+	keyint     int64
+	frames     int64
+	lastKF     int64
+	buf        []byte
 }
 
 func newVAAPI(c Codec, w, h int, o Options) (*vaapiEncoder, error) {
@@ -853,8 +873,25 @@ func newVAAPI(c Codec, w, h int, o Options) (*vaapiEncoder, error) {
 		return nil, fmt.Errorf("vaapi %s: %s", dev, C.GoString(&cerr[0]))
 	}
 	log.Printf("encoder: VA-API %s on %s (%s)", c, dev, C.GoString(C.vaenc_info(e)))
-	return &vaapiEncoder{e: e, codec: c, pic: NewNV12(w, h), w: w, h: h, keyint: int64(o.FPS * o.KeyintSeconds)}, nil
+	enc := &vaapiEncoder{e: e, codec: c, pic: NewNV12(w, h), w: w, h: h, keyint: int64(o.FPS * o.KeyintSeconds)}
+	if d, ok := o.GPUDevice.(capture.X11Desktop); C.have_dri3 != 0 && ok && d.Width == w && d.Height == h {
+		enc.enableGPU(d.Pixmap(), d.Disable)
+	}
+	return enc, nil
 }
+
+func (e *vaapiEncoder) enableGPU(pix uint64, disable func()) {
+	if pix == 0 {
+		return
+	}
+	if C.open_vpp(e.e, C.uint32_t(pix)) < 0 {
+		log.Printf("encoder: %s, using CPU frames", C.GoString(&e.e.err[0]))
+		return
+	}
+	e.pixmap, e.disableGPU = pix, disable
+}
+
+func (e *vaapiEncoder) AcceptsGPUFrames() bool { return e.pixmap != 0 }
 
 func (e *vaapiEncoder) Codec() Codec     { return e.codec }
 func (e *vaapiEncoder) Size() (int, int) { return e.w, e.h }
@@ -871,10 +908,24 @@ func (e *vaapiEncoder) Encode(f *capture.Frame, _ int64, keyframe bool) ([]byte,
 	if f.Width < e.w || f.Height < e.h {
 		return nil, false, errors.New("encoder: frame smaller than encoder")
 	}
-	e.pic.Convert(f)
-	if C.vaenc_upload(e.e, (*C.uint8_t)(unsafe.Pointer(&e.pic.Y[0])), C.int(e.pic.YStride),
-		(*C.uint8_t)(unsafe.Pointer(&e.pic.UV[0])), C.int(e.pic.UVStride)) < 0 {
-		return nil, false, fmt.Errorf("vaapi: %s", C.GoString(&e.e.err[0]))
+	if f.GPU != nil && e.pixmap != 0 {
+		if f.GPU != e.pixmap {
+			return nil, false, fmt.Errorf("%w: X11 pixmap changed", ErrReopen)
+		}
+		if C.convert_vpp(e.e) < 0 {
+			e.disableGPU()
+			return nil, false, fmt.Errorf("%w: %s", ErrReopen, C.GoString(&e.e.err[0]))
+		}
+		e.pic.primed = false
+	} else {
+		if f.Pix == nil {
+			return nil, false, errors.New("vaapi: missing CPU pixels")
+		}
+		e.pic.Convert(f)
+		if C.vaenc_upload(e.e, (*C.uint8_t)(unsafe.Pointer(&e.pic.Y[0])), C.int(e.pic.YStride),
+			(*C.uint8_t)(unsafe.Pointer(&e.pic.UV[0])), C.int(e.pic.UVStride)) < 0 {
+			return nil, false, fmt.Errorf("vaapi: %s", C.GoString(&e.e.err[0]))
+		}
 	}
 	if e.frames == 0 || e.frames-e.lastKF >= e.keyint {
 		keyframe = true

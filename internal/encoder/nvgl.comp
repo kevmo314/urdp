@@ -1,0 +1,28 @@
+#version 430
+// One invocation per 2x2 block. Match nv12.go's BT.709 limited-range
+// rounding, including its four-pixel chroma average.
+layout(local_size_x=16, local_size_y=16) in;
+layout(binding=0) uniform sampler2D desktop;
+layout(r8ui, binding=0) writeonly uniform uimage2D nv12;
+uniform bool flip;
+
+void putByte(ivec2 pos, int v) {
+    imageStore(nv12, pos, uvec4(uint(v), 0, 0, 0));
+}
+
+void main() {
+    ivec2 size = textureSize(desktop, 0);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy) * 2;
+    if (any(greaterThanEqual(p, size))) return;
+    ivec3 sum = ivec3(0);
+    for (int i=0; i<4; i++) {
+        ivec2 dst = p + ivec2(i & 1, i >> 1);
+        ivec2 src = ivec2(dst.x, flip ? size.y - 1 - dst.y : dst.y);
+        ivec3 c = ivec3(round(texelFetch(desktop, src, 0).rgb * 255.0));
+        putByte(dst, ((47*c.r + 157*c.g + 16*c.b + 128) >> 8) + 16);
+        sum += c;
+    }
+    ivec2 uv = ivec2(p.x, size.y + p.y/2);
+    putByte(uv, ((-26*sum.r - 86*sum.g + 112*sum.b + 512) >> 10) + 128);
+    putByte(uv + ivec2(1,0), ((112*sum.r - 102*sum.g - 10*sum.b + 512) >> 10) + 128);
+}

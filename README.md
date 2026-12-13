@@ -102,16 +102,37 @@ Linux release binaries include experimental NVENC support. Select an encoder exp
 ./urdp -addr 127.0.0.1:8000 -encoder libav-h264_nvenc
 ```
 
-HEVC and AV1 use `libav-hevc_nvenc` and `libav-av1_nvenc` on supported GPUs. The default encoder selection is unchanged. NVENC handles compression. X11 capture and color conversion still use system memory.
+HEVC and AV1 use `libav-hevc_nvenc` and `libav-av1_nvenc` on supported GPUs. The default encoder selection is unchanged. Standard builds capture and convert frames in system memory before NVENC compresses them.
 
 For a development build, install `libavcodec-dev` and `libavutil-dev` from a distribution that enables NVENC and run `go build -tags libav .`. To test H.264 encoding on the GPU, run `URDP_TEST_NVENC=1 go test -count=1 -tags libav -run TestLinuxNVENC ./internal/encoder`.
 
 #### Hardware encoding (VA-API)
 
-H.264 and HEVC can be encoded on the GPU through VA-API (`vaapi-h264`, `vaapi-hevc`). **These backends are experimental: they haven't run on a real GPU yet, so they're only used when you pass `-encoder vaapi-h264` (or `vaapi-hevc`).** If the device, driver or profile is missing, the server falls back to software. The low-power (fixed-function) entrypoint is used when the driver has one. Frames are IDR and P only, with CBR and a 100ms HRD buffer (or VBR or CQP when that's all the driver offers). urdp writes the parameter sets and slice headers itself, as FFmpeg does.
+H.264 and HEVC can be encoded on the GPU through VA-API (`vaapi-h264`, `vaapi-hevc`). These experimental backends require an explicit `-encoder vaapi-h264` or `-encoder vaapi-hevc`. If the device, driver or profile is missing, the server falls back to software. The low-power (fixed-function) entrypoint is used when the driver has one. Frames are IDR and P only, with CBR and a 100ms HRD buffer (or VBR or CQP when that's all the driver offers). urdp writes the parameter sets and slice headers itself, as FFmpeg does.
 
 - urdp needs read/write access to `/dev/dri/renderD128`, which the `render` group normally gives (`sudo usermod -aG render $USER`), and a VA driver such as `intel-media-va-driver` or `mesa-va-drivers`. `vainfo` lists what the driver can encode. Set `URDP_VAAPI_DEVICE` to use a different render node.
-- **Not yet tested on real hardware.** The packed headers are checked against FFmpeg's parser, but no encode has been run on a GPU. Under WSL2 with kernel 6.18, Mesa's d3d12 VA driver can't initialize, because libdrm doesn't recognize the new `faux` bus that `/dev/dri` sits on.
+- H.264 encoding has been tested on AMD Raphael with Mesa radeonsi. Under WSL2 with kernel 6.18, Mesa's d3d12 VA driver can't initialize, because libdrm doesn't recognize the new `faux` bus that `/dev/dri` sits on.
+
+#### Experimental GPU capture on Xorg
+
+Install `libxpresent-dev` for both builds below. Xorg updates drive capture, with `-fps` limiting the average rate. When the captured drawable reports a Present completion, urdp uses its presentation time for RTP. XDamage covers other updates, including child windows whose Present events are unavailable on the root. The `xpresent` build tag also enables presentation timing without GPU capture.
+
+These optional build tags keep full-desktop frames on the GPU after the first CPU frame. Use a local Xorg display at depth 24, with the display and encoder on the same GPU. The server logs `GPU frames` when the path is active. Individual windows, single monitors, scaled streams and unsupported configurations use the existing CPU capture path.
+
+- **NVIDIA** uses GLX texture binding, an OpenGL 4.3 compute shader and CUDA interop. In addition to the libav build dependencies, install OpenGL development headers and NVIDIA's nv-codec-headers (`ffnvcodec.pc`). The FFmpeg build needs CUDA hardware contexts and NVENC.
+  ```sh
+  go build -tags libav,nvgl -o bin/urdp .
+  bin/urdp -addr 127.0.0.1:8000 -encoder libav-h264_nvenc
+  ```
+- **VA-API** imports a single-plane Xorg pixmap through DRI3 1.2 and DMA-BUF, then uses the driver's video processor for NV12 conversion. This requires `libxcb-dri3-dev`, DRM PRIME 2 import and VA video processing support. Tested on AMD Raphael. Intel and discrete Radeon hardware remain unverified.
+  ```sh
+  go build -tags vadri3 -o bin/urdp .
+  bin/urdp -addr 127.0.0.1:8000 -encoder vaapi-h264
+  ```
+
+Combine the tags with `-tags libav,nvgl,vadri3` to build both paths. To check the initial frame, GPU handoff and return to CPU capture on a test display, run `URDP_TEST_X11_GPU=vaapi-h264 go test -count=1 -tags vadri3 -run TestX11GPU ./internal/encoder`. For NVIDIA substitute `libav-h264_nvenc` and `-tags libav,nvgl`.
+
+**Only on a disposable Xorg display**, `URDP_TEST_PRESENT=libav-h264_nvenc go test -v -count=1 -tags libav,nvgl -run TestX11PresentPacing ./internal/encoder` draws moving bars over the root desktop. It measures presentation to encoded packet latency with 60 Hz and 120 Hz producers at a 60 fps cap.
 
 #### Viewer devices
 
@@ -177,12 +198,15 @@ make windows    # builds codecs and camera source, then bin/urdp.exe
 
 `make windows` builds a minimal static FFmpeg (only libavcodec/libavutil with the AMF, NVENC and Media Foundation encoders and D3D11 frames; about 10 MB) and links it in. The vendor runtimes are loaded only when an encoder opens, so `urdp.exe` still starts on machines without them.
 
+- **Frame pacing.** Capture uses DXGI or Windows Graphics Capture presentation timestamps to schedule the next wait at the configured FPS cap. A single-monitor desktop waits directly on Desktop Duplication. Multiple monitors still use a shared polling loop.
 - **Zero-copy.** Desktop Duplication frames stay on the GPU: monitors on the same adapter share one D3D11 device, dirty rectangles are copied texture-to-texture (also when stitching monitors), and the encoder gets the BGRA texture with one GPU copy into FFmpeg's frame pool; AMF converts it to BT.709 YUV itself. Rotated monitors and the GDI fallback still produce CPU frames, which are uploaded. On an RX 7900 XTX this halves encode time (3440×1440 H.264: 3.6ms vs 7.7ms from CPU memory; 4880×2560 HEVC: 7.6ms vs 18.4ms) and skips the CPU readback of changed frames.
 - **No added latency.** Each encoder is forced into its low-latency mode (no B-frames, no lookahead, one frame in flight, forced IDR on request) and must return each frame's packet before the next frame is submitted; one that holds frames back is refused. One hardware session runs at a time.
 - **AMD AMF** (`libav-h264_amf`, `libav-hevc_amf`, `libav-av1_amf`) is tested and used automatically. H.264 tops out at 4096 pixels wide, so a wider desktop falls back to x264 (use H.265). RDNA3's AV1 encoder pads widths to a multiple of 64, which WebRTC can't crop, so it is refused at those sizes.
 - **NVENC and Media Foundation** (`libav-h264_nvenc`, `libav-hevc_nvenc`, `libav-av1_nvenc`, `libav-h264_mf`, `libav-hevc_mf`) haven't been tested on real hardware yet, so they're only used when named with `-encoder`.
 
 `go test -tags libav ./internal/encoder -run TestLibavD3D11` with `URDP_TEST_ENCODER=h264_amf` (and `WSLENV=URDP_TEST_ENCODER` when running from WSL) encodes a texture through the GPU path and the CPU path; `URDP_TEST_DUMP` saves the streams for checking colors with a decoder. `-run TestLibavD3D11Moving` encodes content that changes on every row and every frame (`URDP_TEST_SIZE=3440x1440` to pick a size); check the dumps with `scripts/check-moving.py <dump> h264 <WxH>`. FFmpeg's default D3D11 texture array is avoided: AMF reads BGRA array slices with 32-row blocks swapped.
+
+To measure presentation-to-packet latency on an active Windows desktop, set `URDP_TEST_WINDOWS_PACING=libav-h264_amf` and run `go test -tags libav ./internal/encoder -run TestWindowsPresentPacing -count=1 -v` while moving a window. Set `URDP_TEST_SOURCE=display1` to isolate one monitor. The test encodes in memory for four seconds and excludes network and viewer time.
 
 On Windows x64, run `urdp.exe -install-drivers` once. It requests elevation once,
 installs bundled Microsoft-signed gamepad/USB-IP drivers, and prints whether a

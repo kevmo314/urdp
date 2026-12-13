@@ -1,4 +1,4 @@
-//go:build libav && !windows
+//go:build libav && !windows && (!linux || !nvgl)
 
 package encoder
 

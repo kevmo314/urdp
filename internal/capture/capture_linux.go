@@ -6,12 +6,20 @@ package capture
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
 #include <X11/extensions/XShm.h>
+#include <X11/extensions/sync.h>
 #include <X11/extensions/Xcomposite.h>
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xfixes.h>
 #include <X11/extensions/Xrandr.h>
+#include <errno.h>
 #include <poll.h>
 #include <time.h>
+
+#cgo nvgl vadri3 xpresent CFLAGS: -DURDP_PRESENT
+#cgo nvgl vadri3 xpresent pkg-config: xpresent
+#ifdef URDP_PRESENT
+#include <X11/extensions/Xpresent.h>
+#endif
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <stdlib.h>
@@ -29,6 +37,10 @@ typedef struct {
 	int cx, cy, cw, ch; // crop of the root window (one monitor); cw == 0 for none
 	Damage damage;
 	int damage_event;
+	int present_opcode;
+	int64_t present_us, next_us, interval_us;
+	XSyncFence fence;
+	Pixmap gpu_pix; // server-side, never mapped into CPU memory
 	// With MIT-SHM pixmaps, damaged areas are copied server-side straight
 	// into our shared memory, so small updates cost almost nothing.
 	Pixmap pix;
@@ -40,6 +52,8 @@ typedef struct {
 } grabber;
 
 static void grabber_free_image(grabber *g) {
+	if (g->fence) { XSyncDestroyFence(g->dpy, g->fence); g->fence = 0; }
+	if (g->gpu_pix) { XFreePixmap(g->dpy, g->gpu_pix); g->gpu_pix = 0; }
 	if (g->pix) { XFreePixmap(g->dpy, g->pix); g->pix = 0; }
 	if (g->gc) { XFreeGC(g->dpy, g->gc); g->gc = 0; }
 	if (!g->img) return;
@@ -74,6 +88,35 @@ static int grabber_alloc_image(grabber *g, Visual *vis, int depth, int w, int h)
 	return 0;
 }
 
+// Only the full, unscaled desktop uses GPU pixmaps. Synchronize before the
+// encoder binds this pixmap from its own X connection.
+static void grabber_gpu_copy(grabber *g) {
+	XCopyArea(g->dpy, g->target, g->gpu_pix, g->gc, 0, 0, g->w, g->h, 0, 0);
+	// DRI3 consumers need the GL rendering commands flushed, not just
+	// the X requests processed. Triggering a fence flushes glamor.
+	if (g->fence) {
+		XSyncTriggerFence(g->dpy, g->fence);
+		XSyncAwaitFence(g->dpy, &g->fence, 1);
+		XSyncResetFence(g->dpy, g->fence);
+	}
+	XSync(g->dpy, False);
+}
+
+static Pixmap grabber_gpu_pixmap(grabber *g) {
+	if (!g->gpu_pix) {
+		int major, minor;
+		if (!XSyncInitialize(g->dpy, &major, &minor) || major < 3 || (major == 3 && minor < 1)) return 0;
+		g->gpu_pix = XCreatePixmap(g->dpy, g->target, g->w, g->h, g->img->depth);
+		g->fence = XSyncCreateFence(g->dpy, g->gpu_pix, False);
+		if (!g->gc) {
+			XGCValues v = { .subwindow_mode = IncludeInferiors, .graphics_exposures = False };
+			g->gc = XCreateGC(g->dpy, g->gpu_pix, GCSubwindowMode | GCGraphicsExposures, &v);
+		}
+		XSync(g->dpy, False);
+	}
+	return g->gpu_pix;
+}
+
 static grabber *grabber_open(unsigned long win) {
 	Display *dpy = XOpenDisplay(NULL);
 	if (!dpy) return NULL;
@@ -94,6 +137,13 @@ static grabber *grabber_open(unsigned long win) {
 	int ev, er;
 	if (XDamageQueryExtension(dpy, &ev, &er)) {
 		g->damage_event = ev + XDamageNotify;
+#ifdef URDP_PRESENT
+		int opcode;
+		if (XPresentQueryExtension(dpy, &opcode, &ev, &er)) {
+			g->present_opcode = opcode;
+			XPresentSelectInput(dpy, g->target, PresentCompleteNotifyMask);
+		}
+#endif
 		g->damage = XDamageCreate(dpy, g->target, XDamageReportNonEmpty);
 		if (XFixesQueryExtension(dpy, &ev, &er)) g->parts = XFixesCreateRegion(dpy, NULL, 0);
 	}
@@ -101,28 +151,81 @@ static grabber *grabber_open(unsigned long win) {
 	return g;
 }
 
-static long now_ms(void) {
+static int64_t now_us(void) {
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
-	return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+	return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
-// Waits up to timeout_ms for the target to be drawn to. Returns 1 if it
-// changed (or change tracking is unavailable), 0 on timeout.
-static int grabber_wait(grabber *g, int timeout_ms) {
+// Present completion reports the actual presentation UST in microseconds.
+// A root drawable does not receive every child's presents. Keep XDamage
+// as the wakeup for those updates and for non-Present drawing.
+static void grabber_event(grabber *g, XEvent *e, int *damaged) {
+	if (e->type == g->damage_event) *damaged = 1;
+#ifdef URDP_PRESENT
+	if (e->type != GenericEvent || !g->present_opcode ||
+		e->xcookie.extension != g->present_opcode || e->xcookie.evtype != PresentCompleteNotify ||
+		!XGetEventData(g->dpy, &e->xcookie)) return;
+	XPresentCompleteNotifyEvent *p = e->xcookie.data;
+	if (p->kind == PresentCompleteKindPixmap && p->mode != PresentCompleteModeSkip &&
+		p->window == g->target) {
+		g->present_us = p->ust;
+		*damaged = 1;
+	}
+	XFreeEventData(g->dpy, &e->xcookie);
+#endif
+}
+
+static int64_t presentation_age(grabber *g) {
+	int64_t age = now_us() - g->present_us;
+	return g->present_us && age >= 0 && age < 1000000 ? age : -1;
+}
+
+// Wait immediately for producer events. Only sleep for the frame cap if
+// an update arrives early, coalescing later draws before the actual grab.
+static int grabber_wait(grabber *g, int64_t timeout_us) {
+	g->present_us = 0;
 	if (!g->damage) return 1;
-	long deadline = now_ms() + timeout_ms;
-	int damaged = 0;
+	int64_t deadline = now_us() + timeout_us;
+	// Keep a bounded tolerance for display jitter, without allowing
+	// repeated early frames to increase the configured average rate.
+	int64_t slack = g->interval_us / 8;
+	if (slack > 1500) slack = 1500;
+	int damaged = 0, synced = 0;
 	for (;;) {
 		while (XPending(g->dpy)) {
 			XEvent e;
 			XNextEvent(g->dpy, &e);
-			if (e.type == g->damage_event) damaged = 1;
+			grabber_event(g, &e, &damaged);
 		}
-		long left = deadline - now_ms();
-		if (damaged || left <= 0) break;
+		int64_t now = now_us(), until = deadline;
+		if (damaged) {
+			// Damage and Present completion for one drawing operation
+			// can arrive in separate socket reads.
+			if (g->present_opcode && !g->present_us && !synced) {
+				XSync(g->dpy, False);
+				synced = 1;
+				continue;
+			}
+			if (!g->interval_us || !timeout_us || now >= g->next_us - slack) break;
+			// Above the cap, keep draining presents for the most recent
+			// frame. If the producer stops, still deliver its last update.
+			int64_t limit = g->next_us + (g->present_us ? slack : 0);
+			if (limit < until) until = limit;
+		}
+		if (now >= until) break;
 		struct pollfd p = { ConnectionNumber(g->dpy), POLLIN, 0 };
-		if (poll(&p, 1, (int)left) <= 0) break;
+		int result = poll(&p, 1, (until - now + 999) / 1000);
+		if (result < 0 && errno == EINTR) continue;
+		if (result <= 0) break;
+	}
+	if (damaged && g->interval_us) {
+		int64_t now = now_us(), base = g->present_us;
+		if (base > now || base < now - g->interval_us) base = now;
+		// Preserve phase across a late wakeup. After a missed slot or
+		// an idle period, start a fresh cadence instead of catching up.
+		if (g->next_us <= base - g->interval_us || !timeout_us) g->next_us = base;
+		g->next_us += g->interval_us;
 	}
 	// Clear before grabbing, so drawing that lands mid-grab re-arms the
 	// notification instead of being lost. Keep what was damaged so only
@@ -347,6 +450,8 @@ type x11Source struct {
 	win   uint64
 	frame Frame
 	rect  image.Rectangle
+
+	gpu, gpuFailed, refresh bool
 }
 
 func openX11(win uint64, crop image.Rectangle) (Source, error) {
@@ -430,10 +535,32 @@ func windowIcon(id uint64, size int) (image.Image, error) {
 	return img, nil
 }
 
+// SetFrameInterval lets the pipeline wait directly on X11, keeping the
+// configured FPS as a ceiling. Polling sources still need the server timer.
+func (s *x11Source) SetFrameInterval(interval time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.g == nil || s.g.damage == 0 {
+		return false
+	}
+	s.g.interval_us = C.int64_t(interval.Microseconds())
+	s.g.next_us = 0
+	return true
+}
+
+func (s *x11Source) stamp() {
+	if age := C.presentation_age(s.g); age >= 0 {
+		s.frame.Time = time.Now().Add(-time.Duration(age) * time.Microsecond)
+	}
+}
+
 func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if C.grabber_wait(s.g, C.int(wait.Milliseconds())) == 0 && s.frame.Pix != nil {
+	if s.refresh {
+		wait = 0
+	}
+	if C.grabber_wait(s.g, C.int64_t(wait.Microseconds())) == 0 && !s.refresh && (s.frame.Pix != nil || s.frame.GPU != nil) {
 		// Unchanged, but the window may have moved, resized or closed.
 		switch C.grabber_relocate(s.g) {
 		case -2:
@@ -442,6 +569,19 @@ func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 			s.rect = image.Rect(int(s.g.x), int(s.g.y), int(s.g.x)+s.frame.Width, int(s.g.y)+s.frame.Height)
 			return &s.frame, false, nil
 		}
+	}
+	// A geometry change goes through the normal resize path below.
+	if s.gpu && C.grabber_relocate(s.g) == 0 {
+		C.grabber_gpu_copy(s.g)
+		s.frame = Frame{Width: int(s.g.w), Height: int(s.g.h), GPU: uint64(s.g.gpu_pix)}
+		s.refresh = false
+		s.stamp()
+		return &s.frame, true, nil
+	}
+	if s.refresh || s.gpu {
+		s.gpu = false
+		s.g.full = 1
+		s.refresh = false
 	}
 	// A failed grab may have freed the image s.frame points into; don't
 	// hand it out again.
@@ -471,7 +611,33 @@ func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 	}
 	x, y := int(s.g.x), int(s.g.y)
 	s.rect = image.Rect(x, y, x+w, y+h)
+	s.stamp()
 	return &s.frame, true, nil
+}
+
+// X11Desktop describes the unscaled root drawable for GPU encoders.
+type X11Desktop struct {
+	source        *x11Source
+	Width, Height int
+}
+
+// Disable keeps a failed interop session from reopening on every frame.
+func (d X11Desktop) Disable() {
+	s := d.source
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gpuFailed, s.gpu, s.refresh = true, false, true
+}
+
+// Pixmap allocates the server-side drawable only when an encoder requests it.
+func (d X11Desktop) Pixmap() uint64 {
+	s := d.source
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.g == nil || s.gpuFailed || s.g.img == nil || s.g.img.depth != 24 || s.win != 0 || s.g.cw != 0 {
+		return 0
+	}
+	return uint64(C.grabber_gpu_pixmap(s.g))
 }
 
 func (s *x11Source) Bounds() image.Rectangle {

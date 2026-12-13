@@ -140,6 +140,10 @@ func (p *pipeline) run() {
 	}()
 
 	interval := time.Second / time.Duration(p.opts.FPS)
+	sourcePaced := false
+	if src, ok := p.src.(interface{ SetFrameInterval(time.Duration) bool }); ok {
+		sourcePaced = src.SetFrameInterval(interval)
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	start := time.Now()
@@ -159,8 +163,9 @@ func (p *pipeline) run() {
 	// applyCapture picks the capture format for the encoder and scale: GPU
 	// frames (zero-copy) only once a backend that takes them is open, so a
 	// software fallback keeps getting CPU pixels, and only if the source can
-	// also scale them on the GPU; otherwise CPU frames scaled here. The
-	// current frame stays valid.
+	// also scale them on the GPU; otherwise CPU frames scaled here.
+	// Switching formats may release the current frame on Windows.
+	var pendingFormat bool
 	applyCapture := func() {
 		gs, hasGPU := p.src.(interface{ SetGPUOutput(bool) error })
 		sc, hasScale := p.src.(interface{ SetScale(int) bool })
@@ -219,6 +224,10 @@ func (p *pipeline) run() {
 		// frames over the moment they're presented; the timer below only
 		// enforces the frame-rate cap after a frame has been produced.
 		tally()
+		if pendingFormat {
+			applyCapture()
+			pendingFormat = false
+		}
 		captureStart := time.Now()
 		f, changed, err := p.src.Capture(interval)
 		t0 := time.Now()
@@ -240,15 +249,19 @@ func (p *pipeline) run() {
 			timer.Reset(0)
 			continue
 		}
-		// Space frames at least one interval apart, measured from when this
-		// frame was grabbed: the capture start, unless Capture spent a
-		// while waiting for the screen to change (allow a quarter interval
-		// for the grab itself).
-		grabbed := captureStart
-		if g := t0.Add(-interval / 4); g.After(grabbed) {
-			grabbed = g
+		if sourcePaced {
+			timer.Reset(0)
+		} else {
+			// Space frames at least one interval apart, measured from when this
+			// frame was grabbed: the capture start, unless Capture spent a
+			// while waiting for the screen to change (allow a quarter interval
+			// for the grab itself).
+			grabbed := captureStart
+			if g := t0.Add(-interval / 4); g.After(grabbed) {
+				grabbed = g
+			}
+			timer.Reset(interval - time.Since(grabbed))
 		}
-		timer.Reset(interval - time.Since(grabbed))
 		t1 := time.Now()
 
 		// Resolution scaling: when the bitrate can't carry the full
@@ -298,7 +311,7 @@ func (p *pipeline) run() {
 				continue
 			}
 			lastOpenErr = ""
-			applyCapture()
+			pendingFormat = true
 			p.keyframe.Store(true)
 		}
 		// Right after switching back from GPU output the source may still
