@@ -7,6 +7,11 @@ package encoder
 
 // BT.709 limited range BGRA -> NV12 (Y plane + interleaved UV), the input
 // format most hardware encoders take. Same math as bgra_to_i420.
+// Let GCC vectorize both loops for AVX2 on capable Linux hosts while
+// retaining the baseline implementation for older CPUs. Dispatch uses glibc IFUNC.
+#if defined(__linux__) && defined(__GLIBC__) && defined(__x86_64__) && __GNUC__ >= 6 && !defined(__clang__)
+__attribute__((target_clones("avx2", "default")))
+#endif
 static void bgra_to_nv12(const uint8_t *restrict src, int stride, int w, int h,
 		uint8_t *restrict y, int ys, uint8_t *restrict uv, int uvs) {
 	for (int j = 0; j < h; j++) {

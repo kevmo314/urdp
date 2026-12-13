@@ -80,8 +80,6 @@ static AVFrame *alloc_frame(AVCodecContext *c, int *err) {
 }
 
 static int send(AVCodecContext *c, AVFrame *f, int64_t pts, int key) {
-	int r = av_frame_make_writable(f);
-	if (r < 0) return r;
 	f->pts = pts;
 	f->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 	if (key) f->flags |= AV_FRAME_FLAG_KEY; else f->flags &= ~AV_FRAME_FLAG_KEY;
@@ -197,7 +195,7 @@ type libavEncoder struct {
 	ctx   *C.AVCodecContext
 	frame *C.AVFrame
 	pkt   *C.AVPacket
-	nv12  *NV12
+	nv12  NV12
 	w, h  int
 	buf   []byte
 	// verified is set once enough frames have come out synchronously.
@@ -294,7 +292,7 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 			return nil, err
 		}
 		e.ctx = ctx
-		e.nv12 = NewNV12(w, h)
+		e.nv12 = NV12{Width: w, Height: h}
 		if e.frame = C.alloc_frame(ctx, &cerr); e.frame == nil {
 			C.avcodec_free_context(&e.ctx)
 			return nil, averr("frame", cerr)
@@ -326,21 +324,17 @@ func (e *libavEncoder) Encode(f *capture.Frame, ptsMs int64, keyframe bool) ([]b
 	if f.Pix == nil {
 		return nil, false, errors.New("libav: frame has no CPU pixels")
 	}
-	e.nv12.Convert(f)
-	// Copy the NV12 planes into the encoder's frame (strides may differ).
-	// make_writable first: the encoder may still reference the buffer.
+	// Convert straight into the encoder frame. If the codec retained a
+	// reference, make_writable copies the previous pixels to a new buffer,
+	// preserving untouched regions. Refresh both views and strides afterward.
 	if r := C.av_frame_make_writable(e.frame); r < 0 {
 		return nil, false, averr("frame", r)
 	}
-	ys, uvs := int(e.frame.linesize[0]), int(e.frame.linesize[1])
-	dy := unsafe.Slice((*byte)(unsafe.Pointer(e.frame.data[0])), ys*e.h)
-	duv := unsafe.Slice((*byte)(unsafe.Pointer(e.frame.data[1])), uvs*e.h/2)
-	for y := 0; y < e.h; y++ {
-		copy(dy[y*ys:y*ys+e.w], e.nv12.Y[y*e.nv12.YStride:])
-	}
-	for y := 0; y < e.h/2; y++ {
-		copy(duv[y*uvs:y*uvs+e.w], e.nv12.UV[y*e.nv12.UVStride:])
-	}
+	p := &e.nv12
+	p.YStride, p.UVStride = int(e.frame.linesize[0]), int(e.frame.linesize[1])
+	p.Y = unsafe.Slice((*byte)(unsafe.Pointer(e.frame.data[0])), p.YStride*e.h)
+	p.UV = unsafe.Slice((*byte)(unsafe.Pointer(e.frame.data[1])), p.UVStride*e.h/2)
+	p.Convert(f)
 	if r := C.send(e.ctx, e.frame, C.int64_t(ptsMs), cbool(keyframe)); r < 0 {
 		return nil, false, averr("send frame", r)
 	}
@@ -381,6 +375,7 @@ func (e *libavEncoder) Close() {
 		return
 	}
 	C.av_packet_free(&e.pkt)
+	e.nv12 = NV12{}
 	C.av_frame_free(&e.frame)
 	C.av_frame_free(&e.hw)
 	C.av_frame_free(&e.bgra)

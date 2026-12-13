@@ -3,6 +3,8 @@
 package encoder
 
 import (
+	"bytes"
+	"image"
 	"strings"
 	"testing"
 
@@ -63,4 +65,39 @@ func TestLibavOneSession(t *testing.T) {
 	} else {
 		b.Close()
 	}
+}
+
+// A partial update must preserve the previous picture even with padded rows.
+func TestLibavDirtyFrame(t *testing.T) {
+	const w, h = 322, 242
+	enc, err := newLibav("libx264", H264, []string{"preset", "ultrafast", "tune", "zerolatency"}, w, h, Options{FPS: 30})
+	if err != nil {
+		t.Skip(err)
+	}
+	defer enc.Close()
+	f, _, _ := capture.NewTestSource(w, h).Capture(0)
+	if _, _, err := enc.Encode(f, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	r := image.Rect(17, 11, 41, 33)
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		clear(f.Pix[y*f.Stride+r.Min.X*4 : y*f.Stride+r.Max.X*4])
+	}
+	f.Dirty = []image.Rectangle{r}
+	if _, _, err := enc.Encode(f, 33, false); err != nil {
+		t.Fatal(err)
+	}
+	got := &enc.(*libavEncoder).nv12
+	want := NewNV12(w, h)
+	f.Dirty = nil
+	want.Convert(f)
+	check := func(name string, a, b []byte, as, bs, rows int) {
+		for y := range rows {
+			if !bytes.Equal(a[y*as:y*as+w], b[y*bs:y*bs+w]) {
+				t.Fatalf("%s row %d differs from full conversion", name, y)
+			}
+		}
+	}
+	check("Y", got.Y, want.Y, got.YStride, want.YStride, h)
+	check("UV", got.UV, want.UV, got.UVStride, want.UVStride, h/2)
 }
