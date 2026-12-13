@@ -128,6 +128,41 @@ The viewer's microphone, webcam and gamepads can appear on the host as virtual d
   sudo usermod -aG input $USER
   ```
 
+### Host settings
+
+Open **Settings** in the web UI (or `/settings`) to save frame rate, maximum
+video bitrate, audio bitrate, and encoder defaults. Streaming defaults take
+effect after restarting urdp. Explicit `-fps`, `-bitrate`, `-audio`, and
+`-encoder` flags override saved values; the page lists any active overrides.
+Settings use the same access policy as the rest of the UI, with no separate
+admin login. The existing host and cross-site request checks still apply.
+
+The settings file is `%AppData%\urdp\settings.json` on Windows and
+`$XDG_CONFIG_HOME/urdp/settings.json` (normally `~/.config/urdp/settings.json`)
+on Linux. Use `-config /absolute/path/settings.json` to choose another file.
+
+On Windows, **Start on system startup** installs an automatic Windows service
+running as LocalSystem. It starts urdp in the physical console session at boot,
+before anyone signs in, and restarts the server if it exits or the console
+session changes. Changing the setting requires administrator approval (a UAC
+prompt on the host). Enabling takes effect on the next boot, avoiding a second
+server competing with the current process for the same port. Disabling prevents
+future automatic starts; the current server continues running.
+
+The service preserves the executable location, explicit server arguments and
+absolute settings path, including a password supplied through `URDP_PASSWORD`
+(recorded as a service argument). Keep the executable and settings file at those
+locations.
+It replaces the old current-user sign-in registration when enabled; if you used
+that version, enable the setting again to migrate. The setting is machine-wide.
+Service diagnostics are written to `%ProgramData%\urdp\startup.log`.
+Because the service's server runs as SYSTEM, it follows the input desktop: UAC
+prompts, the lock screen and Ctrl+Alt+Del's secure desktop are streamed and
+take keyboard and mouse input. A server started normally (even "as
+administrator") can't reach them: Windows keeps other processes off the secure
+desktop and drops their injected input into elevated prompts. Automatic startup
+on other platforms is not yet supported.
+
 ### Windows
 
 Cross-compile from Linux or WSL with mingw-w64. The result is a single `urdp.exe` with statically linked codecs and an embedded camera DLL:

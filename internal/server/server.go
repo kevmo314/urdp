@@ -33,13 +33,15 @@ import (
 	"github.com/kevmo314/urdp/internal/capture"
 	"github.com/kevmo314/urdp/internal/encoder"
 	"github.com/kevmo314/urdp/internal/input"
+	"github.com/kevmo314/urdp/internal/settings"
 	"github.com/kevmo314/urdp/internal/usbip"
 	"github.com/kevmo314/urdp/internal/vdev"
 )
 
 type Config struct {
-	WebFS   fs.FS
-	Encoder encoder.Options
+	WebFS    fs.FS
+	Settings *settings.Store
+	Encoder  encoder.Options
 	// Codecs is the video codec preference when the viewer doesn't request
 	// one; nil means DefaultCodecs.
 	Codecs []encoder.Codec
@@ -151,6 +153,8 @@ func New(cfg Config) (*Server, error) {
 
 	}
 	s.mux.HandleFunc("GET /api/info", s.handleInfo)
+	s.mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	s.mux.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
 	s.mux.HandleFunc("GET /api/displays", s.handleDisplays)
 	s.mux.HandleFunc("GET /api/windows", s.handleWindows)
 	s.mux.HandleFunc("GET /api/windows/{id}/icon", s.handleIcon)
@@ -159,6 +163,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.WebFS != nil {
 		static := http.FileServerFS(cfg.WebFS)
 		s.mux.Handle("GET /assets/", static)
+		s.mux.HandleFunc("GET /settings", func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFileFS(w, r, cfg.WebFS, "settings.html")
+		})
 		// Every other path is a source id rendered by the same page:
 		// "/" is the desktop, "/0x1a00007" a window.
 		s.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {

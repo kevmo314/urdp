@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log"
 
+	"github.com/kevmo314/urdp/internal/settings"
 	"github.com/kevmo314/urdp/internal/windrivers"
 )
 
@@ -16,6 +17,13 @@ var uninstallDrivers = flag.Bool("uninstall-drivers", false, "remove drivers ins
 var driverLog = flag.String("driver-log", "", "internal elevated driver setup log")
 
 func platformCommand() bool {
+	handled, err := settings.StartupCommand()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if handled {
+		return true
+	}
 	action, err := windrivers.ParseAction(*installDrivers, *uninstallDrivers, *driverLog)
 	if err != nil {
 		log.Fatal(err)

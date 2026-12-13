@@ -31,3 +31,18 @@ html.native video { position: static; display: block; margin: auto; object-fit: 
 #hud button.on { background: #1f4d2b; border-color: #3c8c50; }
 #stats { font-variant-numeric: tabular-nums; white-space: pre; }
 .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 6px; background: rgba(30, 30, 30, .9); }
+
+body.settings-page { height: auto; min-height: 100%; overflow: auto; background: #0d0d0d; }
+.settings-panel { box-sizing: border-box; max-width: 640px; margin: 40px auto; padding: 24px; }
+.settings-panel a, #hud a { color: #78a8ff; }
+.settings-panel h1 { font-size: 26px; }
+.settings-panel h2 { font-size: 18px; margin: 28px 0 8px; }
+.settings-panel .hint { line-height: 1.6; }
+.settings-panel fieldset { border: 1px solid #333; border-radius: 8px; margin: 24px 0 0; padding: 20px; }
+.settings-panel label { display: block; margin: 18px 0 8px; }
+.settings-panel .startup-setting { display: flex; gap: 10px; align-items: center; margin-top: 0; }
+.settings-panel input:not([type=checkbox]) { box-sizing: border-box; width: 100%; padding: 10px; background: #181818; color: #ddd; border: 1px solid #555; border-radius: 4px; }
+.settings-panel button { margin-top: 24px; padding: 10px 18px; border-radius: 6px; border: 1px solid #555; background: #222; color: #fff; cursor: pointer; }
+.settings-panel button:disabled { cursor: wait; opacity: .6; }
+#settings-status { line-height: 1.6; }
+#hud a { padding: 2px 6px; }
