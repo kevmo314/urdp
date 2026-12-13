@@ -44,7 +44,7 @@ claude mcp add --transport http urdp http://host:8000/mcp --header "Authorizatio
 | Desktop capture | XShm on the root window (cropped per monitor via XRandR) | DXGI Desktop Duplication per output, stitched, dirty rects only | ScreenCaptureKit per display, stitched |
 | Window capture | XComposite-redirected window + XShm | Windows.Graphics.Capture (PrintWindow fallback) | ScreenCaptureKit window filter |
 | Change detection | XDamage | DXGI / WGC frame events | SCFrameStatus |
-| Video encode | libx264; libvpx (VP8/VP9), libaom (AV1); VA-API (H.264/HEVC) | AMD AMF (H.264/HEVC/AV1) from GPU textures via a minimal static FFmpeg; libx264 fallback (static) | VideoToolbox H.264/HEVC; libx264 fallback (static) |
+| Video encode | libx264; libvpx (VP8/VP9), libaom (AV1); VA-API (H.264/HEVC), NVENC (H.264/HEVC/AV1) | AMD AMF (H.264/HEVC/AV1) from GPU textures via a minimal static FFmpeg; libx264 fallback (static) | VideoToolbox H.264/HEVC; libx264 fallback (static) |
 | Audio | PulseAudio/PipeWire monitor → Opus | WASAPI loopback → Opus | ScreenCaptureKit audio → Opus |
 | Cursor shape | XFixes events | GetCursorInfo at 60 Hz | NSCursor.currentSystemCursor at 60 Hz |
 | Input | XTest | `SendInput` (scancodes) | CGEvent |
@@ -83,7 +83,7 @@ The default probe covers the sender page's paint, capture, encode, network, deco
 ### Linux
 
 ```
-sudo apt install pkg-config libx11-dev libxfixes-dev libxext-dev libxtst-dev libxcomposite-dev libxdamage-dev \
+sudo apt install pkg-config libx11-dev libxfixes-dev libxext-dev libxtst-dev libxcomposite-dev libxdamage-dev libxrandr-dev \
   libx264-dev libopus-dev libpulse-dev libpipewire-0.3-dev libvpx-dev libaom-dev libva-dev
 make            # bin/urdp
 make test
@@ -91,7 +91,19 @@ make test
 
 Run it inside an X11 session, with `DISPLAY` set. Wayland sessions are not supported yet. Under XWayland only X11 windows are visible.
 
-`make linux-release` links x264, Opus, libvpx and libaom statically. libva is loaded at run time, if it's present.
+`make linux-release` also needs Git and NASM. It links x264, Opus, libvpx, libaom and a minimal FFmpeg statically. libva and the NVIDIA driver libraries load at runtime.
+
+#### NVIDIA hardware encoding
+
+Linux release binaries include experimental NVENC support. Select an encoder explicitly on a host with a compatible GPU and NVIDIA driver.
+
+```
+./urdp -addr 127.0.0.1:8000 -encoder libav-h264_nvenc
+```
+
+HEVC and AV1 use `libav-hevc_nvenc` and `libav-av1_nvenc` on supported GPUs. The default encoder selection is unchanged. NVENC handles compression. X11 capture and color conversion still use system memory.
+
+For a development build, install `libavcodec-dev` and `libavutil-dev` from a distribution that enables NVENC and run `go build -tags libav .`. To test H.264 encoding on the GPU, run `URDP_TEST_NVENC=1 go test -count=1 -tags libav -run TestLinuxNVENC ./internal/encoder`.
 
 #### Hardware encoding (VA-API)
 
