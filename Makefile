@@ -99,7 +99,10 @@ $(LINUX_DEPS)/lib/libx264.a:
 	cd $(LINUX_DEPS)/src/x264 && ./configure --prefix=$(LINUX_DEPS) --enable-static --enable-pic --disable-cli
 	$(MAKE) -C $(LINUX_DEPS)/src/x264 -j$$(nproc) install
 
-linux-release: $(LINUX_DEPS)/lib/libx264.a
+$(LINUX_DEPS)/lib/libavcodec.a: scripts/build-linux-nvenc.sh
+	$< "$(LINUX_DEPS)"
+
+linux-release: $(LINUX_DEPS)/lib/libx264.a $(LINUX_DEPS)/lib/libavcodec.a
 	@mkdir -p bin
 	@# Only the codecs are made static (with their private deps); --static on
 	@# everything would also hard-link libpulse's versioned private library.
@@ -114,5 +117,5 @@ linux-release: $(LINUX_DEPS)/lib/libx264.a
 		'done' \
 		'printf "%s\n" "$$flags"' > bin/pkg-config-static
 	@chmod +x bin/pkg-config-static
-	PKG_CONFIG_PATH=$(LINUX_DEPS)/lib/pkgconfig PKG_CONFIG=$(CURDIR)/bin/pkg-config-static go build -a -ldflags "-s -w" -o bin/urdp .
-	@! readelf -d bin/urdp | grep NEEDED | grep -E 'libx264|libopus|libvpx|libaom|libva'
+	PKG_CONFIG_PATH=$(LINUX_DEPS)/lib/pkgconfig PKG_CONFIG=$(CURDIR)/bin/pkg-config-static go build -tags libav -a -ldflags "-s -w" -o bin/urdp .
+	@! readelf -d bin/urdp | grep NEEDED | grep -E 'libx264|libopus|libvpx|libaom|libva|libavcodec|libavutil|libcuda|libnvidia-encode'
