@@ -16,6 +16,7 @@ URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; all
 - `http://host:8000/<window-id>` (e.g. `/0x1a00007`) streams one window, and input is mapped into that window.
 - The page uses these JSON APIs: `/api/displays`, `/api/windows` and `/api/windows/<id>/icon`.
 - In the stream, the 🎤 and 📷 buttons share your microphone and camera with the host. Connected gamepads are forwarded automatically.
+- Open **⌨** in the stream toolbar to type with a mouse or touchscreen. Tap one or more modifiers, then a key to send a shortcut. Tap a modifier again to release it. The keyboard shows Win, Super, or Command and Option based on the host OS. The labels assume US QWERTY and the host applies its active layout.
 - Add `?probe` when viewing the same machine's desktop to measure capture→display latency in the browser (see below).
 
 ## AI agents (MCP)

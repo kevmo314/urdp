@@ -148,6 +148,8 @@ function gatheringComplete(pc) {
 // source listing rather than retrying.
 function sourceGone() {
   const gone = source;
+  reset();
+  keyboard.close();
   pc?.close();
   pc = undefined;
   video.srcObject = null;
@@ -164,6 +166,7 @@ function sourceGone() {
 
 async function reconnect() {
   if (!gate.hidden) return; // back at the listing; nothing to reconnect
+  reset();
   pc?.close();
   prev = undefined;
   try { await connect(); } catch (e) { toast(`Error: ${e.message}`); setTimeout(reconnect, 2000); }
@@ -229,7 +232,17 @@ window.addEventListener('mouseup', (e) => {
   send(input, { t: 'u', b: e.button, ...norm(e) });
   e.preventDefault();
 });
-const reset = () => { held.clear(); send(input, { t: 'reset' }); };
+import { setupKeyboard } from './keyboard.js';
+const physicalKeys = new Set();
+const keyboard = setupKeyboard(() => input?.readyState === 'open', (t, c) => {
+  if (!physicalKeys.has(c)) send(input, { t, c });
+});
+function reset() {
+  held.clear();
+  physicalKeys.clear();
+  keyboard.clear();
+  send(input, { t: 'reset' });
+}
 video.addEventListener('pointercancel', reset);
 video.addEventListener('contextmenu', (e) => e.preventDefault());
 video.addEventListener('wheel', (e) => {
@@ -240,12 +253,15 @@ video.addEventListener('wheel', (e) => {
 
 window.addEventListener('keydown', (e) => {
   if (!gate.hidden || e.code === 'F11') return;
+  physicalKeys.add(e.code);
+  if (keyboard.held(e.code)) return e.preventDefault();
   send(input, e.repeat ? { t: 'kd', c: e.code, r: true } : { t: 'kd', c: e.code });
   e.preventDefault();
 });
 window.addEventListener('keyup', (e) => {
   if (!gate.hidden || e.code === 'F11') return;
-  send(input, { t: 'ku', c: e.code });
+  physicalKeys.delete(e.code);
+  if (!keyboard.held(e.code)) send(input, { t: 'ku', c: e.code });
   e.preventDefault();
 });
 // Don't leave modifiers stuck on the host when focus leaves the page.
@@ -476,7 +492,7 @@ async function loadTree() {
   const get = (u) => fetch(u).then((r) => (r.ok ? r.json() : [])).catch(() => []);
   let [info, displays, windows] = await Promise.all([get('/api/info'), get('/api/displays'), get('/api/windows')]);
   if (info.hostname) document.getElementById('host').textContent = info.hostname;
-  fillCodecs(info.codecs ?? []);
+  applyInfo(info);
 
   const groups = new Map();
   // Tray stubs and helper windows are rarely worth streaming.
@@ -710,7 +726,8 @@ applyScale();
 // specific one.
 
 const codecEl = document.getElementById('codec');
-function fillCodecs(codecs) {
+function applyInfo({ os, codecs = [] }) {
+  if (os) keyboard.setOS(os);
   if (codecEl.options.length === codecs.length + 1) return;
   const want = new URLSearchParams(location.search).get('codec')?.toUpperCase() ?? '';
   codecEl.replaceChildren(new Option('auto', ''), ...codecs.map((c) => new Option(c, c)));
@@ -721,4 +738,4 @@ codecEl.onchange = () => {
   if (codecEl.value) q.set('codec', codecEl.value); else q.delete('codec');
   location.search = q.toString();
 };
-fetch('/api/info').then((r) => r.json()).then((i) => fillCodecs(i.codecs ?? [])).catch(() => {});
+fetch('/api/info').then((r) => r.json()).then(applyInfo).catch(() => {});

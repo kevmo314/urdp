@@ -24,6 +24,7 @@
   <div id="stats"></div>
   <a href="/settings" target="_blank" rel="noopener">Settings</a>
   <select id="sources" title="Source"></select>
+  <button id="keyboard-toggle" title="Virtual keyboard" aria-label="Virtual keyboard" aria-controls="keyboard" aria-expanded="false">⌨</button>
   <button id="mic" title="Share your microphone with the host">🎤</button>
   <button id="cam" title="Share your camera with the host">📷</button>
   <select id="codec" title="Video codec"></select>
@@ -31,6 +32,13 @@
   <button id="scale" title="Toggle between scaling to the window and native 1:1 pixels">Fit</button>
   <button id="fullscreen" title="Fullscreen (F11)">⛶</button>
 </div>
+<section id="keyboard" hidden aria-label="Virtual keyboard">
+  <header>
+    <span>Tap modifiers to hold until the next key. Tap again to release.</span>
+    <button id="keyboard-close" aria-label="Close keyboard">×</button>
+  </header>
+  <div id="keys"></div>
+</section>
 <div id="status" class="toast" hidden></div>
 <script src="/assets/app.js" type="module"></script>
 </body>

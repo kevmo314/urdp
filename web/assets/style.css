@@ -46,3 +46,29 @@ body.settings-page { height: auto; min-height: 100%; overflow: auto; background:
 .settings-panel button:disabled { cursor: wait; opacity: .6; }
 #settings-status { line-height: 1.6; }
 #hud a { padding: 2px 6px; }
+
+/* Dock the keyboard below the stream and leave native pixels scrollable. */
+html:not(.native) video { height: calc(100% - var(--keyboard-height, 0px)); }
+html.native body::after { content: ""; display: block; height: var(--keyboard-height, 0px); }
+.toast { bottom: calc(16px + var(--keyboard-height, 0px)); pointer-events: none; }
+#hud { max-width: calc(100% - 32px); flex-wrap: wrap; justify-content: flex-end; }
+#hud select { min-width: 0; }
+#hud button { cursor: pointer; }
+#keyboard { position: fixed; inset: auto 0 0; padding: 4px 8px max(8px, env(safe-area-inset-bottom)); border-top: 1px solid #383838; background: #131313; user-select: none; }
+#keyboard header, #keys > div { display: flex; max-width: 960px; margin: auto; gap: 5px; }
+#keyboard header { align-items: center; justify-content: space-between; color: #bbb; font-size: 12px; }
+#keyboard button { color: #eee; border-radius: 6px; border: 1px solid #444; background: #292929; cursor: pointer; touch-action: manipulation; }
+#keyboard-close { font-size: 18px; padding: 0 10px; }
+#keys > div { margin-top: 5px; }
+#keys button { min-width: 0; flex-basis: 0; padding: 0; height: clamp(26px, 5.5vh, 46px); font-size: clamp(10px, 1.7vw, 15px); }
+@media (hover: hover) {
+  #keyboard button:hover { background: #414141; }
+}
+#keyboard button[aria-pressed=true], #keyboard button:active { background: #1f4d2b; border-color: #62b576; }
+@media (max-width: 650px) {
+  #stats { display: none; }
+  #keyboard { padding-inline: 3px; }
+  #keyboard header { font-size: 10px; }
+  #keys > div { gap: 2px; margin-top: 3px; }
+  #keys button { border-radius: 4px; }
+}
