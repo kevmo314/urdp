@@ -51,4 +51,15 @@ Debug builds accept `-urdpServer http://host:8000 [-urdpSource display1] [-urdpP
 
 ## Release
 
+The [tvOS TestFlight workflow](../.github/workflows/testflight.yml) runs on pushes to `main` that change the app, tests, build scripts, project or workflow. You can also run it from Actions on `main`. It runs the Swift checks, signs the app and uploads it to App Store Connect. If credentials are missing, it checks an unsigned release build and fails the run so the missing upload is visible.
+
+Configure these secrets in the [testflight environment](https://github.com/kevmo314/urdp/settings/environments), restricted to the `main` branch.
+
+- `ASC_API_PRIVATE_KEY` holds the original multiline App Store Connect API key in PEM format from the `.p8` file.
+- `APPLE_DISTRIBUTION_CERTIFICATE_P12` holds the base64-encoded Apple Distribution certificate and private key in an empty-password PKCS#12 file. The active provisioning profile must include this certificate.
+
+For a replacement key, set the environment variables `ASC_API_KEY_ID` and `ASC_API_ISSUER_ID` to override the workflow defaults. After adding credentials, rerun the workflow on `main`.
+
+### Manual release
+
 `scripts/release.sh` archives with the Okaeri Communications distribution certificate (imported into a throwaway keychain) and the "urdp tvOS App Store" profile, then exports an `.ipa`, or uploads it to TestFlight with `UPLOAD=1`. It needs an App Store Connect API key and the certificate; see the header of the script. New builds go to the "Internal" TestFlight group automatically.
