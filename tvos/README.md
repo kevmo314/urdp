@@ -51,9 +51,11 @@ Debug builds accept `-urdpServer http://host:8000 [-urdpSource display1] [-urdpP
 
 ## Release
 
-The [tvOS TestFlight workflow](../.github/workflows/testflight.yml) runs on pushes to `main` that change the app, tests, build scripts, project or workflow. You can also run it from Actions on `main`. It runs the Swift checks and archives the app. Xcode then requests cloud signing and uploads the build to App Store Connect. CI requires no local distribution certificate.
+The [tvOS TestFlight workflow](../.github/workflows/testflight.yml) runs on pushes to `main` that change the app, tests, build scripts, project or workflow. You can also run it from Actions on `main`. It runs the Swift checks, signs with the dedicated urdp distribution identity and uploads to App Store Connect using the `urdp tvOS TestFlight CI` profile.
 
-The [testflight environment](https://github.com/kevmo314/urdp/settings/environments) is restricted to `main`. Set the `ASC_API_KEY_ID` environment variable to the App Store Connect team key ID and the `ASC_API_PRIVATE_KEY` secret to its original multiline PEM from the `.p8` file. The key needs cloud signing and upload access. Set `ASC_API_ISSUER_ID` to override the team's default issuer if needed. After adding credentials, rerun the workflow on `main`.
+The [testflight environment](https://github.com/kevmo314/urdp/settings/environments) is restricted to `main`. Set the `ASC_API_KEY_ID` environment variable to the App Store Connect team key ID and the `ASC_API_PRIVATE_KEY` secret to its original multiline PEM from the `.p8` file. The key needs profile read and build upload access. Set `ASC_API_ISSUER_ID` to override the team's default issuer if needed. After adding credentials, rerun the workflow on `main`.
+
+Store the dedicated Apple Distribution identity as `APPLE_DISTRIBUTION_CERTIFICATE_P12`, a base64-encoded PKCS#12 file with an empty password. Before the certificate expires, renew the identity, regenerate the tvOS App Store profile with the new certificate and replace the secret. The release script imports the identity into a temporary keychain on the runner.
 
 ### Manual release
 
