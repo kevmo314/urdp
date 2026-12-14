@@ -16,11 +16,11 @@ struct URDPApp: App {
 /// Presents a stream over whatever is on screen. Streams are UIKit
 /// (GCEventViewController) so controller input bypasses SwiftUI focus.
 @MainActor
-func presentStream(api: API, source: Source) {
+func presentStream(api: API, source: Source, info: Info? = nil) {
     guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
           var top = scene.windows.first(where: \.isKeyWindow)?.rootViewController else { return }
     while let next = top.presentedViewController { top = next }
-    top.present(StreamViewController(api: api, source: source), animated: true)
+    top.present(StreamViewController(api: api, source: source, info: info), animated: true)
 }
 
 // MARK: - servers
@@ -95,8 +95,10 @@ struct ServersView: View {
                                      password: UserDefaults.standard.string(forKey: "urdpPassword") ?? ""))
         Task {
             try? await Task.sleep(for: .seconds(1))
-            presentStream(api: api, source: Source(id: source, kind: .desktop, title: source.isEmpty ? "Entire desktop" : source,
-                                                   subtitle: "", width: 0, height: 0))
+            let info = try? await api.info()
+            let kind: Source.Kind = source.isEmpty ? .desktop : source.hasPrefix("display") ? .display : .window
+            presentStream(api: api, source: source == "controller" ? .controller : Source(id: source, kind: kind, title: source.isEmpty ? "Entire desktop" : source,
+                                                   subtitle: "", width: 0, height: 0), info: info)
         }
     }
     #endif
@@ -217,6 +219,7 @@ struct ServerForm: View {
 struct SourcesView: View {
     let server: Server
     @State private var sources: [Source] = []
+    @State private var info: Info?
     @State private var icons: [String: UIImage] = [:]
     @State private var error: String?
     @State private var loading = true
@@ -231,6 +234,12 @@ struct SourcesView: View {
                     }
                 } else if loading && sources.isEmpty {
                     ProgressView()
+                }
+                HStack(spacing: 32) {
+                    Button("Refresh") { Task { await load() } }.disabled(loading)
+                    Button("Gamepad Only") { presentStream(api: API(server: server), source: .controller, info: info) }
+                    NavigationLink("Stream Settings") { StreamSettings(server: server, info: info) }
+                    NavigationLink("Host Settings") { HostSettingsView(api: API(server: server)) }
                 }
                 section("Desktop", sources.filter { $0.kind != .window })
                 section("Windows", sources.filter { $0.kind == .window })
@@ -250,7 +259,7 @@ struct SourcesView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(400), spacing: 48), count: 4), alignment: .leading, spacing: 48) {
                 ForEach(items) { s in
                     Button {
-                        presentStream(api: API(server: server), source: s)
+                        presentStream(api: API(server: server), source: s, info: info)
                     } label: {
                         Tile(symbol: s.kind == .window ? "macwindow" : s.kind == .display ? "display" : "rectangle.on.rectangle",
                              image: icons[s.id], title: s.title, subtitle: s.subtitle)
@@ -266,7 +275,9 @@ struct SourcesView: View {
         defer { loading = false }
         let api = API(server: server)
         do {
+            async let details = api.info()
             sources = try await api.sources()
+            info = try? await details
             error = nil
         } catch {
             self.error = "Couldn't load sources: \(error.localizedDescription)"

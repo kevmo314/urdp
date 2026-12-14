@@ -1,4 +1,5 @@
 import UIKit
+import SwiftUI
 import GameController
 import LiveKitWebRTC
 
@@ -13,7 +14,17 @@ import LiveKitWebRTC
 /// menu. Bluetooth keyboards and mice are forwarded as they are.
 final class StreamViewController: GCEventViewController {
     private let api: API
-    private let source: Source
+    private var source: Source
+    private let info: Info?
+    private var options: StreamOptions
+    private var controllerOnly: Bool { source.kind == .controller }
+    private var zoom: CGFloat? // nil fits, zero matches physical pixels
+    private var resizeFactor: CGFloat?
+    private var clipboard = ""
+    private var requestID: UInt32 = 0
+    private var pendingClipboard: UInt32?
+    private var codecChecked = false
+    private var suspended = false
     private var session: Session?
     var onClose: (() -> Void)?
 
@@ -44,7 +55,6 @@ final class StreamViewController: GCEventViewController {
 
     // Gamepads, by the index the host sees.
     private var padIndex: [ObjectIdentifier: Int] = [:]
-    private var padSent: [Int: (String, CFTimeInterval)] = [:]
     private var menuChordSince: CFTimeInterval?
 
     // Keyboard auto-repeat (GameController reports only down and up).
@@ -55,7 +65,9 @@ final class StreamViewController: GCEventViewController {
     private var observers: [NSObjectProtocol] = []
     private var menuOpen = false
 
-    init(api: API, source: Source) {
+    init(api: API, source: Source, info: Info?) {
+        self.info = info
+        self.options = .load(api.server.id)
         self.api = api
         self.source = source
         super.init(nibName: nil, bundle: nil)
@@ -70,7 +82,6 @@ final class StreamViewController: GCEventViewController {
         controllerUserInteractionEnabled = false
 
         videoView.frame = view.bounds
-        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         videoView.onSizeChange = { [weak self] size in
             self?.frameSize = size
             self?.placeCursor()
@@ -116,6 +127,15 @@ final class StreamViewController: GCEventViewController {
         observers.append(nc.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] n in
             if let m = n.object as? GCMouse { self?.attach(m) }
         })
+        observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.suspended = true
+            self?.releaseAll()
+            self?.pendingClipboard = nil
+            self?.clipboard = ""
+        })
+        observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.suspended = false
+        })
         GCController.controllers().forEach(attach)
         if let k = GCKeyboard.coalesced { attach(k) }
         GCMouse.mice().forEach(attach)
@@ -124,9 +144,18 @@ final class StreamViewController: GCEventViewController {
         link.add(to: .main, forMode: .common)
         displayLink = link
 
+        UIApplication.shared.isIdleTimerDisabled = true
         connect()
+        if !controllerOnly {
+            statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor in await self?.updateStats() }
+            }
+        }
         #if DEBUG
         if UserDefaults.standard.bool(forKey: "urdpStats") { toggleStats() }
+        if UserDefaults.standard.bool(forKey: "urdpMenu") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.showMenu() }
+        }
         #endif
     }
 
@@ -153,16 +182,20 @@ final class StreamViewController: GCEventViewController {
     // MARK: connection
 
     private func connect() {
-        let s = Session(api: api, source: source.id)
+        lastStats = nil
+        codecChecked = false
+        pendingClipboard = nil
+        let s = Session(api: api, source: source, options: options)
         s.delegate = self
         session = s
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
             do {
                 try await s.connect()
             } catch is SourceGone {
+                guard let self, s === session else { return }
                 close(message: "\(source.title) was closed")
             } catch {
-                guard s === session, !closed else { return }
+                guard let self, s === session, !closed else { return }
                 toast("Error: \(error.localizedDescription)\nRetrying…")
                 s.close()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
@@ -176,6 +209,8 @@ final class StreamViewController: GCEventViewController {
     private func reconnect() {
         guard !closed, !reconnecting else { return }
         reconnecting = true
+        releaseAll()
+        toast("Connecting to " + source.title + "…")
         session?.close()
         videoTrack?.remove(videoView)
         videoTrack = nil
@@ -186,6 +221,7 @@ final class StreamViewController: GCEventViewController {
     func close(message: String? = nil) {
         guard !closed else { return }
         closed = true
+        UIApplication.shared.isIdleTimerDisabled = false
         releaseAll()
         session?.close()
         session = nil
@@ -202,7 +238,7 @@ final class StreamViewController: GCEventViewController {
             m.mouseInput?.middleButton?.pressedChangedHandler = nil
             m.mouseInput?.scroll.valueChangedHandler = nil
         }
-        dismiss(animated: true) { [onClose] in
+        presentingViewController?.dismiss(animated: true) { [onClose] in
             onClose?()
             if let message { NotificationCenter.default.post(name: .urdpNotice, object: message) }
         }
@@ -217,9 +253,13 @@ final class StreamViewController: GCEventViewController {
         if size.width <= 0 || size.height <= 0 {
             size = source.width > 0 && source.height > 0 ? CGSize(width: source.width, height: source.height) : b.size
         }
-        let scale = min(b.width / size.width, b.height / size.height)
+        let scale = zoom.map { $0 == 0 ? 1 / view.traitCollection.displayScale : $0 }
+            ?? min(b.width / size.width, b.height / size.height)
         let w = size.width * scale, h = size.height * scale
-        return CGRect(x: (b.width - w) / 2, y: (b.height - h) / 2, width: w, height: h)
+        // Pan oversized content with the pointer, keeping all edges reachable.
+        let x = (b.width - w) * (w > b.width ? pointer.x : 0.5)
+        let y = (b.height - h) * (h > b.height ? pointer.y : 0.5)
+        return CGRect(x: x, y: y, width: w, height: h)
     }
 
     /// Moves the pointer by a distance in screen points.
@@ -243,6 +283,7 @@ final class StreamViewController: GCEventViewController {
 
     private func placeCursor() {
         let r = contentRect
+        videoView.frame = r
         let p = CGPoint(x: r.minX + pointer.x * r.width, y: r.minY + pointer.y * r.height)
         cursorView.frame.origin = CGPoint(x: p.x - cursorHotspot.x, y: p.y - cursorHotspot.y)
         cursorView.isHidden = cursorHidden || videoTrack == nil
@@ -263,9 +304,14 @@ final class StreamViewController: GCEventViewController {
         session?.send(session?.input, m)
     }
 
-    private func releaseAll() {
+    private func releaseAll(keepPads: Bool = false) {
         repeatKey = nil
+        pendingMove = nil
+        scrolling = false
         leftHeld = false
+        if controllerOnly || options.forwardPads {
+            for i in padIndex.values { session?.gamepad(i, keepPads ? .neutral : nil, at: CACurrentMediaTime()) }
+        }
         session?.send(session?.input, ["t": "reset"])
     }
 
@@ -354,14 +400,13 @@ final class StreamViewController: GCEventViewController {
     // MARK: devices
 
     private func attach(_ c: GCController) {
-        if let pad = c.extendedGamepad {
+        if c.extendedGamepad != nil {
             if padIndex[ObjectIdentifier(c)] == nil {
                 let used = Set(padIndex.values)
                 if let free = (0..<4).first(where: { !used.contains($0) }) {
                     padIndex[ObjectIdentifier(c)] = free
                 }
             }
-            _ = pad
         } else if let remote = c.microGamepad {
             attachRemote(remote)
         }
@@ -370,8 +415,7 @@ final class StreamViewController: GCEventViewController {
     private func detach(_ c: GCController) {
         detachHandlers(c)
         if let i = padIndex.removeValue(forKey: ObjectIdentifier(c)) {
-            session?.sendRaw(session?.pads, "{\"i\":\(i),\"gone\":true}")
-            padSent[i] = nil
+            session?.gamepad(i, nil, at: CACurrentMediaTime())
         }
     }
 
@@ -477,9 +521,10 @@ final class StreamViewController: GCEventViewController {
     }
 
     /// Per display frame: gamepad state (sent whole when it changes, and
-    /// every 250ms in case the lossy channel dropped the last one), the
+    /// periodically in case a motion packet was lost), the
     /// Menu+Options chord, and keyboard auto-repeat.
     @objc private func tick() {
+        guard !suspended else { return }
         let now = CACurrentMediaTime()
         if let k = repeatKey, now >= repeatAt, !menuOpen {
             key(k, down: true, repeat: true)
@@ -489,7 +534,12 @@ final class StreamViewController: GCEventViewController {
         for c in GCController.controllers() {
             guard let g = c.extendedGamepad, let i = padIndex[ObjectIdentifier(c)] else { continue }
             if g.buttonMenu.isPressed && (g.buttonOptions?.isPressed ?? false) { chord = true }
-            guard !menuOpen else { continue }
+            guard controllerOnly || options.forwardPads else { continue }
+            // Keep the virtual device attached while the remote navigates menus.
+            if menuOpen {
+                session?.gamepad(i, .neutral, at: now)
+                continue
+            }
             let b: [Float] = [
                 g.buttonA.value, g.buttonB.value, g.buttonX.value, g.buttonY.value,
                 g.leftShoulder.value, g.rightShoulder.value, g.leftTrigger.value, g.rightTrigger.value,
@@ -500,13 +550,7 @@ final class StreamViewController: GCEventViewController {
             ]
             let a: [Float] = [g.leftThumbstick.xAxis.value, -g.leftThumbstick.yAxis.value,
                               g.rightThumbstick.xAxis.value, -g.rightThumbstick.yAxis.value]
-            let fmt = { (v: Float) in String(format: "%.3f", v).replacingOccurrences(of: "-0.000", with: "0.000") }
-            let msg = "{\"i\":\(i),\"b\":[\(b.map(fmt).joined(separator: ","))],\"a\":[\(a.map(fmt).joined(separator: ","))]}"
-            if let prev = padSent[i], prev.0 == msg, now - prev.1 < 0.25 { continue }
-            if session?.pads?.readyState == .open {
-                session?.sendRaw(session?.pads, msg)
-                padSent[i] = (msg, now)
-            }
+            session?.gamepad(i, PadSender.State(buttons: b, axes: a), at: now)
         }
         if chord {
             if let since = menuChordSince {
@@ -522,17 +566,22 @@ final class StreamViewController: GCEventViewController {
     // MARK: menu
 
     private func showMenu() {
-        guard !menuOpen, presentedViewController == nil else { return }
+        guard !closed, !menuOpen, presentedViewController == nil else { return }
         menuOpen = true
-        releaseAll()
+        releaseAll(keepPads: true)
         controllerUserInteractionEnabled = true
         let sheet = UIAlertController(title: source.title, message: api.server.name, preferredStyle: .actionSheet)
-        sheet.addAction(UIAlertAction(title: "Type Text…", style: .default) { [weak self] _ in self?.typeText() })
-        sheet.addAction(UIAlertAction(title: "Send Key…", style: .default) { [weak self] _ in self?.sendKeyMenu() })
-        sheet.addAction(UIAlertAction(title: statsLabel.isHidden ? "Show Stats" : "Hide Stats", style: .default) { [weak self] _ in
-            self?.toggleStats()
-            self?.menuClosed()
-        })
+        if !controllerOnly {
+            sheet.addAction(UIAlertAction(title: "Stream Settings", style: .default) { [weak self] _ in self?.streamSettings() })
+            sheet.addAction(UIAlertAction(title: "Display Size", style: .default) { [weak self] _ in self?.sizeMenu() })
+            sheet.addAction(UIAlertAction(title: "Switch Source", style: .default) { [weak self] _ in self?.switchSource() })
+            sheet.addAction(UIAlertAction(title: "Text and Clipboard", style: .default) { [weak self] _ in self?.textMenu() })
+            sheet.addAction(UIAlertAction(title: "Send Key", style: .default) { [weak self] _ in self?.sendKeyMenu() })
+            sheet.addAction(UIAlertAction(title: statsLabel.isHidden ? "Show Stats" : "Hide Stats", style: .default) { [weak self] _ in
+                self?.toggleStats()
+                self?.menuClosed()
+            })
+        }
         sheet.addAction(UIAlertAction(title: "Disconnect", style: .destructive) { [weak self] _ in self?.close() })
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.menuClosed() })
         present(sheet, animated: true)
@@ -544,9 +593,141 @@ final class StreamViewController: GCEventViewController {
         lastTouch = nil
     }
 
+    private func notice(_ message: String) {
+        toast(message)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard let self, self.statusLabel.text == message else { return }
+            self.toast(self.controllerOnly ? "Gamepad Only · " + self.api.server.name : nil)
+        }
+    }
+
+    private func streamSettings() {
+        let settings = StreamSettings(server: api.server, info: info) { [weak self] selected in
+            guard let self else { return }
+            self.presentedViewController?.dismiss(animated: true) {
+                self.menuClosed()
+                if self.options != selected {
+                    self.options = selected
+                    self.reconnect()
+                }
+            }
+        }
+        let host = UIHostingController(rootView: NavigationStack { settings }.onExitCommand { [weak self] in
+            self?.presentedViewController?.dismiss(animated: true) { self?.menuClosed() }
+        })
+        host.modalPresentationStyle = .fullScreen
+        present(host, animated: true)
+    }
+
+    private func sizeMenu() {
+        let sheet = UIAlertController(title: "Display Size", message: source.kind == .window
+            ? "Resize changes the host window for all viewers." : "Move the pointer to pan a zoomed view.", preferredStyle: .actionSheet)
+        func add(_ title: String, scale: CGFloat? = nil, resize: CGFloat? = nil) {
+            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                guard let self else { return }
+                self.menuClosed()
+                self.zoom = scale
+                self.resizeFactor = resize
+                self.placeCursor()
+                self.resizeWindow()
+            })
+        }
+        add("Fit")
+        add("1:1 · Device Pixels", scale: 0)
+        for pct in [100, 125, 150, 200] { add("Zoom \(pct)%", scale: CGFloat(pct) / 100) }
+        if source.kind == .window {
+            add("Resize to TV · Logical Size", resize: 1)
+            add("Resize to TV · Larger Controls", resize: 2 / 3)
+            if view.traitCollection.displayScale > 1 {
+                add("Resize to TV · Device Pixels", resize: view.traitCollection.displayScale)
+            }
+        }
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.menuClosed() })
+        present(sheet, animated: true)
+    }
+
+    private func resizeWindow() {
+        guard let resizeFactor, source.kind == .window else { return }
+        func even(_ n: CGFloat) -> Int { 2 * Int((n * resizeFactor / 2).rounded()) }
+        session?.send(session?.input, ["t": "resize", "width": even(view.bounds.width), "height": even(view.bounds.height)])
+    }
+
+    private func switchSource() {
+        Task { [weak self, api] in
+            do {
+                let choices = try await api.sources()
+                guard let self, !closed else { return }
+                let sheet = UIAlertController(title: "Switch Source", message: nil, preferredStyle: .actionSheet)
+                for item in choices where item.id != source.id {
+                    let name = item.kind == .window ? item.title + " · " + item.subtitle : item.title
+                    sheet.addAction(UIAlertAction(title: name, style: .default) { [weak self] _ in
+                        guard let self else { return }
+                        self.menuClosed()
+                        self.source = item
+                        self.zoom = nil
+                        self.resizeFactor = nil
+                        self.pointer = CGPoint(x: 0.5, y: 0.5)
+                        self.frameSize = .zero
+                        self.reconnect()
+                    })
+                }
+                sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.menuClosed() })
+                present(sheet, animated: true)
+            } catch {
+                guard let self, !closed else { return }
+                menuClosed()
+                notice(error.localizedDescription)
+            }
+        }
+    }
+
+    private func textMenu() {
+        let sheet = UIAlertController(title: "Text and Clipboard",
+            message: "Copied text stays in this session. Paste replaces the host clipboard.", preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "Enter Text", style: .default) { [weak self] _ in self?.typeText() })
+        sheet.addAction(UIAlertAction(title: "Copy Host Selection", style: .default) { [weak self] _ in
+            self?.menuClosed()
+            self?.transfer(nil)
+        })
+        if !clipboard.isEmpty {
+            sheet.addAction(UIAlertAction(title: "Paste Copied Text", style: .default) { [weak self] _ in
+                guard let self else { return }
+                self.menuClosed()
+                self.transfer(self.clipboard)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.menuClosed() })
+        present(sheet, animated: true)
+    }
+
+    private func transfer(_ text: String?) {
+        guard let s = session, s.input?.readyState == .open else { return notice("Not connected") }
+        guard pendingClipboard == nil else { return notice("Clipboard busy") }
+        requestID &+= 1
+        let id = requestID
+        var request: [String: Any] = ["id": id, "t": text == nil ? "copy" : "paste"]
+        if let text {
+            guard !text.isEmpty else { return notice("Enter text to paste") }
+            request["c"] = text
+            guard text.utf8.count <= 32768, let encoded = try? JSONSerialization.data(withJSONObject: request),
+                  encoded.count <= 64000 else { return notice("Clipboard text too large") }
+        }
+        pendingClipboard = id
+        s.send(s.input, request)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.pendingClipboard == id else { return }
+            self.pendingClipboard = nil
+            self.notice("Clipboard timed out")
+        }
+    }
+
     private func typeText() {
-        let alert = UIAlertController(title: "Type Text", message: "Typed on the host with a US keyboard layout.", preferredStyle: .alert)
+        let alert = UIAlertController(title: "Type Text", message: "Paste supports Unicode and replaces the host clipboard.", preferredStyle: .alert)
         alert.addTextField { $0.autocorrectionType = .no; $0.autocapitalizationType = .none }
+        alert.addAction(UIAlertAction(title: "Paste", style: .default) { [weak self, weak alert] _ in
+            self?.menuClosed()
+            self?.transfer(alert?.textFields?.first?.text ?? "")
+        })
         alert.addAction(UIAlertAction(title: "Type", style: .default) { [weak self, weak alert] _ in
             self?.menuClosed()
             self?.type(alert?.textFields?.first?.text ?? "")
@@ -560,6 +741,13 @@ final class StreamViewController: GCEventViewController {
     }
 
     private func type(_ text: String) {
+        if info?.os == "windows" {
+            for scalar in text.unicodeScalars {
+                if scalar == "\n" { key("Enter", down: true); key("Enter", down: false) }
+                else { session?.send(session?.input, ["t": "text", "c": String(scalar)]) }
+            }
+            return
+        }
         for ch in text {
             guard let (code, shift) = KeyCodes.type(ch) else { continue }
             if shift { key("ShiftLeft", down: true) }
@@ -570,12 +758,16 @@ final class StreamViewController: GCEventViewController {
     }
 
     private func sendKeyMenu() {
-        let combos: [(String, [String])] = [
+        var combos: [(String, [String])] = [
             ("Escape", ["Escape"]), ("Enter", ["Enter"]), ("Tab", ["Tab"]), ("Backspace", ["Backspace"]),
-            ("Alt+Tab", ["AltLeft", "Tab"]), ("Windows / Command", ["MetaLeft"]),
-            ("Command+Tab", ["MetaLeft", "Tab"]), ("Ctrl+Alt+Delete", ["ControlLeft", "AltLeft", "Delete"]),
-            ("Alt+F4", ["AltLeft", "F4"]),
         ]
+        if info?.os == "darwin" {
+            combos += [("Command", ["MetaLeft"]), ("Command+Tab", ["MetaLeft", "Tab"]), ("Command+W", ["MetaLeft", "KeyW"])]
+        } else {
+            combos += [("Alt+Tab", ["AltLeft", "Tab"]), ("Alt+F4", ["AltLeft", "F4"]),
+                       (info?.os == "windows" ? "Windows" : "Super", ["MetaLeft"])]
+            if info?.os == "windows" { combos.append(("Ctrl+Alt+Delete", ["ControlLeft", "AltLeft", "Delete"])) }
+        }
         let sheet = UIAlertController(title: "Send Key", message: nil, preferredStyle: .actionSheet)
         for (title, keys) in combos {
             sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
@@ -593,19 +785,17 @@ final class StreamViewController: GCEventViewController {
 
     private func toggleStats() {
         statsLabel.isHidden.toggle()
-        statsTimer?.invalidate()
-        statsTimer = nil
-        lastStats = nil
-        guard !statsLabel.isHidden else { return }
-        statsLabel.text = " … "
         view.setNeedsLayout()
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.updateStats() }
-        }
     }
 
     private func updateStats() async {
-        guard let s = await session?.stats() else { return }
+        guard let peer = session, let s = await peer.stats(), session === peer else { return }
+        if !codecChecked && !s.codec.isEmpty {
+            codecChecked = true
+            if !options.codec.isEmpty && s.codec.uppercased() != options.codec.uppercased() {
+                notice("Requested " + options.codec + " unavailable. Using " + s.codec + ".")
+            }
+        }
         defer { lastStats = s }
         guard let p = lastStats, s.timestamp > p.timestamp else { return }
         let dt = s.timestamp - p.timestamp
@@ -615,13 +805,27 @@ final class StreamViewController: GCEventViewController {
         let jb = de > 0 ? (s.jitterBuffer - p.jitterBuffer) / de * 1000 : 0
         let df = s.framesDecoded - p.framesDecoded
         let dec = df > 0 ? (s.decodeTime - p.decodeTime) / df * 1000 : 0
+        let samples = s.audioEmitted - p.audioEmitted
+        let audioJB = samples > 0 ? (s.audioDelay - p.audioDelay) * 1000 / samples : 0
+        let video: [String: Any] = ["fps": fps, "mbps": mbps, "jitbuf": jb, "decode": dec, "lost": s.lost,
+            "dropped": s.dropped, "fecPacketsReceived": s.fec, "retransmittedPacketsReceived": s.rtx,
+            "nacks": s.nacks, "plis": s.plis, "codec": s.codec]
+        var report: [String: Any] = ["video": video, "audio": ["jitbuf": audioJB, "concealed": s.concealed],
+            "ua": "urdp/tvOS", "gamepad": "\(padIndex.count) connected"]
+        if s.rtt.isFinite { report["rtt"] = s.rtt }
+        if peer.statsChannel?.bufferedAmount == 0 { peer.send(peer.statsChannel, report) }
         statsLabel.text = String(format: " %@ %d×%d %.0ffps %.1fMbps \n rtt %.0fms  jitbuf %.0fms  dec %.1fms  lost %d ",
                                  s.codec, s.width, s.height, fps, mbps, s.rtt, jb, dec, s.lost)
+        statsLabel.text?.append("\n FEC \(s.fec)  RTX \(s.rtx)  NACK \(s.nacks)  PLI \(s.plis)  dropped \(s.dropped) ")
         view.setNeedsLayout()
     }
 }
 
 extension StreamViewController: SessionDelegate {
+    func sessionInputOpened(_ s: Session) {
+        if s === session { resizeWindow() }
+    }
+
     func session(_ s: Session, didReceive video: LKRTCVideoTrack) {
         guard s === session else { return }
         videoTrack = video
@@ -633,7 +837,7 @@ extension StreamViewController: SessionDelegate {
         guard s === session, !closed else { return }
         switch state {
         case .connected:
-            toast(nil)
+            toast(controllerOnly ? "Gamepad Only · " + api.server.name + "\nPress Back to disconnect" : nil)
         case .failed:
             toast("Connection failed — reconnecting…")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -644,7 +848,7 @@ extension StreamViewController: SessionDelegate {
             toast("Connection lost — reconnecting…")
             // "disconnected" often heals by itself; give it a moment.
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-                guard let self, s === self.session, self.statusLabel.isHidden == false else { return }
+                guard let self, s === self.session, s.connectionState == .disconnected else { return }
                 self.reconnect()
             }
         default:
@@ -658,12 +862,15 @@ extension StreamViewController: SessionDelegate {
         case "ended":
             close(message: "\(source.title) was closed")
         case "notice":
-            if let msg = m["msg"] as? String {
-                toast(msg)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-                    if self?.statusLabel.text == msg { self?.toast(nil) }
-                }
-            }
+            if m["dev"] as? String == "resize" { resizeFactor = nil }
+            if let msg = m["msg"] as? String { notice(msg) }
+        case "clipboard", "clipboard-error":
+            guard let pendingClipboard, (m["id"] as? NSNumber)?.uint32Value == pendingClipboard else { return }
+            self.pendingClipboard = nil
+            let text = m["c"] as? String ?? ""
+            if m["t"] as? String == "clipboard-error" { notice(text) }
+            else if text.isEmpty { notice("Pasted") }
+            else if text.utf8.count <= 32768 { clipboard = text; notice("Copied to this session") }
         case "cursor":
             if m["hidden"] as? Bool == true {
                 cursorHidden = true

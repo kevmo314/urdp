@@ -1,6 +1,12 @@
 # urdp for Apple TV
 
-A native tvOS viewer for urdp. It negotiates with the server the same way the web page does: one non-trickle offer to `/api/offer`, then the `input`, `move` and `gamepad` data channels. Video is decoded by WebRTC (VideoToolbox for H.264/H.265) and shown through `AVSampleBufferDisplayLayer`, with every frame marked for immediate display.
+A native viewer for tvOS 17 and later. Add a urdp server, then select a display or window. The app uses WebRTC for audio, video and input. It presents decoded frames immediately through `AVSampleBufferDisplayLayer`.
+
+## Choosing a session
+
+- **Stream Settings** saves preferences per server on this Apple TV. Choose a codec, GCC or GCC + Loss V2, and whether to forward controllers. Live requests immediate playout. Adaptive buffer lets WebRTC adjust to jitter. Applying changes during playback reconnects the stream.
+- **Gamepad Only** sends controller input without receiving audio or video. To watch on Apple TV with a controller paired to a phone, start Gamepad Only on the phone and open the display on the TV. Turn off Forward gamepads on the TV if you only want input from the phone.
+- **Host Settings** changes defaults for everyone using the server. You can edit frame rate, video and audio bitrates, encoder and startup behavior where supported. The app indicates when a host restart is needed.
 
 ## Build
 
@@ -19,14 +25,29 @@ WebRTC comes from [livekit/webrtc-xcframework](https://github.com/livekit/webrtc
 | Click | left button; hold it to drag |
 | Play/Pause | right click |
 | Hold Play/Pause and swipe | scroll |
-| Back | menu: type text, send keys (Esc, Alt+Tab, Ctrl+Alt+Del, …), stats, disconnect |
+| Back | open the stream menu to change settings, switch sources, send keys, enter text, show stats or disconnect |
 | Game controllers | forwarded to the host as gamepads (up to 4) |
 | Hold Menu + Options for 1s on a controller | open the menu |
 | Bluetooth keyboard / mouse | forwarded as is (keys by physical position) |
 
 The host's cursor isn't part of the video, so the app draws it, using the shapes the host sends.
 
-Debug builds accept `-urdpServer http://host:8000 [-urdpSource display1] [-urdpPassword …] [-urdpStats YES]` as launch arguments to connect straight away.
+**Display Size** offers Fit, 1:1 device pixels and zoom with pointer panning. For a window, Resize to TV changes the actual host window for all viewers. Choose Larger Controls for easier reading across the room.
+
+**Text and Clipboard** lets you type text or paste Unicode through the host clipboard. Copy Host Selection holds the selected text in app memory for reuse with Paste Copied Text. Backgrounding the app clears the copy. tvOS has no shared system clipboard. Original-stream recording remains available in the web client.
+
+Button transitions use a reliable channel alongside frequent gamepad snapshots. The viewer reports playback statistics to the server even when the stats overlay is hidden.
+
+## Testing
+
+Run the controller, SDP and saved preferences checks from `tvos/`.
+
+```sh
+swiftc urdp/StreamOptions.swift tests/main.swift -o /tmp/urdp-tests
+/tmp/urdp-tests
+```
+
+Debug builds accept `-urdpServer http://host:8000 [-urdpSource display1] [-urdpPassword …] [-urdpStats YES]` as launch arguments to connect straight away. Use `-urdpSource controller` for Gamepad Only or `-urdpMenu YES` to open the stream menu on connection.
 
 ## Release
 
