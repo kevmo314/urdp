@@ -51,14 +51,9 @@ Debug builds accept `-urdpServer http://host:8000 [-urdpSource display1] [-urdpP
 
 ## Release
 
-The [tvOS TestFlight workflow](../.github/workflows/testflight.yml) runs on pushes to `main` that change the app, tests, build scripts, project or workflow. You can also run it from Actions on `main`. It runs the Swift checks, signs the app and uploads it to App Store Connect. If credentials are missing, it checks an unsigned release build and fails the run so the missing upload is visible.
+The [tvOS TestFlight workflow](../.github/workflows/testflight.yml) runs on pushes to `main` that change the app, tests, build scripts, project or workflow. You can also run it from Actions on `main`. It runs the Swift checks and archives the app. Xcode then requests cloud signing and uploads the build to App Store Connect. CI requires no local distribution certificate.
 
-Configure these secrets in the [testflight environment](https://github.com/kevmo314/urdp/settings/environments), restricted to the `main` branch.
-
-- `ASC_API_PRIVATE_KEY` holds the original multiline App Store Connect API key in PEM format from the `.p8` file.
-- `APPLE_DISTRIBUTION_CERTIFICATE_P12` holds the base64-encoded Apple Distribution certificate and private key in an empty-password PKCS#12 file. The active provisioning profile must include this certificate.
-
-For a replacement key, set the environment variables `ASC_API_KEY_ID` and `ASC_API_ISSUER_ID` to override the workflow defaults. After adding credentials, rerun the workflow on `main`.
+The [testflight environment](https://github.com/kevmo314/urdp/settings/environments) is restricted to `main`. Set the `ASC_API_KEY_ID` environment variable to the App Store Connect team key ID and the `ASC_API_PRIVATE_KEY` secret to its original multiline PEM from the `.p8` file. The key needs cloud signing and upload access. Set `ASC_API_ISSUER_ID` to override the team's default issuer if needed. After adding credentials, rerun the workflow on `main`.
 
 ### Manual release
 

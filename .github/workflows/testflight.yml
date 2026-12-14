@@ -25,54 +25,40 @@ jobs:
     environment: testflight
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Install build tools
-        run: |
-          brew install xcodegen
-          python3 -m venv "$RUNNER_TEMP/asc"
-          "$RUNNER_TEMP/asc/bin/pip" install 'PyJWT[crypto]>=2.10,<3'
+      - run: brew install xcodegen
       - name: Test stream settings and controller delivery
         working-directory: tvos
         run: |
           swiftc urdp/StreamOptions.swift tests/main.swift -o "$RUNNER_TEMP/urdp-tests"
           "$RUNNER_TEMP/urdp-tests"
-      - name: Check signing configuration
-        id: signing
-        env:
-          ASC_API_PRIVATE_KEY: ${{ secrets.ASC_API_PRIVATE_KEY }}
-          APPLE_DISTRIBUTION_CERTIFICATE_P12: ${{ secrets.APPLE_DISTRIBUTION_CERTIFICATE_P12 }}
-        run: |
-          for name in ASC_API_PRIVATE_KEY APPLE_DISTRIBUTION_CERTIFICATE_P12; do
-            if [[ -z "${!name}" ]]; then
-              echo "::error::Missing $name in the testflight environment"
-              echo "missing=true" >> "$GITHUB_OUTPUT"
-            fi
-          done
-      - name: Check unsigned build when signing is unavailable
-        if: steps.signing.outputs.missing == 'true'
+      - name: Archive tvOS without a local signing identity
         working-directory: tvos
         run: |
           xcodegen generate
+          build_number=$(date -u +%Y%m%d%H%M)
+          echo "Archiving build $build_number"
           xcodebuild -quiet -project urdp.xcodeproj -scheme urdp -configuration Release \
-            -destination 'generic/platform=tvOS' CODE_SIGNING_ALLOWED=NO build
-          echo "::error::Unsigned build passed. Configure signing secrets and rerun to upload."
-          exit 1
-      - name: Sign and upload to TestFlight
+            -destination 'generic/platform=tvOS' -archivePath "$RUNNER_TEMP/urdp.xcarchive" \
+            CURRENT_PROJECT_VERSION="$build_number" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO archive
+      - name: Cloud sign and upload to TestFlight
         env:
-          ASC_KEY_ID: ${{ vars.ASC_API_KEY_ID || 'X34NK89X8G' }}
+          ASC_KEY_ID: ${{ vars.ASC_API_KEY_ID }}
           ASC_ISSUER_ID: ${{ vars.ASC_API_ISSUER_ID || 'f26d2ee4-9a34-4d5b-8a48-b6b9ad7d7a4c' }}
           ASC_API_PRIVATE_KEY: ${{ secrets.ASC_API_PRIVATE_KEY }}
-          APPLE_DISTRIBUTION_CERTIFICATE_P12: ${{ secrets.APPLE_DISTRIBUTION_CERTIFICATE_P12 }}
-          UPLOAD: "1"
         run: |
+          if [[ -z "$ASC_API_PRIVATE_KEY" || ! "$ASC_KEY_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::Set the ASC_API_KEY_ID variable and ASC_API_PRIVATE_KEY secret in the testflight environment."
+            exit 1
+          fi
           umask 077
-          export ASC_KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
-          export DIST_P12="$RUNNER_TEMP/apple-distribution.p12"
-          export PYTHON="$RUNNER_TEMP/asc/bin/python"
-          trap 'rm -f "$ASC_KEY_PATH" "$DIST_P12"' EXIT
-          printf '%s' "$ASC_API_PRIVATE_KEY" > "$ASC_KEY_PATH"
-          printf '%s' "$APPLE_DISTRIBUTION_CERTIFICATE_P12" | base64 --decode > "$DIST_P12"
-          unset ASC_API_PRIVATE_KEY APPLE_DISTRIBUTION_CERTIFICATE_P12
-          tvos/scripts/release.sh
+          key="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$ASC_API_PRIVATE_KEY" > "$key"
+          unset ASC_API_PRIVATE_KEY
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/urdp.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist tvos/scripts/TestFlight.plist \
+            -allowProvisioningUpdates -authenticationKeyPath "$key" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
