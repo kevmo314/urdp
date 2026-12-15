@@ -1,0 +1,51 @@
+// Run with swiftc urdp/StreamOptions.swift tests/main.swift -o /tmp/urdp-tests && /tmp/urdp-tests
+import Foundation
+
+var pad = PadSender(index: 2)
+var sent = [(Int, Int, Bool, Bool)]()
+func update(_ time: Double, _ button: Float?, axis: Float = 0, busy: Bool = false, accepted: Bool = true) {
+    let state = button.map { PadSender.State(buttons: [0, 0, 0, 0, 0, 0, $0], axes: [axis]) }
+    pad.update(state, now: time, congested: busy) { data, reliable in
+        let m = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+        precondition(m["i"] as? Int == 2)
+        if accepted { sent.append((m["seq"] as! Int, m["edge"] as! Int, reliable, m["gone"] as? Bool ?? false)) }
+        return accepted
+    }
+}
+
+update(0, 0)
+update(0.02, 0, axis: 1, busy: true)
+update(0.03, 0.1, busy: true)
+update(0.04, 0.2, busy: true)
+update(0.05, 1, busy: true)
+update(0.06, 0, busy: true, accepted: false)
+update(0.07, 0, busy: true)
+precondition(sent.count == 4 && sent.last! == (4, 4, true, false))
+update(0.10, 0)
+update(0.13, 0)
+precondition(sent.count == 5 && sent.last! == (5, 4, false, false))
+update(0.26, 0)
+precondition(sent.count == 5)
+update(0.39, 0)
+precondition(sent.last! == (6, 4, false, false))
+update(0.41, nil, busy: true)
+precondition(sent.last! == (7, 5, true, true))
+update(0.42, nil)
+update(0.43, 0)
+precondition(sent.last! == (8, 6, true, false))
+
+let header = "a=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n"
+let base = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n"
+let offer = base + header + "a=rtcp-fb:96 nack\r\n"
+var options = StreamOptions()
+precondition(options.offerSDP(offer) == offer)
+options.adaptive = true
+precondition(options.offerSDP(offer) == base + "a=rtcp-fb:96 nack\r\n")
+let host = UUID()
+options.codec = "H265"
+options.lossV2 = true
+options.forwardPads = false
+options.save(host)
+precondition(StreamOptions.load(host) == options && StreamOptions.load(UUID()) == StreamOptions())
+UserDefaults.standard.removeObject(forKey: "stream." + host.uuidString)
+print("Controller, SDP and per-host settings checks passed")

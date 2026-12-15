@@ -144,9 +144,5 @@ unsigned long pad_open(pad_native **out) {
 unsigned long pad_update(pad_native *s, uint16_t buttons, uint8_t lt, uint8_t rt, int16_t lx,
                          int16_t ly, int16_t rx, int16_t ry) {
     struct report_request req = {sizeof(req), s->serial, {buttons, lt, rt, lx, ly, rx, ry}};
-    DWORD err = bus_call(s->bus, BUS_IOCTL(0x201), &req, sizeof(req));
-    // XUSB has no pending USB IN request briefly during startup or when the
-    // consumer is not polling. Like ViGEmClient, drop that report and let the
-    // next browser update supply the current state instead of failing the pad.
-    return err == ERROR_NO_MORE_ITEMS ? ERROR_SUCCESS : err;
+    return bus_call(s->bus, BUS_IOCTL(0x201), &req, sizeof(req));
 }

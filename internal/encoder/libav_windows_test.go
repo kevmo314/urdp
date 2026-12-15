@@ -182,3 +182,60 @@ func TestLibavD3D11Moving(t *testing.T) {
 		})
 	}
 }
+
+// TestAMFBitrate changes the rate on one running hardware encoder. Checking
+// AVCodecContext fields alone misses drivers still using the opening rate.
+func TestAMFBitrate(t *testing.T) {
+	name := os.Getenv("URDP_TEST_ENCODER")
+	if name != "hevc_amf" && name != "h264_amf" && name != "av1_amf" {
+		t.Skip("set URDP_TEST_ENCODER to an AMF encoder")
+	}
+	const w, h = 960, 600
+	initial := 500
+	// AVC saturates around 900 kbps at maximum quantization on this pattern.
+	if name == "h264_amf" {
+		initial = 1000
+	}
+	var enc Encoder
+	for _, e := range libavEncoders {
+		if e.name == name {
+			var err error
+			enc, err = newLibav(name, e.codec, e.opts, w, h, Options{FPS: 60, BitrateKbps: initial})
+			if err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	if enc == nil {
+		t.Fatal("AMF encoder unavailable")
+	}
+	defer enc.Close()
+	pix := make([]byte, w*h*4)
+	f := &capture.Frame{Width: w, Height: h, Pix: pix, Stride: w * 4}
+	for phase, k := range []int{initial, 4000, 1000} {
+		if err := enc.SetBitrate(k); err != nil {
+			t.Fatal(err)
+		}
+		total := 0
+		for i := range 120 {
+			// Repeat the same motion at each rate and allow one second to settle.
+			for j := 0; j < len(pix); j += 4 {
+				x, y := (j/4)%w, j/4/w
+				pix[j], pix[j+1], pix[j+2] = byte(x*y+i), byte((x+i*7)/4), byte((y+i*5)/4)
+			}
+			data, _, err := enc.Encode(f, int64((phase*120+i)*1000/60), i == 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i >= 60 {
+				total += len(data)
+			}
+		}
+		got := total * 8 / 1000
+		t.Logf("requested %d kbps, got %d kbps", k, got)
+		if got < k/2 || got > k*3/2 {
+			t.Errorf("AMF output %d kbps did not track %d kbps", got, k)
+		}
+	}
+}

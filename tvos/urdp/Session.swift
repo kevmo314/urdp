@@ -7,12 +7,12 @@ protocol SessionDelegate: AnyObject {
     func session(_ s: Session, didReceive video: LKRTCVideoTrack)
     func session(_ s: Session, didChange state: LKRTCPeerConnectionState)
     func session(_ s: Session, didReceiveControl message: [String: Any])
+    func sessionInputOpened(_ s: Session)
     func sessionMoveChannelDrained(_ s: Session)
 }
 
-/// One WebRTC connection to a urdp source, negotiated the way the web
-/// client does it: recvonly video and audio, the "input", "move" and
-/// "gamepad" data channels, and a single non-trickle offer/answer.
+/// A single non-trickle offer negotiates gamepad channels and, for viewers,
+/// receive-only media, remote input and viewer statistics.
 final class Session: NSObject {
     static let factory: LKRTCPeerConnectionFactory = {
         LKRTCInitializeSSL()
@@ -27,22 +27,29 @@ final class Session: NSObject {
 
     weak var delegate: SessionDelegate?
     let api: API
-    let source: String
+    let source: Source
+    let options: StreamOptions
 
     private var pc: LKRTCPeerConnection?
     private(set) var input: LKRTCDataChannel?
     private(set) var move: LKRTCDataChannel?
     private(set) var pads: LKRTCDataChannel?
+    private var buttons: LKRTCDataChannel?
+    private(set) var statsChannel: LKRTCDataChannel?
+    private var senders = (0..<4).map { PadSender(index: $0) }
     private var gathered: CheckedContinuation<Void, Never>?
 
-    init(api: API, source: String) {
+    init(api: API, source: Source, options: StreamOptions) {
+        self.options = options
         self.api = api
         self.source = source
     }
 
-    func connect() async throws {
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
+    @MainActor func connect() async throws {
+        if source.kind != .controller {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
 
         let cfg = LKRTCConfiguration()
         cfg.sdpSemantics = .unifiedPlan
@@ -54,21 +61,26 @@ final class Session: NSObject {
         }
         self.pc = pc
 
-        let recv = LKRTCRtpTransceiverInit()
-        recv.direction = .recvOnly
-        pc.addTransceiver(of: .video, init: recv)
-        pc.addTransceiver(of: .audio, init: recv)
-
         let lossy = LKRTCDataChannelConfiguration()
         lossy.isOrdered = false
         lossy.maxRetransmits = 0
         let reliable = LKRTCDataChannelConfiguration()
         reliable.isOrdered = true
+        buttons = pc.dataChannel(forLabel: "gamepad-buttons", configuration: reliable)
         pads = pc.dataChannel(forLabel: "gamepad", configuration: lossy)
-        input = pc.dataChannel(forLabel: "input", configuration: reliable)
-        move = pc.dataChannel(forLabel: "move", configuration: lossy)
-        input?.delegate = self
-        move?.delegate = self
+        if source.kind == .controller {
+            buttons?.delegate = self
+        } else {
+            let recv = LKRTCRtpTransceiverInit()
+            recv.direction = .recvOnly
+            pc.addTransceiver(of: .video, init: recv)
+            pc.addTransceiver(of: .audio, init: recv)
+            input = pc.dataChannel(forLabel: "input", configuration: reliable)
+            move = pc.dataChannel(forLabel: "move", configuration: lossy)
+            statsChannel = pc.dataChannel(forLabel: "stats", configuration: lossy)
+            input?.delegate = self
+            move?.delegate = self
+        }
 
         let offer: LKRTCSessionDescription = try await withCheckedThrowingContinuation { c in
             pc.offer(for: constraints) { sdp, err in
@@ -76,13 +88,15 @@ final class Session: NSObject {
             }
         }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            pc.setLocalDescription(offer) { err in
+            pc.setLocalDescription(LKRTCSessionDescription(type: .offer, sdp: options.offerSDP(offer.sdp))) { err in
                 if let err { c.resume(throwing: err) } else { c.resume() }
             }
         }
         await gatheringComplete()
         guard let local = pc.localDescription else { throw APIError(message: "No local description") }
-        let answer = try await api.offer(source: source, sdp: local.sdp)
+        guard self.pc === pc else { throw CancellationError() }
+        let answer = try await api.offer(source: source, sdp: local.sdp, options: options)
+        guard self.pc === pc else { throw CancellationError() }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             pc.setRemoteDescription(LKRTCSessionDescription(type: .answer, sdp: answer)) { err in
                 if let err { c.resume(throwing: err) } else { c.resume() }
@@ -97,13 +111,11 @@ final class Session: NSObject {
 
     /// Waits for ICE gathering, but no more than a second: host candidates
     /// arrive almost at once, and slow STUN shouldn't hold up the offer.
-    private func gatheringComplete() async {
+    @MainActor private func gatheringComplete() async {
         if pc?.iceGatheringState == .complete { return }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async {
-                self.gathered = c
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.finishGathering() }
-            }
+            gathered = c
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.finishGathering() }
         }
     }
 
@@ -113,6 +125,7 @@ final class Session: NSObject {
     }
 
     func close() {
+        buttons?.delegate = nil
         input?.delegate = nil
         move?.delegate = nil
         pc?.close()
@@ -128,14 +141,24 @@ final class Session: NSObject {
         channel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
     }
 
-    func sendRaw(_ channel: LKRTCDataChannel?, _ json: String) {
-        guard let channel, channel.readyState == .open else { return }
-        channel.sendData(LKRTCDataBuffer(data: Data(json.utf8), isBinary: false))
+    func gamepad(_ index: Int, _ state: PadSender.State?, at now: Double) {
+        guard let pads, let buttons, pads.readyState == .open, buttons.readyState == .open else { return }
+        let congested = pads.bufferedAmount >= 256
+        senders[index].update(state, now: now, congested: congested) { data, transition in
+            let packet = LKRTCDataBuffer(data: data, isBinary: false)
+            if transition && !buttons.sendData(packet) { return false }
+            if !congested { return pads.sendData(packet) || transition }
+            return transition
+        }
     }
+
+    var connectionState: LKRTCPeerConnectionState? { pc?.connectionState }
 
     // MARK: stats
 
     struct Stats {
+        var fec = 0, rtx = 0, nacks = 0, plis = 0, dropped = 0
+        var audioDelay = 0.0, audioEmitted = 0.0, concealed = 0
         var codec = "", width = 0, height = 0
         var framesDecoded = 0.0, bytes = 0.0, timestamp = 0.0
         var lost = 0, rtt = Double.nan, jitterBuffer = 0.0, emitted = 0.0, decodeTime = 0.0
@@ -153,6 +176,11 @@ final class Session: NSObject {
             let v = st.values
             if st.type == "inbound-rtp", v["kind"] as? String == "video" {
                 found = true
+                s.fec = (v["fecPacketsReceived"] as? NSNumber)?.intValue ?? 0
+                s.rtx = (v["retransmittedPacketsReceived"] as? NSNumber)?.intValue ?? 0
+                s.nacks = (v["nackCount"] as? NSNumber)?.intValue ?? 0
+                s.plis = (v["pliCount"] as? NSNumber)?.intValue ?? 0
+                s.dropped = (v["framesDropped"] as? NSNumber)?.intValue ?? 0
                 s.width = (v["frameWidth"] as? NSNumber)?.intValue ?? 0
                 s.height = (v["frameHeight"] as? NSNumber)?.intValue ?? 0
                 s.framesDecoded = (v["framesDecoded"] as? NSNumber)?.doubleValue ?? 0
@@ -163,6 +191,11 @@ final class Session: NSObject {
                 s.decodeTime = (v["totalDecodeTime"] as? NSNumber)?.doubleValue ?? 0
                 s.timestamp = st.timestamp_us / 1e6
                 codecId = v["codecId"] as? String
+            }
+            if st.type == "inbound-rtp", v["kind"] as? String == "audio" {
+                s.audioDelay = (v["jitterBufferDelay"] as? NSNumber)?.doubleValue ?? 0
+                s.audioEmitted = (v["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue ?? 0
+                s.concealed = (v["concealedSamples"] as? NSNumber)?.intValue ?? 0
             }
             if st.type == "candidate-pair", v["nominated"] as? Bool == true, v["state"] as? String == "succeeded",
                let r = v["currentRoundTripTime"] as? NSNumber {
@@ -194,10 +227,14 @@ extension Session: LKRTCPeerConnectionDelegate {
 }
 
 extension Session: LKRTCDataChannelDelegate {
-    func dataChannelDidChangeState(_ dataChannel: LKRTCDataChannel) {}
+    func dataChannelDidChangeState(_ dataChannel: LKRTCDataChannel) {
+        if dataChannel === input, dataChannel.readyState == .open {
+            DispatchQueue.main.async { self.delegate?.sessionInputOpened(self) }
+        }
+    }
 
     func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {
-        guard dataChannel === input,
+        guard dataChannel === input || (source.kind == .controller && dataChannel === buttons),
               let obj = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
         DispatchQueue.main.async { self.delegate?.session(self, didReceiveControl: obj) }
     }

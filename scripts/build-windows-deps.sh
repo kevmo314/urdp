@@ -52,10 +52,14 @@ fi
 # Foundation) and D3D11 frames. The vendor runtimes (amfrt64.dll,
 # nvEncodeAPI64.dll, mfplat.dll) are all loaded at run time, so urdp.exe
 # still starts on machines without them.
-FFMPEG_VERSION=n8.1.3
+FFMPEG_VERSION=n9.1
 NVHEADERS_VERSION=n13.0.19.1
 AMF_VERSION=v1.5.3
-if [[ ! -f "$PREFIX/lib/libavcodec.a" || ! -f "$PREFIX/.ffmpeg-$FFMPEG_VERSION" ]]; then
+# FFmpeg 9.1 exposes the public reconfiguration API, but AMF lacks a callback.
+amf_patch="$(realpath "$(dirname "${BASH_SOURCE[0]}")/ffmpeg-amf-reconf.patch")"
+amf_hash=$(sha256sum "$amf_patch" | cut -c1-16)
+if [[ ! -f "$PREFIX/lib/libavcodec.a" || ! -f "$PREFIX/.ffmpeg-$FFMPEG_VERSION" ]] ||
+    [[ "$(cat "$PREFIX/.ffmpeg-$FFMPEG_VERSION" 2>/dev/null)" != "$amf_hash" ]]; then
     if [[ ! -d "$BUILD_DIR/nv-codec-headers-$NVHEADERS_VERSION" ]]; then
         git clone --depth 1 --branch "$NVHEADERS_VERSION" https://github.com/FFmpeg/nv-codec-headers "$BUILD_DIR/nv-codec-headers-$NVHEADERS_VERSION"
     fi
@@ -68,11 +72,15 @@ if [[ ! -f "$PREFIX/lib/libavcodec.a" || ! -f "$PREFIX/.ffmpeg-$FFMPEG_VERSION" 
     fi
     mkdir -p "$PREFIX/include/AMF"
     cp -r "$BUILD_DIR/amf-$AMF_VERSION/amf/public/include/." "$PREFIX/include/AMF/"
-    if [[ ! -d "$BUILD_DIR/ffmpeg-$FFMPEG_VERSION" ]]; then
-        git clone --depth 1 --branch "$FFMPEG_VERSION" https://git.ffmpeg.org/ffmpeg.git "$BUILD_DIR/ffmpeg-$FFMPEG_VERSION"
+    ffmpeg_dir="$BUILD_DIR/ffmpeg-$FFMPEG_VERSION-$amf_hash"
+    if [[ ! -d "$ffmpeg_dir" ]]; then
+        git clone --depth 1 --branch "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git "$ffmpeg_dir"
     fi
     (
-        cd "$BUILD_DIR/ffmpeg-$FFMPEG_VERSION"
+        cd "$ffmpeg_dir"
+        if ! git apply --reverse --check "$amf_patch" 2>/dev/null; then
+            git apply "$amf_patch"
+        fi
         if [[ -f ffbuild/config.mak ]]; then make distclean >/dev/null; fi
         PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig" ./configure --target-os=mingw32 --arch=x86_64 \
             --cross-prefix=x86_64-w64-mingw32- --pkg-config=pkg-config --prefix="$PREFIX" \
@@ -91,7 +99,7 @@ if [[ ! -f "$PREFIX/lib/libavcodec.a" || ! -f "$PREFIX/.ffmpeg-$FFMPEG_VERSION" 
         priv=$(sed -n 's/^Libs.private: *//p' "$f")
         sed -i "s|^Libs: \(.*\)|Libs: \1 $priv|; /^Libs.private:/d" "$f"
     done
-    touch "$PREFIX/.ffmpeg-$FFMPEG_VERSION"
+    echo "$amf_hash" > "$PREFIX/.ffmpeg-$FFMPEG_VERSION"
 fi
 
 # The embedded Windows 11 source uses only system DLLs and a static C++ runtime.

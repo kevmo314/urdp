@@ -74,6 +74,10 @@ type Encoder interface {
 	Close()
 }
 
+// ErrHardwareBusy means a previous pipeline still owns the encoder.
+// Unlike a missing driver or unsupported resolution this is transient.
+var ErrHardwareBusy = errors.New("another hardware encode session is active")
+
 // ErrReopen from Encode asks the caller to close the encoder and open a
 // new one (e.g. the capture's GPU device changed under it).
 var ErrReopen = errors.New("encoder must be reopened")
@@ -183,7 +187,7 @@ func New(c Codec, w, h int, o Options) (Encoder, error) {
 			return e, nil
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", b.Name, err))
-		if b.Hardware {
+		if b.Hardware && !errors.Is(err, ErrHardwareBusy) {
 			log.Printf("encoder: %s unavailable, falling back: %v", b.Name, err)
 			mu.Lock()
 			broken[key] = true

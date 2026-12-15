@@ -6,25 +6,33 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"unicode/utf8"
 )
 
 // Event is the wire format sent by the browser over the data channels.
 //
+//	{"t":"copy","id":1}                  copy host selection to viewer
+//	{"t":"paste","id":2,"c":"text"}      paste viewer text into host app
+//	{"t":"resize","width":1280,"height":720}  resize the streamed window in pixels
 //	{"t":"m","x":0.5,"y":0.5}            mouse move (normalized to the stream)
 //	{"t":"d","b":0,"x":..,"y":..}        mouse button down (0 left,1 middle,2 right)
 //	{"t":"u","b":0,"x":..,"y":..}        mouse button up
 //	{"t":"w","dx":0,"dy":-120}           wheel (browser deltaX/deltaY in pixels)
 //	{"t":"kd","c":"KeyA"}                key down (KeyboardEvent.code)
 //	{"t":"kd","c":"KeyA","r":true}       auto-repeat of a held key
+//	{"t":"text","c":"é"}                 committed mobile keyboard character
 //	{"t":"ku","c":"KeyA"}                key up
 type Event struct {
-	Type string  `json:"t"`
-	X    float64 `json:"x,omitempty"`
-	Y    float64 `json:"y,omitempty"`
-	B    int     `json:"b,omitempty"`
-	DX   float64 `json:"dx,omitempty"`
-	DY   float64 `json:"dy,omitempty"`
-	Code string  `json:"c,omitempty"`
+	Type   string  `json:"t"`
+	ID     uint32  `json:"id,omitempty"`
+	Width  int     `json:"width,omitempty"`
+	Height int     `json:"height,omitempty"`
+	X      float64 `json:"x,omitempty"`
+	Y      float64 `json:"y,omitempty"`
+	B      int     `json:"b,omitempty"`
+	DX     float64 `json:"dx,omitempty"`
+	DY     float64 `json:"dy,omitempty"`
+	Code   string  `json:"c,omitempty"`
 	// Repeat marks browser auto-repeat keydowns. They're dropped on hosts
 	// that auto-repeat held keys themselves.
 	Repeat bool `json:"r,omitempty"`
@@ -87,6 +95,19 @@ func (d *Dispatcher) Apply(e Event) error {
 		d.buttons = map[int]bool{}
 	}
 	switch e.Type {
+	case "resize":
+		// Only the session's selected window can be resized. Bound allocations
+		// in both the host app and the capture/encode pipeline.
+		if d.WindowID == 0 {
+			return fmt.Errorf("resize requires a window stream")
+		}
+		if e.Width < 64 || e.Height < 64 || e.Width > 8192 || e.Height > 8192 || e.Width*e.Height > 8192*4320 {
+			return fmt.Errorf("unsupported window size %dx%d", e.Width, e.Height)
+		}
+		if inj, ok := d.Inj.(interface{ ResizeWindow(uint64, int, int) error }); ok {
+			return inj.ResizeWindow(d.WindowID, e.Width, e.Height)
+		}
+		return fmt.Errorf("window resizing unavailable")
 	case "m":
 		return d.Inj.MouseMove(d.point(e.X, e.Y))
 	case "d", "u":
@@ -123,6 +144,12 @@ func (d *Dispatcher) Apply(e Event) error {
 			return nil
 		}
 		return d.Inj.Wheel(nx, ny)
+	case "text":
+		r, size := utf8.DecodeRuneInString(e.Code)
+		if inj, ok := d.Inj.(interface{ Text(rune) error }); ok && size > 0 && size == len(e.Code) {
+			return inj.Text(r)
+		}
+		return nil
 	case "kd", "ku":
 		k, ok := Keys[e.Code]
 		if !ok {

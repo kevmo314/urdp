@@ -22,6 +22,7 @@ type session struct {
 	server       *Server
 	cursorIDs    map[uint64]bool
 	cursorClosed bool // protected by server.cursorMu
+	cursorPaused bool // disconnected viewers cannot receive companion input
 
 	p  *pipeline
 	pc *webrtc.PeerConnection
@@ -37,7 +38,7 @@ type session struct {
 }
 
 func (s *session) onDataChannel(dc *webrtc.DataChannel) {
-	if dc.Label() == "gamepad" {
+	if dc.Label() == "gamepad" || dc.Label() == "gamepad-buttons" {
 		dc.OnMessage(func(m webrtc.DataChannelMessage) { s.pads.handle(m.Data) })
 		return
 	}
@@ -76,10 +77,62 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 	dc.OnMessage(func(m webrtc.DataChannelMessage) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.disp == nil {
+		var event input.Event
+		if err := json.Unmarshal(m.Data, &event); err != nil {
+			log.Printf("input: %v", err)
 			return
 		}
-		if err := s.disp.Handle(m.Data); err != nil {
+		if event.Type == "copy" || event.Type == "paste" {
+			if dc != s.ctl {
+				return
+			}
+			// Match replies to an explicit client gesture. Never broadcast
+			// clipboard contents to other viewers or include them in logs.
+			reply := input.Event{Type: "clipboard", ID: event.ID}
+			if s.disp == nil {
+				reply.Type, reply.Code = "clipboard-error", "Host input unavailable"
+			} else {
+				text, err := s.disp.Clipboard(event.Type == "copy", event.Code)
+				if err != nil {
+					reply.Type, reply.Code = "clipboard-error", err.Error()
+				} else {
+					reply.Code = text
+				}
+			}
+			b, _ := json.Marshal(reply)
+			if len(b) > 64000 {
+				reply.Type, reply.Code = "clipboard-error", "Clipboard text exceeds message size"
+				b, _ = json.Marshal(reply)
+			}
+			_ = s.sendLocked(string(b))
+			return
+		}
+		if event.Type == "resize" && dc == s.ctl {
+			msg := "Window resizing requires host input access"
+			if s.disp != nil {
+				if err := s.disp.Apply(event); err == nil {
+					return
+				} else {
+					msg = err.Error()
+				}
+			}
+			b, _ := json.Marshal(map[string]string{"t": "notice", "dev": "resize", "msg": msg})
+			_ = s.sendLocked(string(b))
+			return
+		}
+		if s.disp == nil || event.Type == "resize" {
+			return
+		}
+		// A mobile viewer can ask whether its tap placed a text caret.
+		// Only return presence, never the contents of the focused control.
+		if event.Type == "caret" && len(event.Code) <= 16 {
+			if probe, ok := s.disp.Inj.(interface{ HasCaret() bool }); ok && probe.HasCaret() {
+				reply, _ := json.Marshal(input.Event{Type: "caret", Code: event.Code})
+				_ = s.sendLocked(string(reply))
+			}
+			return
+		}
+		if err := s.disp.Apply(event); err != nil {
 			log.Printf("input: %v", err)
 		}
 	})

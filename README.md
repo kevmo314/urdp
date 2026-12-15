@@ -11,11 +11,24 @@ Prebuilt binaries are on the [releases page](https://github.com/kevmo314/urdp/re
 URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; allow that hostname
 ```
 
-- `http://host:8000/` lists every source as a `tree`-style listing: the desktop and its monitors, then windows grouped by application, with their icons. Click one to stream it.
+- `http://host:8000/` lists every source as a `tree`-style listing: the desktop and its monitors, then windows grouped by application, with their icons. Selecting an app window opens a separate viewer with minimal browser controls. The popup closes when the host window closes. Allow pop-ups for the host if needed. Desktop and monitor streams open in place.
+- **Fit** shows the complete picture. **1:1** maps each video pixel to a physical display pixel. **Zoom** lets you scale the picture locally and scroll. At 100%, each video pixel occupies one browser CSS pixel, including on Retina displays.
+- For an app window, **Resize to client** adjusts the actual host window for all viewers. It defaults to logical browser dimensions. Raise the percentage for larger controls or select **Device pixels** for full physical resolution. Apps can enforce their own size limits. Leaving Resize stops resizing and keeps the last host size.
+- Installed desktop apps can use the title-bar area in browsers that support Window Controls Overlay. Drag the top-center handle to move the viewer. The system buttons remain available.
+- Open **Stream** on the top toolbar for display, playback, devices, clipboard and statistics. Click the video to dismiss the panel.
+- **Record** saves the incoming video and host audio to an MP4 on this device. Recording starts at a keyframe. Click the red **Stop** timer to download the file before leaving the page. A reconnect or source change ends the clip. The browser keeps the file locally until download, so available storage limits clip length. No screen capture permission, re-encoding or upload is involved. Use HTTPS or localhost with a browser that supports WebRTC encoded transforms. For playback use a player that supports the negotiated video codec and Opus, such as VLC.
+- Select **Collapse** to turn off automatic toolbar display. Click **☰** to reopen the controls or drag it to another corner. **Restore hover** switches back to the top-edge trigger. Touch devices always use the draggable menu.
 - The desktop stream (the `desktop/` entry) covers all monitors stitched together. `/display1`, `/display2`, … stream one monitor each.
 - `http://host:8000/<window-id>` (e.g. `/0x1a00007`) streams one window, and input is mapped into that window.
+- Windows 11 24H2 and later can capture overlapping menus and tool windows with the selected app through Windows.Graphics.Capture. Windows clips them to the captured area. An overlapping popup can appear in the stream even if it is a separate window.
 - The page uses these JSON APIs: `/api/displays`, `/api/windows` and `/api/windows/<id>/icon`.
-- In the stream, the 🎤 and 📷 buttons share your microphone and camera with the host. Connected gamepads are forwarded automatically.
+- In **Stream**, the **Microphone** and **Camera** buttons share your microphone and camera with the host. Press a gamepad button with the viewer focused to start automatic forwarding. The **Gamepad** button shows the browser’s gamepad status.
+- **Copy** transfers selected text from the remote app to this device. **Paste** inserts local text into the remote app and replaces the host clipboard. Use Ctrl+C/V or Command+C/V on a Mac. Clipboard access requires HTTPS or localhost and browser permission. Transfers are on demand, plain text only, up to 32 KiB subject to the encoded message limit. Linux hosts require `xclip`.
+- On a phone, open the HTTPS site and use **Share → Add to Home Screen** on iOS or **Install app** in the Android browser menu. The app opens the source list and requires a connection to the host.
+- Choose **Input only** on the source list or stream toolbar, or open `/controller` over HTTPS. Pair a mouse, keyboard or gamepad with this device and watch on Apple TV. Select an active stream and click the pad to forward keys and mouse input. Press Escape or leave the pad to release control. On touchscreens, drag to move and tap to click. Gamepads work independently, even before a stream opens. Keep the page visible. Hiding it disconnects input and returning reconnects it. This device receives no audio or video and does not affect the encoder bitrate.
+- Tap **☰** for stream controls. **Trackpad** starts enabled on touch devices. Drag anywhere to move the pointer, lift, then tap anywhere to click. Turn Trackpad off to tap targets directly.
+- **⌨** opens the device keyboard on touch devices. **Auto keyboard** tries to open it on a trackpad tap over a text cursor or when Windows reports a caret after a tap. Browser restrictions or apps with custom text controls can prevent this. Windows accepts Unicode text. Other hosts use US keyboard mappings.
+- Open **⌨** on desktop or **Keys** on mobile in the stream toolbar to type with a mouse or touchscreen. Tap one or more modifiers, then a key to send a shortcut. Tap a modifier again to release it. The keyboard shows Win, Super, or Command and Option based on the host OS. The labels assume US QWERTY and the host applies its active layout.
 - Add `?probe` when viewing the same machine's desktop to measure capture→display latency in the browser (see below).
 
 ## AI agents (MCP)
@@ -62,12 +75,13 @@ Every viewer of a source shares one capture→encode pipeline and one track. Aud
 - **Other codecs (Linux).** `?codec=av1`, `vp9`, `vp8` or `h265` picks the viewer's codec. VP8/VP9 use libvpx and AV1 uses libaom, all in realtime mode: no lag frames, no frame dropping, CBR with a 100ms buffer, and keyframes only on request or every `-keyint` seconds, so each frame comes out of the encoder as it goes in. On a Ryzen 9 3900X, a 1080p frame where everything changes takes about 4ms with x264, 6ms with VP8, 7–8ms with VP9 and 10ms with AV1. SVT-AV1 2.3 in its low-delay mode took 21ms per frame, so libaom is used. A changing desktop is cheaper than that.
 - **Fast BGRA→I420.** The conversion is vectorized and split across cores: about 0.6ms for a 1080p frame.
 - **Congestion control.** Per viewer, Google Congestion Control (GCC) estimates bandwidth from transport-wide-cc feedback, and the x264 VBV cap is reconfigured on the fly. When several viewers share a source, the slowest one sets the cap. There is no send-side pacer, since one would delay every frame. GCC can't distinguish an idle screen from a slow link, because its estimate never exceeds 1.5× what was received. So the cap follows GCC only while the stream is actually using the bandwidth or GCC sees congestion. In a test with a 4 Mbit/s link and a busy terminal, this cut latency from about 210ms to about 70ms.
-- **FlexFEC.** For VP8, VP9 and AV1, each frame is followed by FlexFEC-03 repair packets. These are interleaved XOR parity, groups of at most 48 packets, about 10% overhead rising with the viewer's reported loss. Groups end at frame boundaries, so a lost packet is rebuilt as soon as its frame's repair arrives, without a round trip. Chrome ignores FlexFEC for H.264 and H.265, so it isn't sent for those. With retransmissions disabled and 3% loss, it let Chrome decode 3.3x (VP9) and 1.4x (AV1) as many frames. With retransmissions on, at 40–80ms round trips, it made no measurable latency difference in testing.
+- **Experimental congestion control.** Choose GCC + Loss V2 in the web viewer or append `?cc=loss-v2` to a source URL. This reconnects using the [Pion BWE fork](https://github.com/kevmo314/bwe) with its GCC delay controller and LossBasedBweV2 packet model. Check `lossReady`, `averageLoss`, `inherentLoss` and `lossState` in `/api/stats`. Select GCC to return to the default Pion interceptor controller. Neither mode sends synthetic probes. Default GCC checks its estimate against half-second windows of acknowledged video delivery. A short feedback stall can hold the cap, sustained queueing or loss lowers it, and clean delivery lets the encoder recover gradually. The per-viewer stats include `mediaDeliveryBps`, `mediaLoss`, and `minQueueMs` (estimated forward queuing above the recent baseline).
+- **Video repair.** H.264, H.265, AV1, VP9 and VP8 can negotiate FlexFEC-03 and RTX independently. FlexFEC sends interleaved XOR parity at frame boundaries or every 48 packets, whichever comes first. The target is 10–50% depending on loss, rounded up to at least one repair packet per group. Small frames can therefore have higher overhead. NACK requests use a separate RTX stream when offered, otherwise the original stream. Check each viewer's `rtxNegotiated`, `flexFecNegotiated`, `rtxPacketsSent` and `flexFecPacketsSent` in `/api/stats`. Receiver support varies. Sent counters alone cannot tell you how many lost packets the browser recovered.
 - **Zero playout delay.** The server stamps every video packet with the `playout-delay` RTP header extension (min=max=0), and the client sets `jitterBufferTarget = 0`. Chrome then renders each frame as soon as it's decoded.
 - **Resolution scaling.** When the bitrate congestion control allows falls below about 0.02 bits per pixel at 30 fps (≈3 Mbps for 3440×1440), the stream drops to half size in each dimension (1/4 of the pixels), and again to 1/16, after 2 seconds. It grows back one step once the larger size would get 0.05 bpp for 10 seconds, since each switch costs a keyframe. The viewer scales the picture up, and input stays mapped to the full screen. On Windows, GPU frames are scaled through the capture texture's mip chain; elsewhere (and for CPU frames) a box filter takes about 3ms for 3440×1440.
 - **Playback buffer (optional).** Over a jittery network (e.g. a long intercontinental path), frames arrive in clumps, and rendering each one immediately makes video stutter. The viewer's buffer picker (Live, 50–750ms, or `?smooth=<ms>`) leaves the playout-delay extension out of the offer and sets `jitterBufferTarget` on both tracks instead, so playback is even and audio stays roughly in step, at that much extra latency. Sizes change in place; switching to or from Live reconnects. `/api/stats` shows each viewer's frame-interval spread to judge it.
 - **Opus.** 10ms frames in `RESTRICTED_LOWDELAY` mode.
-- **Input channels.** Mouse moves use an unordered, no-retransmit data channel: a lost position is simply replaced by the next one. Buttons and keys use a reliable channel and carry their own coordinates. Keys are sent as physical key codes (`KeyboardEvent.code`).
+- **Input channels.** The web viewer requests high WebRTC priority for gamepads and keyboard input. Gamepad button transitions and unplug events travel on both a reliable ordered channel and the fast unordered channel. Sequence numbers prevent stale updates from overriding newer input. Stick positions are coalesced during congestion and held state refreshes every 50 ms. Mouse moves use an unordered, no-retransmit data channel: a lost position is simply replaced by the next one. Buttons and keys use a reliable channel and carry their own coordinates. Keys are sent as physical key codes (`KeyboardEvent.code`).
 - **Local cursor.** The cursor is not captured. The browser's own pointer is the cursor, so it never lags. Host shape changes travel over the reliable input channel as CSS names or PNG images with hotspots; each viewer caches shapes by ID. PNGs retain host-pixel sizing, capped at 128 pixels. Windows reports cursor visibility; macOS visibility is best effort. X11 recognizes transparent cursor shapes as hidden, but XFixes does not expose visibility changes made with `XFixesHideCursor`.
 
 ### Measuring latency
@@ -101,16 +115,37 @@ Linux release binaries include experimental NVENC support. Select an encoder exp
 ./urdp -addr 127.0.0.1:8000 -encoder libav-h264_nvenc
 ```
 
-HEVC and AV1 use `libav-hevc_nvenc` and `libav-av1_nvenc` on supported GPUs. The default encoder selection is unchanged. NVENC handles compression. X11 capture and color conversion still use system memory.
+HEVC and AV1 use `libav-hevc_nvenc` and `libav-av1_nvenc` on supported GPUs. The default encoder selection is unchanged. Standard builds capture and convert frames in system memory before NVENC compresses them.
 
 For a development build, install `libavcodec-dev` and `libavutil-dev` from a distribution that enables NVENC and run `go build -tags libav .`. To test H.264 encoding on the GPU, run `URDP_TEST_NVENC=1 go test -count=1 -tags libav -run TestLinuxNVENC ./internal/encoder`.
 
 #### Hardware encoding (VA-API)
 
-H.264 and HEVC can be encoded on the GPU through VA-API (`vaapi-h264`, `vaapi-hevc`). **These backends are experimental: they haven't run on a real GPU yet, so they're only used when you pass `-encoder vaapi-h264` (or `vaapi-hevc`).** If the device, driver or profile is missing, the server falls back to software. The low-power (fixed-function) entrypoint is used when the driver has one. Frames are IDR and P only, with CBR and a 100ms HRD buffer (or VBR or CQP when that's all the driver offers). urdp writes the parameter sets and slice headers itself, as FFmpeg does.
+H.264 and HEVC can be encoded on the GPU through VA-API (`vaapi-h264`, `vaapi-hevc`). These experimental backends require an explicit `-encoder vaapi-h264` or `-encoder vaapi-hevc`. If the device, driver or profile is missing, the server falls back to software. The low-power (fixed-function) entrypoint is used when the driver has one. Frames are IDR and P only, with CBR and a 100ms HRD buffer (or VBR or CQP when that's all the driver offers). urdp writes the parameter sets and slice headers itself, as FFmpeg does.
 
 - urdp needs read/write access to `/dev/dri/renderD128`, which the `render` group normally gives (`sudo usermod -aG render $USER`), and a VA driver such as `intel-media-va-driver` or `mesa-va-drivers`. `vainfo` lists what the driver can encode. Set `URDP_VAAPI_DEVICE` to use a different render node.
-- **Not yet tested on real hardware.** The packed headers are checked against FFmpeg's parser, but no encode has been run on a GPU. Under WSL2 with kernel 6.18, Mesa's d3d12 VA driver can't initialize, because libdrm doesn't recognize the new `faux` bus that `/dev/dri` sits on.
+- H.264 encoding has been tested on AMD Raphael with Mesa radeonsi. Under WSL2 with kernel 6.18, Mesa's d3d12 VA driver can't initialize, because libdrm doesn't recognize the new `faux` bus that `/dev/dri` sits on.
+
+#### Experimental GPU capture on Xorg
+
+Install `libxpresent-dev` for both builds below. Xorg updates drive capture, with `-fps` limiting the average rate. When the captured drawable reports a Present completion, urdp uses its presentation time for RTP. XDamage covers other updates, including child windows whose Present events are unavailable on the root. The `xpresent` build tag also enables presentation timing without GPU capture.
+
+These optional build tags keep full-desktop frames on the GPU after the first CPU frame. Use a local Xorg display at depth 24, with the display and encoder on the same GPU. The server logs `GPU frames` when the path is active. Individual windows, single monitors, scaled streams and unsupported configurations use the existing CPU capture path.
+
+- **NVIDIA** uses GLX texture binding, an OpenGL 4.3 compute shader and CUDA interop. In addition to the libav build dependencies, install OpenGL development headers and NVIDIA's nv-codec-headers (`ffnvcodec.pc`). The FFmpeg build needs CUDA hardware contexts and NVENC.
+  ```sh
+  go build -tags libav,nvgl -o bin/urdp .
+  bin/urdp -addr 127.0.0.1:8000 -encoder libav-h264_nvenc
+  ```
+- **VA-API** imports a single-plane Xorg pixmap through DRI3 1.2 and DMA-BUF, then uses the driver's video processor for NV12 conversion. This requires `libxcb-dri3-dev`, DRM PRIME 2 import and VA video processing support. Tested on AMD Raphael. Intel and discrete Radeon hardware remain unverified.
+  ```sh
+  go build -tags vadri3 -o bin/urdp .
+  bin/urdp -addr 127.0.0.1:8000 -encoder vaapi-h264
+  ```
+
+Combine the tags with `-tags libav,nvgl,vadri3` to build both paths. To check the initial frame, GPU handoff and return to CPU capture on a test display, run `URDP_TEST_X11_GPU=vaapi-h264 go test -count=1 -tags vadri3 -run TestX11GPU ./internal/encoder`. For NVIDIA substitute `libav-h264_nvenc` and `-tags libav,nvgl`.
+
+**Only on a disposable Xorg display**, `URDP_TEST_PRESENT=libav-h264_nvenc go test -v -count=1 -tags libav,nvgl -run TestX11PresentPacing ./internal/encoder` draws moving bars over the root desktop. It measures presentation to encoded packet latency with 60 Hz and 120 Hz producers at a 60 fps cap.
 
 #### Viewer devices
 
@@ -128,6 +163,41 @@ The viewer's microphone, webcam and gamepads can appear on the host as virtual d
   sudo usermod -aG input $USER
   ```
 
+### Host settings
+
+Open **Settings** in the web UI (or `/settings`) to save frame rate, maximum
+video bitrate, audio bitrate, and encoder defaults. Streaming defaults take
+effect after restarting urdp. Explicit `-fps`, `-bitrate`, `-audio`, and
+`-encoder` flags override saved values; the page lists any active overrides.
+Settings use the same access policy as the rest of the UI, with no separate
+admin login. The existing host and cross-site request checks still apply.
+
+The settings file is `%AppData%\urdp\settings.json` on Windows and
+`$XDG_CONFIG_HOME/urdp/settings.json` (normally `~/.config/urdp/settings.json`)
+on Linux. Use `-config /absolute/path/settings.json` to choose another file.
+
+On Windows, **Start on system startup** installs an automatic Windows service
+running as LocalSystem. It starts urdp in the physical console session at boot,
+before anyone signs in, and restarts the server if it exits or the console
+session changes. Changing the setting requires administrator approval (a UAC
+prompt on the host). Enabling takes effect on the next boot, avoiding a second
+server competing with the current process for the same port. Disabling prevents
+future automatic starts; the current server continues running.
+
+The service preserves the executable location, explicit server arguments and
+absolute settings path, including a password supplied through `URDP_PASSWORD`
+(recorded as a service argument). Keep the executable and settings file at those
+locations.
+It replaces the old current-user sign-in registration when enabled; if you used
+that version, enable the setting again to migrate. The setting is machine-wide.
+Service diagnostics are written to `%ProgramData%\urdp\startup.log`.
+Because the service's server runs as SYSTEM, it follows the input desktop: UAC
+prompts, the lock screen and Ctrl+Alt+Del's secure desktop are streamed and
+take keyboard and mouse input. A server started normally (even "as
+administrator") can't reach them: Windows keeps other processes off the secure
+desktop and drops their injected input into elevated prompts. Automatic startup
+on other platforms is not yet supported.
+
 ### Windows
 
 Cross-compile from Linux or WSL with mingw-w64. The result is a single `urdp.exe` with statically linked codecs and an embedded camera DLL:
@@ -139,14 +209,18 @@ make windows    # builds codecs and camera source, then bin/urdp.exe
 
 #### Hardware encoding (Windows)
 
-`make windows` builds a minimal static FFmpeg (only libavcodec/libavutil with the AMF, NVENC and Media Foundation encoders and D3D11 frames; about 10 MB) and links it in. The vendor runtimes are loaded only when an encoder opens, so `urdp.exe` still starts on machines without them.
+`make windows` builds a minimal static FFmpeg 9.1 (only libavcodec/libavutil with the AMF, NVENC and Media Foundation encoders and D3D11 frames; about 10 MB) and links it in. The vendor runtimes are loaded only when an encoder opens, so `urdp.exe` still starts on machines without them.
 
+- **Frame pacing.** Capture uses DXGI or Windows Graphics Capture presentation timestamps to schedule the next wait at the configured FPS cap. A single-monitor desktop waits directly on Desktop Duplication. Multiple monitors still use a shared polling loop.
+- **Bitrate changes.** The Windows build applies `scripts/ffmpeg-amf-reconf.patch` to FFmpeg 9.1. It adds runtime CBR updates for AMD H.264, HEVC and AV1 through `avcodec_encode_reconfigure`. The patch also guards a missing target object during FFmpeg’s option validation dry run. URDP updates the target, peak and 100 ms VBV together. Verify on AMD hardware with `TestAMFBitrate` and `URDP_TEST_ENCODER` set to `h264_amf`, `hevc_amf` or `av1_amf`.
 - **Zero-copy.** Desktop Duplication frames stay on the GPU: monitors on the same adapter share one D3D11 device, dirty rectangles are copied texture-to-texture (also when stitching monitors), and the encoder gets the BGRA texture with one GPU copy into FFmpeg's frame pool; AMF converts it to BT.709 YUV itself. Rotated monitors and the GDI fallback still produce CPU frames, which are uploaded. On an RX 7900 XTX this halves encode time (3440×1440 H.264: 3.6ms vs 7.7ms from CPU memory; 4880×2560 HEVC: 7.6ms vs 18.4ms) and skips the CPU readback of changed frames.
 - **No added latency.** Each encoder is forced into its low-latency mode (no B-frames, no lookahead, one frame in flight, forced IDR on request) and must return each frame's packet before the next frame is submitted; one that holds frames back is refused. One hardware session runs at a time.
 - **AMD AMF** (`libav-h264_amf`, `libav-hevc_amf`, `libav-av1_amf`) is tested and used automatically. H.264 tops out at 4096 pixels wide, so a wider desktop falls back to x264 (use H.265). RDNA3's AV1 encoder pads widths to a multiple of 64, which WebRTC can't crop, so it is refused at those sizes.
 - **NVENC and Media Foundation** (`libav-h264_nvenc`, `libav-hevc_nvenc`, `libav-av1_nvenc`, `libav-h264_mf`, `libav-hevc_mf`) haven't been tested on real hardware yet, so they're only used when named with `-encoder`.
 
 `go test -tags libav ./internal/encoder -run TestLibavD3D11` with `URDP_TEST_ENCODER=h264_amf` (and `WSLENV=URDP_TEST_ENCODER` when running from WSL) encodes a texture through the GPU path and the CPU path; `URDP_TEST_DUMP` saves the streams for checking colors with a decoder. `-run TestLibavD3D11Moving` encodes content that changes on every row and every frame (`URDP_TEST_SIZE=3440x1440` to pick a size); check the dumps with `scripts/check-moving.py <dump> h264 <WxH>`. FFmpeg's default D3D11 texture array is avoided: AMF reads BGRA array slices with 32-row blocks swapped.
+
+To measure presentation-to-packet latency on an active Windows desktop, set `URDP_TEST_WINDOWS_PACING=libav-h264_amf` and run `go test -tags libav ./internal/encoder -run TestWindowsPresentPacing -count=1 -v` while moving a window. Set `URDP_TEST_SOURCE=display1` to isolate one monitor. The test encodes in memory for four seconds and excludes network and viewer time.
 
 On Windows x64, run `urdp.exe -install-drivers` once. It requests elevation once,
 installs bundled Microsoft-signed gamepad/USB-IP drivers, and prints whether a

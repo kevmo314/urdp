@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/kevmo314/urdp/internal/capture"
 	"github.com/kevmo314/urdp/internal/encoder"
 	"github.com/kevmo314/urdp/internal/server"
+	"github.com/kevmo314/urdp/internal/settings"
 	"github.com/kevmo314/urdp/internal/usbip"
 )
 
@@ -28,19 +30,20 @@ var webFS embed.FS
 
 func main() {
 	var (
-		addr      = flag.String("addr", ":8000", "HTTP listen address")
-		fps       = flag.Int("fps", 60, "capture/encode frame rate")
-		bitrate   = flag.Int("bitrate", 20000, "maximum video bitrate in kbps")
-		keyint    = flag.Int("keyint", 30, "seconds between periodic keyframes (they're also sent whenever a viewer reports loss)")
-		audioKbps = flag.Int("audio", 128, "Opus bitrate in kbps (0 disables audio)")
-		stun      = flag.String("stun", "", "comma-separated STUN/TURN URLs, e.g. stun:stun.l.google.com:19302")
-		nat1to1   = flag.String("nat1to1", "", "comma-separated public IPs to advertise as host candidates")
-		hosts     = flag.String("hosts", "", "comma-separated hostnames clients may use to reach the server (IPs and localhost are always allowed)")
-		codecs    = flag.String("codecs", "h264,h265,av1,vp9,vp8", "video codec preference; viewers can also ask for one with ?codec=")
-		backend   = flag.String("encoder", "", `encoder backend: "" for automatic (hardware first), "hardware", "software", or a name such as "x264"`)
-		list      = flag.Bool("list", false, "list capturable windows and exit")
-		password  = flag.String("password", os.Getenv("URDP_PASSWORD"), "require this password (HTTP basic auth, any username); defaults to $URDP_PASSWORD")
-		usb       = flag.Bool("usb", false, "experimental: let viewers attach their USB devices (WebUSB) to this host via USB/IP")
+		configPath = flag.String("config", "", "settings file (default: user config directory/urdp/settings.json)")
+		addr       = flag.String("addr", ":8000", "HTTP listen address")
+		fps        = flag.Int("fps", 60, "capture/encode frame rate")
+		bitrate    = flag.Int("bitrate", 20000, "maximum video bitrate in kbps")
+		keyint     = flag.Int("keyint", 30, "seconds between periodic keyframes (they're also sent whenever a viewer reports loss)")
+		audioKbps  = flag.Int("audio", 128, "Opus bitrate in kbps (0 disables audio)")
+		stun       = flag.String("stun", "", "comma-separated STUN/TURN URLs, e.g. stun:stun.l.google.com:19302")
+		nat1to1    = flag.String("nat1to1", "", "comma-separated public IPs to advertise as host candidates")
+		hosts      = flag.String("hosts", "", "comma-separated hostnames clients may use to reach the server (IPs and localhost are always allowed)")
+		codecs     = flag.String("codecs", "h264,h265,av1,vp9,vp8", "video codec preference; viewers can also ask for one with ?codec=")
+		backend    = flag.String("encoder", "", `encoder backend: "" for automatic (hardware first), "hardware", "software", or a name such as "x264"`)
+		list       = flag.Bool("list", false, "list capturable windows and exit")
+		password   = flag.String("password", os.Getenv("URDP_PASSWORD"), "require this password (HTTP basic auth, any username); defaults to $URDP_PASSWORD")
+		usb        = flag.Bool("usb", false, "experimental: let viewers attach their USB devices (WebUSB) to this host via USB/IP")
 	)
 	flag.Parse()
 
@@ -59,12 +62,55 @@ func main() {
 		return
 	}
 
+	if *configPath == "" {
+		path, err := settings.DefaultPath()
+		if err != nil {
+			log.Fatal(err)
+		}
+		*configPath = path
+	}
+	path, err := filepath.Abs(*configPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	saved, err := settings.Load(path)
+	if err != nil {
+		log.Fatalf("load settings: %v", err)
+	}
+	explicit := map[string]bool{}
+	var overrides []string
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	for _, name := range []string{"fps", "bitrate", "audio", "encoder"} {
+		if explicit[name] {
+			overrides = append(overrides, "-"+name)
+		}
+	}
+	if !explicit["fps"] {
+		*fps = saved.FPS
+	}
+	if !explicit["bitrate"] {
+		*bitrate = saved.Bitrate
+	}
+	if !explicit["audio"] {
+		*audioKbps = saved.Audio
+	}
+	if !explicit["encoder"] {
+		*backend = saved.Encoder
+	}
+	startup, err := settings.PlatformStartup(path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	hostSettings := settings.New(path, saved, settings.Values{FPS: *fps, Bitrate: *bitrate, Audio: *audioKbps, Encoder: *backend}, overrides, startup)
+	log.Printf("settings: %s", path)
+
 	web, err := fs.Sub(webFS, "web")
 	if err != nil {
 		log.Fatal(err)
 	}
 	cfg := server.Config{
 		WebFS:     web,
+		Settings:  hostSettings,
 		Encoder:   encoder.Options{FPS: *fps, BitrateKbps: *bitrate, KeyintSeconds: *keyint, Backend: *backend},
 		AudioKbps: *audioKbps,
 	}

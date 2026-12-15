@@ -1,0 +1,77 @@
+import Foundation
+
+struct StreamOptions: Codable, Equatable {
+    var codec = ""
+    var lossV2 = false
+    var adaptive = false
+    var forwardPads = true
+
+    static func load(_ id: UUID) -> Self {
+        guard let data = UserDefaults.standard.data(forKey: "stream." + id.uuidString),
+              let value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        return value
+    }
+
+    func save(_ id: UUID) {
+        UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "stream." + id.uuidString)
+    }
+
+    // Omit the zero-delay extension to let WebRTC choose the playout delay.
+    func offerSDP(_ sdp: String) -> String {
+        guard adaptive else { return sdp }
+        return sdp.components(separatedBy: "\r\n").filter {
+            !($0.hasPrefix("a=extmap:") && $0.contains("http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"))
+        }.joined(separator: "\r\n")
+    }
+}
+
+/// Per-slot transition counters survive unplug until the peer is replaced.
+/// Reliable edges must be contiguous, even if motion has been coalesced.
+struct PadSender {
+    struct State: Equatable {
+        var buttons: [Float]
+        var axes: [Float]
+
+        static let neutral = State(buttons: Array(repeating: 0, count: 17), axes: Array(repeating: 0, count: 4))
+
+        var keys: [Int] {
+            buttons.enumerated().map { i, value in
+                if value > 0.5 { return 2 }
+                return (i == 6 || i == 7) && value > 0 ? 1 : 0
+            }
+        }
+    }
+
+    private var previous: State?
+    private var sequence = 0, edge = 0
+    private var sentAt = 0.0, changedAt = 0.0
+
+    mutating func update(_ state: State?, now: Double, congested: Bool,
+                         send: (Data, Bool) -> Bool) {
+        let transition = state?.keys != previous?.keys
+        let changed = state != previous
+        if !transition {
+            guard let state, !congested else { return }
+            let active = state.buttons.contains { $0 != 0 } || state.axes.contains { $0 != 0 }
+            let interval = active || now - changedAt < 0.15 ? 0.05 : 0.25
+            guard changed || now - sentAt >= interval else { return }
+        }
+        let next = edge + (transition ? 1 : 0)
+        var message: [String: Any] = ["i": index, "seq": sequence + 1, "edge": next]
+        if let state {
+            message["b"] = state.buttons
+            message["a"] = state.axes
+        } else {
+            message["gone"] = true
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: message), send(data, transition) else { return }
+        previous = state
+        sequence += 1
+        edge = next
+        sentAt = now
+        if changed { changedAt = now }
+    }
+
+    let index: Int
+    init(index: Int) { self.index = index }
+}

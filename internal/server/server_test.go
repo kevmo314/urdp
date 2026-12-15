@@ -438,6 +438,12 @@ func TestViewerDevices(t *testing.T) {
 		t.Fatal(err)
 	}
 	dc, _ := pc.CreateDataChannel("gamepad", nil)
+	buttons, err := pc.CreateDataChannel("gamepad-buttons", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buttonsOpen := make(chan struct{})
+	buttons.OnOpen(func() { close(buttonsOpen) })
 	opened := make(chan struct{})
 	dc.OnOpen(func() { close(opened) })
 
@@ -496,7 +502,12 @@ func TestViewerDevices(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("gamepad state not delivered")
 	}
-	dc.SendText(`{"i":0,"gone":true}`)
+	select {
+	case <-buttonsOpen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reliable gamepad channel did not open")
+	}
+	buttons.SendText(`{"i":0,"seq":1,"edge":1,"gone":true}`)
 	select {
 	case _, ok := <-pad.states:
 		if ok {

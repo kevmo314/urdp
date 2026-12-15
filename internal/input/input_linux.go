@@ -128,6 +128,14 @@ func (x *xtest) Focus(id uint64) error {
 	return nil
 }
 
+func (x *xtest) ResizeWindow(id uint64, width, height int) error {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	C.XResizeWindow(x.d, C.Window(id), C.uint(width), C.uint(height))
+	C.XFlush(x.d)
+	return nil
+}
+
 func (x *xtest) Close() error {
 	x.mu.Lock()
 	defer x.mu.Unlock()

@@ -139,12 +139,15 @@ func drain(t *webrtc.TrackRemote) {
 	}
 }
 
-// gamepadMsg is the "gamepad" data channel wire format, one per change:
+// gamepadMsg carries the full state. Web clients repeat transitions on
+// the reliable gamepad-buttons channel. Older clients omit seq and edge.
 //
 //	{"i":0,"b":[...17 button values...],"a":[lx,ly,rx,ry]}
 //	{"i":0,"gone":true}
 type gamepadMsg struct {
 	Index   int       `json:"i"`
+	Seq     uint64    `json:"seq"`
+	Edge    uint64    `json:"edge"`
 	Buttons []float64 `json:"b"`
 	Axes    []float64 `json:"a"`
 	Gone    bool      `json:"gone"`
@@ -158,6 +161,9 @@ type gamepads struct {
 
 	mu     sync.Mutex
 	pads   map[int]vdev.Gamepad
+	seq    [maxGamepads]uint64
+	edge   [maxGamepads]uint64
+	closed bool
 	failed bool
 }
 
@@ -170,6 +176,19 @@ func (g *gamepads) handle(data []byte) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.closed {
+		return
+	}
+	// Never roll back a stick position or skip a button transition.
+	// A gap means the ordered copy is still in flight. Keep counters
+	// across unplug so late packets cannot resurrect a controller.
+	i := m.Index
+	if m.Seq != 0 || g.seq[i] != 0 {
+		if m.Seq <= g.seq[i] || m.Edge < g.edge[i] || m.Edge > g.edge[i]+1 {
+			return
+		}
+		g.seq[i], g.edge[i] = m.Seq, m.Edge
+	}
 	if g.pads == nil {
 		g.pads = map[int]vdev.Gamepad{}
 	}
@@ -207,6 +226,7 @@ func (g *gamepads) handle(data []byte) {
 func (g *gamepads) close() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.closed = true
 	for i, p := range g.pads {
 		p.Close()
 		delete(g.pads, i)

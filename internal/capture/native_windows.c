@@ -65,7 +65,7 @@ static HRESULT create_gpu_texture(capture_native *s, D3D11_TEXTURE2D_DESC desc) 
     desc.ArraySize = 1;
     desc.SampleDesc = (DXGI_SAMPLE_DESC){1, 0};
     desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (level ? D3D11_BIND_RENDER_TARGET : 0);
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | ((level || s->outputs) ? D3D11_BIND_RENDER_TARGET : 0);
     desc.CPUAccessFlags = 0;
     desc.MiscFlags = level ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
     RELEASE(s->srv);
@@ -271,7 +271,7 @@ static long open_output(unsigned int adapter, unsigned int output, ID3D11Device 
 long capture_open_display(unsigned int adapter, unsigned int output, capture_native **out) {
     return open_output(adapter, output, NULL, out);
 }
-static HRESULT composite_init(capture_native *s) {
+static HRESULT open_desktop(capture_native *s) {
     capture_display *displays = NULL;
     int count = 0;
     HRESULT hr = capture_displays(&displays, &count);
@@ -280,6 +280,14 @@ static HRESULT composite_init(capture_native *s) {
     if (!count) {
         free(displays);
         return DXGI_ERROR_NOT_FOUND;
+    }
+    // A one-monitor desktop can block on AcquireNextFrame directly.
+    // Avoid the compositor polling loop and the second texture copy.
+    if (count == 1) {
+        s->adapter_index = displays[0].adapter;
+        s->output_index = displays[0].output;
+        free(displays);
+        return desktop_init(s);
     }
     s->outputs = calloc(count, sizeof(*s->outputs));
     if (!s->outputs) {
@@ -319,24 +327,26 @@ static HRESULT composite_bounds(capture_native *s, int force, int *reset) {
     r.h = bottom - r.y;
     int have = s->gpu_mode ? s->gpu != NULL : s->composite != NULL;
     *reset = force || !have || memcmp(&r, &s->rect, sizeof(r));
-    if (*reset && s->gpu_mode) {
+    if (!*reset)
+        return S_OK;
+    if (s->gpu_mode) {
         D3D11_TEXTURE2D_DESC desc = {(UINT)r.w, (UINT)r.h, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
                                      D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
         HRESULT hr = create_gpu_texture(s, desc);
         if (FAILED(hr))
             return hr;
         // Monitors needn't tile the bounding box; keep the gaps black.
-        unsigned char *black = calloc((size_t)r.w, 4);
-        if (black) {
-            for (int y = 0; y < r.h; y++) {
-                D3D11_BOX row = {0, (UINT)y, 0, (UINT)r.w, (UINT)y + 1, 1};
-                ID3D11DeviceContext_UpdateSubresource(s->context, (ID3D11Resource *)s->gpu, 0, &row,
-                                                      black, r.w * 4, 0);
-            }
-            free(black);
+        ID3D11RenderTargetView *view = NULL;
+        hr = ID3D11Device_CreateRenderTargetView(s->device, (ID3D11Resource *)s->gpu, NULL, &view);
+        if (FAILED(hr)) {
+            RELEASE(s->gpu);
+            return hr;
         }
+        const FLOAT black[4] = {0};
+        ID3D11DeviceContext_ClearRenderTargetView(s->context, view, black);
+        RELEASE(view);
         s->rect = r;
-    } else if (*reset) {
+    } else {
         size_t size = (size_t)r.w * r.h * 4;
         unsigned char *p = calloc(1, size);
         if (!p)
@@ -357,8 +367,8 @@ long capture_open(uint64_t hwnd, capture_native **out) {
         return E_OUTOFMEMORY;
     s->hwnd = (HWND)(uintptr_t)hwnd;
     capture_rect r;
-    HRESULT hr = hwnd ? capture_bounds(s, &r) : composite_init(s);
-    if (SUCCEEDED(hr) && !hwnd) {
+    HRESULT hr = hwnd ? capture_bounds(s, &r) : open_desktop(s);
+    if (SUCCEEDED(hr) && s->outputs) {
         int reset;
         hr = composite_bounds(s, 0, &reset);
     }
@@ -758,7 +768,8 @@ static HRESULT composite_frame(capture_native *s, unsigned int timeout_ms) {
             capture_native *o = s->outputs[i];
             capture_image image;
             capture_rect previous = o->rect;
-            HRESULT hr = capture_frame(o, &image, 0);
+            // The outer capture_frame already joined the input desktop.
+            HRESULT hr = frame(o, &image, 0);
             if (FAILED(hr))
                 return hr;
             int reset;

@@ -1,0 +1,62 @@
+name: tvOS TestFlight
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tvos/urdp/**'
+      - 'tvos/project.yml'
+      - 'tvos/scripts/**'
+      - 'tvos/tests/**'
+      - '.github/workflows/testflight.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tvos-testflight
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    environment: testflight
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install release tools
+        run: |
+          brew install xcodegen
+          python3 -m venv "$RUNNER_TEMP/asc"
+          "$RUNNER_TEMP/asc/bin/pip" install 'PyJWT[crypto]>=2.10,<3'
+      - name: Test stream settings and controller delivery
+        working-directory: tvos
+        run: |
+          swiftc urdp/StreamOptions.swift tests/main.swift -o "$RUNNER_TEMP/urdp-tests"
+          "$RUNNER_TEMP/urdp-tests"
+      - name: Sign and upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ vars.ASC_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_API_ISSUER_ID || 'f26d2ee4-9a34-4d5b-8a48-b6b9ad7d7a4c' }}
+          ASC_API_PRIVATE_KEY: ${{ secrets.ASC_API_PRIVATE_KEY }}
+          APPLE_DISTRIBUTION_CERTIFICATE_P12: ${{ secrets.APPLE_DISTRIBUTION_CERTIFICATE_P12 }}
+          PROFILE_NAME: urdp tvOS TestFlight CI
+          UPLOAD: "1"
+        run: |
+          if [[ -z "$ASC_API_PRIVATE_KEY" || -z "$APPLE_DISTRIBUTION_CERTIFICATE_P12" || ! "$ASC_KEY_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::Check the testflight environment signing credentials described in tvos/README.md."
+            exit 1
+          fi
+          umask 077
+          export ASC_KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          export DIST_P12="$RUNNER_TEMP/urdp.p12"
+          export PYTHON="$RUNNER_TEMP/asc/bin/python"
+          trap 'rm -f "$ASC_KEY_PATH" "$DIST_P12"' EXIT
+          printf '%s' "$ASC_API_PRIVATE_KEY" > "$ASC_KEY_PATH"
+          printf '%s' "$APPLE_DISTRIBUTION_CERTIFICATE_P12" | base64 --decode > "$DIST_P12"
+          unset ASC_API_PRIVATE_KEY APPLE_DISTRIBUTION_CERTIFICATE_P12
+          tvos/scripts/release.sh

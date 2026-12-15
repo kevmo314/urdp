@@ -45,6 +45,36 @@ static DWORD input_send(DWORD flags, DWORD data, WORD scan, int keyboard) {
     windesk_leave(d);
     return err;
 }
+static int input_caret(void) {
+    windesk_scope d = windesk_enter();
+    GUITHREADINFO info = {0};
+    info.cbSize = sizeof(info);
+    int found = GetGUIThreadInfo(0, &info) && info.hwndCaret && info.hwndFocus;
+    windesk_leave(d);
+    return found;
+}
+static DWORD input_resize(uint64_t id, int width, int height) {
+    HWND hwnd = (HWND)(uintptr_t)id;
+    if (!IsWindow(hwnd))
+        return ERROR_INVALID_WINDOW_HANDLE;
+    if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME))
+        return ERROR_NOT_SUPPORTED;
+    if (IsZoomed(hwnd) || IsIconic(hwnd)) {
+        if (!SendMessageTimeoutW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0, SMTO_ABORTIFHUNG, 500, NULL))
+            return ERROR_TIMEOUT;
+    }
+    // WGC and PrintWindow both crop to the client area. SetWindowPos takes
+    // the outer dimensions, including the invisible resize borders.
+    RECT outer, client;
+    if (!GetWindowRect(hwnd, &outer) || !GetClientRect(hwnd, &client))
+        return ERROR_INVALID_WINDOW_HANDLE;
+    width += outer.right - outer.left - client.right;
+    height += outer.bottom - outer.top - client.bottom;
+    if (!SetWindowPos(hwnd, NULL, 0, 0, width, height,
+                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS))
+        return ERROR_ACCESS_DENIED;
+    return 0;
+}
 static DWORD input_focus(uint64_t id) {
     // While a secure desktop (UAC, lock screen) has the input, raising the
     // streamed window would only steal focus from that prompt.
@@ -90,6 +120,7 @@ import "C"
 import (
 	"fmt"
 	"sync"
+	"unicode/utf16"
 )
 
 var dpiOnce sync.Once
@@ -155,6 +186,22 @@ func (i *windowsInjector) Key(k Key, down bool) error {
 		flags |= C.KEYEVENTF_KEYUP
 	}
 	return inputError("key", C.input_send(flags, 0, C.WORD(k.Scan&0xff), 1))
+}
+func (i *windowsInjector) HasCaret() bool { return C.input_caret() != 0 }
+
+func (i *windowsInjector) Text(r rune) error {
+	for _, unit := range utf16.Encode([]rune{r}) {
+		for _, flags := range []C.DWORD{C.KEYEVENTF_UNICODE, C.KEYEVENTF_UNICODE | C.KEYEVENTF_KEYUP} {
+			if err := inputError("text", C.input_send(flags, 0, C.WORD(unit), 1)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (i *windowsInjector) ResizeWindow(id uint64, width, height int) error {
+	return inputError("resize window", C.input_resize(C.uint64_t(id), C.int(width), C.int(height)))
 }
 func (i *windowsInjector) Focus(id uint64) error {
 	return inputError("focus window", C.input_focus(C.uint64_t(id)))

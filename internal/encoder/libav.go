@@ -15,6 +15,7 @@ package encoder
 /*
 #cgo pkg-config: libavcodec libavutil
 #include <libavcodec/avcodec.h>
+#include <libavutil/dict.h>
 #include <libavutil/opt.h>
 #include <libavutil/frame.h>
 #include <libavutil/error.h>
@@ -72,7 +73,8 @@ static void coded_padding(AVCodecContext *c, int *right, int *bottom) {
 
 static AVFrame *alloc_frame(AVCodecContext *c, int *err) {
 	AVFrame *f = av_frame_alloc();
-	f->format = c->pix_fmt;
+	if (!f) { *err = AVERROR(ENOMEM); return NULL; }
+	f->format = AV_PIX_FMT_NV12;
 	f->width = c->width;
 	f->height = c->height;
 	if ((*err = av_frame_get_buffer(f, 64)) < 0) { av_frame_free(&f); return NULL; }
@@ -80,8 +82,6 @@ static AVFrame *alloc_frame(AVCodecContext *c, int *err) {
 }
 
 static int send(AVCodecContext *c, AVFrame *f, int64_t pts, int key) {
-	int r = av_frame_make_writable(f);
-	if (r < 0) return r;
 	f->pts = pts;
 	f->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 	if (key) f->flags |= AV_FRAME_FLAG_KEY; else f->flags &= ~AV_FRAME_FLAG_KEY;
@@ -94,10 +94,28 @@ static int pkt_is_key(AVPacket *p) { return (p->flags & AV_PKT_FLAG_KEY) != 0; }
 static void errstr(int e, char *buf, int n) { av_strerror(e, buf, n); }
 
 static int set_bitrate(AVCodecContext *c, int kbps) {
-	// Most hardware wrappers re-read these on the next frame.
-	c->bit_rate = (int64_t)kbps * 1000;
-	c->rc_max_rate = (int64_t)kbps * 1000;
-	c->rc_buffer_size = kbps * 100;
+	if (kbps <= 0 || kbps > INT_MAX / 100)
+		return AVERROR(EINVAL);
+	int64_t rate = (int64_t)kbps * 1000;
+#ifdef AV_CODEC_CAP_ENCODER_RECONF
+	if (c->codec->capabilities & AV_CODEC_CAP_ENCODER_RECONF) {
+		AVDictionary *opts = NULL;
+		int ret = av_dict_set_int(&opts, "b", rate, 0);
+		if (ret >= 0) ret = av_dict_set_int(&opts, "maxrate", rate, 0);
+		if (ret >= 0) ret = av_dict_set_int(&opts, "bufsize", rate / 10, 0);
+		if (ret >= 0) ret = avcodec_encode_reconfigure(c, &opts);
+		av_dict_free(&opts);
+		return ret;
+	}
+#endif
+	// Unpatched AMF reads these fields only at open. Don't report a
+	// successful rate change when linked against such a system library.
+	if (strstr(c->codec->name, "_amf"))
+		return AVERROR(ENOSYS);
+	// NVENC still picks up changed context fields on the next frame.
+	c->bit_rate = rate;
+	c->rc_max_rate = rate;
+	c->rc_buffer_size = rate / 10;
 	return 0;
 }
 */
@@ -202,8 +220,7 @@ type libavEncoder struct {
 	buf   []byte
 	// verified is set once enough frames have come out synchronously.
 	verified int
-	// gpu: the encoder takes frames in GPU memory (see libav_windows.go):
-	// hw is the frame handed to it, bgra stages CPU frames for upload.
+	// GPU encoders submit hw. On Windows bgra stages CPU frames for upload.
 	gpu    bool
 	device any
 	// blocking: receive_packet waits in the driver, so poll without sleeping.
@@ -226,7 +243,7 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 	hwSession.Lock()
 	if hwBusy {
 		hwSession.Unlock()
-		return nil, errors.New("another hardware encode session is active")
+		return nil, ErrHardwareBusy
 	}
 	hwBusy = true
 	hwSession.Unlock()
@@ -294,10 +311,9 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 			return nil, err
 		}
 		e.ctx = ctx
-		e.nv12 = NV12{Width: w, Height: h}
-		if e.frame = C.alloc_frame(ctx, &cerr); e.frame == nil {
+		if err := e.allocCPU(); err != nil {
 			C.avcodec_free_context(&e.ctx)
-			return nil, averr("frame", cerr)
+			return nil, err
 		}
 	}
 	e.pkt = C.av_packet_alloc()
@@ -312,7 +328,9 @@ func (e *libavEncoder) AcceptsGPUFrames() bool { return e.gpu }
 func (e *libavEncoder) Codec() Codec     { return e.codec }
 func (e *libavEncoder) Size() (int, int) { return e.w, e.h }
 func (e *libavEncoder) SetBitrate(k int) error {
-	C.set_bitrate(e.ctx, C.int(k))
+	if ret := C.set_bitrate(e.ctx, C.int(k)); ret < 0 {
+		return averr("set bitrate", ret)
+	}
 	return nil
 }
 
@@ -326,21 +344,44 @@ func (e *libavEncoder) Encode(f *capture.Frame, ptsMs int64, keyframe bool) ([]b
 	if f.Pix == nil {
 		return nil, false, errors.New("libav: frame has no CPU pixels")
 	}
-	// Convert directly into the encoder's planes. If the codec still
-	// holds a reference, make_writable copies the previous picture into
-	// a new buffer. Rebind both slices before applying dirty rectangles.
+	if err := e.convertCPU(f); err != nil {
+		return nil, false, err
+	}
+	if err := e.submit(e.frame, ptsMs, keyframe); err != nil {
+		return nil, false, err
+	}
+	return e.receive()
+}
+
+func (e *libavEncoder) allocCPU() error {
+	var err C.int
+	if e.frame = C.alloc_frame(e.ctx, &err); e.frame == nil {
+		return averr("frame", err)
+	}
+	e.nv12 = NV12{Width: e.w, Height: e.h}
+	return nil
+}
+
+func (e *libavEncoder) convertCPU(f *capture.Frame) error {
+	// Convert straight into the encoder frame. If the codec retained a
+	// reference, make_writable copies the previous pixels to a new buffer,
+	// preserving untouched regions. Refresh both views and strides afterward.
 	if r := C.av_frame_make_writable(e.frame); r < 0 {
-		return nil, false, averr("frame", r)
+		return averr("frame", r)
 	}
 	p := &e.nv12
 	p.YStride, p.UVStride = int(e.frame.linesize[0]), int(e.frame.linesize[1])
 	p.Y = unsafe.Slice((*byte)(unsafe.Pointer(e.frame.data[0])), p.YStride*e.h)
 	p.UV = unsafe.Slice((*byte)(unsafe.Pointer(e.frame.data[1])), p.UVStride*e.h/2)
 	p.Convert(f)
-	if r := C.send(e.ctx, e.frame, C.int64_t(ptsMs), cbool(keyframe)); r < 0 {
-		return nil, false, averr("send frame", r)
+	return nil
+}
+
+func (e *libavEncoder) submit(frame *C.AVFrame, ptsMs int64, keyframe bool) error {
+	if r := C.send(e.ctx, frame, C.int64_t(ptsMs), cbool(keyframe)); r < 0 {
+		return averr("send frame", r)
 	}
-	return e.receive()
+	return nil
 }
 
 // receive waits for the packet of the frame just sent.
@@ -377,6 +418,7 @@ func (e *libavEncoder) Close() {
 		return
 	}
 	C.av_packet_free(&e.pkt)
+	e.nv12 = NV12{}
 	C.av_frame_free(&e.frame)
 	C.av_frame_free(&e.hw)
 	C.av_frame_free(&e.bgra)

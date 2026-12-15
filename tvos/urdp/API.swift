@@ -24,7 +24,7 @@ struct Server: Codable, Identifiable, Hashable {
 
 /// One streamable source: the whole desktop, a display or a window.
 struct Source: Identifiable, Hashable {
-    enum Kind: Hashable { case desktop, display, window }
+    enum Kind: Hashable { case desktop, display, window, controller }
     /// The stream path without the leading slash: "", "display1", "0x1a00007".
     var id: String
     var kind: Kind
@@ -33,6 +33,8 @@ struct Source: Identifiable, Hashable {
     var width: Int
     var height: Int
     var icon: URL?
+    static let controller = Source(id: "controller", kind: .controller, title: "Gamepad Only",
+                                   subtitle: "No video or audio", width: 0, height: 0)
 }
 
 struct Info: Decodable {
@@ -135,11 +137,37 @@ struct API {
         return data
     }
 
+    struct HostSettings: Decodable {
+        var fps, bitrate, audio: Int
+        var encoder: String
+        var startOnStartup, startupSupported, restartRequired: Bool
+        var overrides: [String]?
+    }
+
+    func settings() async throws -> HostSettings { try await get("/api/settings") }
+
+    func saveSettings(_ settings: HostSettings) async throws -> HostSettings {
+        var r = request("/api/settings")
+        r.httpMethod = "PUT"
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONSerialization.data(withJSONObject: [
+            "fps": settings.fps, "bitrate": settings.bitrate, "audio": settings.audio,
+            "encoder": settings.encoder, "startOnStartup": settings.startOnStartup
+        ])
+        let (data, response) = try await URLSession.shared.data(for: r)
+        try check(data, response)
+        return try JSONDecoder().decode(HostSettings.self, from: data)
+    }
+
     /// Posts an SDP offer for a source and returns the answer SDP.
     /// Throws SourceGone if the source no longer exists.
-    func offer(source: String, sdp: String, codec: String = "") async throws -> String {
-        var r = request("/api/offer", query: [URLQueryItem(name: "source", value: source),
-                                               URLQueryItem(name: "codec", value: codec)])
+    func offer(source: Source, sdp: String, options: StreamOptions) async throws -> String {
+        let query = source.kind == .controller ? [URLQueryItem(name: "mode", value: "controller")] : [
+            URLQueryItem(name: "source", value: source.id),
+            URLQueryItem(name: "codec", value: options.codec),
+            URLQueryItem(name: "cc", value: options.lossV2 ? "loss-v2" : "")
+        ]
+        var r = request("/api/offer", query: query)
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try JSONSerialization.data(withJSONObject: ["type": "offer", "sdp": sdp])
@@ -186,6 +214,7 @@ final class ServerStore: ObservableObject {
     }
 
     func remove(_ server: Server) {
+        UserDefaults.standard.removeObject(forKey: "stream." + server.id.uuidString)
         servers.removeAll { $0.id == server.id }
         Keychain.set(server.id.uuidString, "")
         persist()

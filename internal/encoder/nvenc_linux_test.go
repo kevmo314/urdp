@@ -36,3 +36,28 @@ func TestLinuxNVENC(t *testing.T) {
 		}
 	}
 }
+
+// BenchmarkLinuxNVENC1080p includes BGRA conversion and synchronous H.264
+// encoding, excluding capture and encoder initialization.
+func BenchmarkLinuxNVENC1080p(b *testing.B) {
+	if os.Getenv("URDP_TEST_NVENC") != "1" {
+		b.Skip("set URDP_TEST_NVENC=1 to benchmark the NVIDIA encoder")
+	}
+	const w, h = 1920, 1080
+	enc, err := New(H264, w, h, Options{Backend: "libav-h264_nvenc", FPS: 60, BitrateKbps: 20000})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer enc.Close()
+	f, _, _ := capture.NewTestSource(w, h).Capture(0)
+	if _, _, err := enc.Encode(f, 0, true); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := range b.N {
+		if _, _, err := enc.Encode(f, int64((i+1)*1000/60), false); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+}

@@ -26,6 +26,7 @@ import (
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/cc"
 	"github.com/pion/interceptor/pkg/gcc"
+	"github.com/pion/interceptor/pkg/rtpfb"
 	"github.com/pion/webrtc/v4"
 
 	"github.com/kevmo314/urdp/internal/agent"
@@ -33,13 +34,15 @@ import (
 	"github.com/kevmo314/urdp/internal/capture"
 	"github.com/kevmo314/urdp/internal/encoder"
 	"github.com/kevmo314/urdp/internal/input"
+	"github.com/kevmo314/urdp/internal/settings"
 	"github.com/kevmo314/urdp/internal/usbip"
 	"github.com/kevmo314/urdp/internal/vdev"
 )
 
 type Config struct {
-	WebFS   fs.FS
-	Encoder encoder.Options
+	WebFS    fs.FS
+	Settings *settings.Store
+	Encoder  encoder.Options
 	// Codecs is the video codec preference when the viewer doesn't request
 	// one; nil means DefaultCodecs.
 	Codecs []encoder.Codec
@@ -88,6 +91,7 @@ type Server struct {
 	cursorPrevDone chan struct{}
 	cursorCurrent  *capture.Cursor
 	cursorSessions map[*session]bool
+	companions     map[*companion]bool // also guarded by cursorMu
 
 	audioOnce   sync.Once
 	audioTracks *audioTracks
@@ -134,7 +138,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Encoder.BitrateKbps <= 0 {
 		cfg.Encoder.BitrateKbps = 20000
 	}
-	if _, _, err := newAPI(cfg); err != nil {
+	if _, _, err := newAPI(cfg, false); err != nil {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, mux: http.NewServeMux(), pipelines: map[string]*pipeline{}}
@@ -151,14 +155,31 @@ func New(cfg Config) (*Server, error) {
 
 	}
 	s.mux.HandleFunc("GET /api/info", s.handleInfo)
+	s.mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	s.mux.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
 	s.mux.HandleFunc("GET /api/displays", s.handleDisplays)
 	s.mux.HandleFunc("GET /api/windows", s.handleWindows)
 	s.mux.HandleFunc("GET /api/windows/{id}/icon", s.handleIcon)
 	s.mux.HandleFunc("POST /api/offer", s.handleOffer)
 	s.mux.HandleFunc("GET /api/stats", s.handleStats)
 	if cfg.WebFS != nil {
+		for path, mime := range map[string]string{
+			"manifest.webmanifest": "application/manifest+json",
+			"sw.js":                "text/javascript",
+		} {
+			s.mux.HandleFunc("GET /"+path, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", mime)
+				http.ServeFileFS(w, r, cfg.WebFS, path)
+			})
+		}
 		static := http.FileServerFS(cfg.WebFS)
 		s.mux.Handle("GET /assets/", static)
+		s.mux.HandleFunc("GET /controller", func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFileFS(w, r, cfg.WebFS, "controller.html")
+		})
+		s.mux.HandleFunc("GET /settings", func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFileFS(w, r, cfg.WebFS, "settings.html")
+		})
 		// Every other path is a source id rendered by the same page:
 		// "/" is the desktop, "/0x1a00007" a window.
 		s.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
@@ -197,13 +218,21 @@ func (s *Server) allowedRequest(r *http.Request) bool {
 
 // newAPI builds a WebRTC API for one peer connection. It's per connection
 // so the congestion controller's bandwidth estimator can be tied to it.
-func newAPI(cfg Config) (*webrtc.API, func() cc.BandwidthEstimator, error) {
+func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, error) {
 	m := &webrtc.MediaEngine{}
 	fb := []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}, {Type: "goog-remb"}, {Type: "transport-cc"}}
 	for _, v := range videoCodecs {
 		if err := m.RegisterCodec(webrtc.RTPCodecParameters{
 			RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: v.mime, ClockRate: 90000, SDPFmtpLine: v.fmtp, RTCPFeedback: fb},
 			PayloadType:        v.pt,
+		}, webrtc.RTPCodecTypeVideo); err != nil {
+			return nil, nil, err
+		}
+		// Each primary video PT reserves the next PT for RTX. Pion maps
+		// both to the remote offer and retransmits on the FID repair SSRC.
+		if err := m.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: fmt.Sprintf("apt=%d", v.pt)},
+			PayloadType:        v.pt + 1,
 		}, webrtc.RTPCodecTypeVideo); err != nil {
 			return nil, nil, err
 		}
@@ -226,15 +255,32 @@ func newAPI(cfg Config) (*webrtc.API, func() cc.BandwidthEstimator, error) {
 
 	ir := &interceptor.Registry{}
 	maxBps := cfg.Encoder.BitrateKbps * 1000
+	feedback, err := rtpfb.NewInterceptor()
+	if err != nil {
+		return nil, nil, err
+	}
+	ir.Add(videoFeedbackFactory{feedback})
+	router := &feedbackRouter{}
 	gccFactory, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
+		if useV2 {
+			estimator, err := newLossV2(maxBps)
+			if err != nil {
+				return nil, err
+			}
+			return &repairBWE{BandwidthEstimator: estimator, router: router}, nil
+		}
 		// No pacer: smoothing packets out would add queueing delay to
 		// every frame, the opposite of what we want on a LAN.
-		return gcc.NewSendSideBWE(
+		estimator, err := gcc.NewSendSideBWE(
 			gcc.SendSideBWEInitialBitrate(maxBps),
 			gcc.SendSideBWEMinBitrate(minBitrate),
 			gcc.SendSideBWEMaxBitrate(maxBps),
 			gcc.SendSideBWEPacer(gcc.NewNoOpPacer()),
 		)
+		if err != nil {
+			return nil, err
+		}
+		return &repairBWE{BandwidthEstimator: estimator, router: router}, nil
 	})
 	if err != nil {
 		return nil, nil, err
@@ -243,8 +289,8 @@ func newAPI(cfg Config) (*webrtc.API, func() cc.BandwidthEstimator, error) {
 	gccFactory.OnNewPeerConnection(func(_ string, e cc.BandwidthEstimator) { bwe = e })
 	ir.Add(gccFactory)
 	// FlexFEC lets the viewer rebuild lost video packets without waiting
-	// a round trip for a retransmission. Added before transport-cc so the
-	// repair packets it generates aren't rewritten.
+	// a round trip for a retransmission. frameFEC stamps transport-cc
+	// on both media and repair packets before they enter GCC.
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeFlexFEC03, ClockRate: 90000, SDPFmtpLine: "repair-window=10000000"},
 		PayloadType:        FlexFECPayloadType,
@@ -253,9 +299,6 @@ func newAPI(cfg Config) (*webrtc.API, func() cc.BandwidthEstimator, error) {
 	}
 	ir.Add(frameFECFactory{})
 
-	if err := webrtc.ConfigureTWCCHeaderExtensionSender(m, ir); err != nil {
-		return nil, nil, err
-	}
 	// The useful subset of RegisterDefaultInterceptors: retransmissions,
 	// sender/receiver reports, and TWCC feedback for what the viewer sends
 	// us. The default stats interceptor does per-packet work nobody reads.
@@ -270,6 +313,13 @@ func newAPI(cfg Config) (*webrtc.API, func() cc.BandwidthEstimator, error) {
 	}
 	ir.Add(playoutDelayFactory{})
 
+	se := peerSettings(cfg)
+	se.BufferFactory = router.newBuffer
+	api := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se))
+	return api, func() cc.BandwidthEstimator { return bwe }, nil
+}
+
+func peerSettings(cfg Config) webrtc.SettingEngine {
 	se := webrtc.SettingEngine{}
 	// Lets a browser on the same machine connect over loopback, which also
 	// works across WSL2/VM boundaries where host-IP UDP is firewalled.
@@ -280,8 +330,7 @@ func newAPI(cfg Config) (*webrtc.API, func() cc.BandwidthEstimator, error) {
 	if len(cfg.NAT1To1IPs) > 0 {
 		se.SetNAT1To1IPs(cfg.NAT1To1IPs, webrtc.ICECandidateTypeHost)
 	}
-	api := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se))
-	return api, func() cc.BandwidthEstimator { return bwe }, nil
+	return se
 }
 
 func (s *Server) handleWindows(w http.ResponseWriter, r *http.Request) {
@@ -451,8 +500,19 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	id := strings.Trim(r.URL.Query().Get("source"), "/")
-	answer, err := s.negotiate(id, offer, r.URL.Query().Get("codec"))
+	q := r.URL.Query()
+	var answer *webrtc.SessionDescription
+	var err error
+	if q.Get("mode") == "controller" {
+		sdp, parseErr := offer.Unmarshal()
+		if parseErr != nil || len(sdp.MediaDescriptions) != 1 || sdp.MediaDescriptions[0].MediaName.Media != "application" {
+			http.Error(w, "controller mode requires a data-only offer", http.StatusBadRequest)
+			return
+		}
+		answer, err = s.controller(offer)
+	} else {
+		answer, err = s.negotiate(strings.Trim(q.Get("source"), "/"), offer, q.Get("codec"), q.Get("cc") == "loss-v2")
+	}
 	if errors.Is(err, capture.ErrNotFound) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -466,12 +526,12 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 
 // negotiate builds a peer connection for source id and returns the
 // complete answer (non-trickle: candidates are embedded in the SDP).
-func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string) (*webrtc.SessionDescription, error) {
+func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string, useV2 bool) (*webrtc.SessionDescription, error) {
 	p, err := s.acquire(id, s.chooseCodec(offer.SDP, codec))
 	if err != nil {
 		return nil, fmt.Errorf("open source %q: %w", id, err)
 	}
-	api, bwe, err := newAPI(s.cfg)
+	api, bwe, err := newAPI(s.cfg, useV2)
 	if err != nil {
 		s.release(p)
 		return nil, err
@@ -535,6 +595,15 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	})
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		log.Printf("peer %p source %q: %s", pc, id, st)
+		// Stop directing input to an invisible desktop during ICE recovery.
+		if st == webrtc.PeerConnectionStateDisconnected || st == webrtc.PeerConnectionStateConnected {
+			s.cursorMu.Lock()
+			if paused := st == webrtc.PeerConnectionStateDisconnected; sess.cursorPaused != paused {
+				sess.cursorPaused = paused
+				s.updateCompanions()
+			}
+			s.cursorMu.Unlock()
+		}
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
 			// Only now can this viewer receive anything; an IDR sent
@@ -569,21 +638,29 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		}
 	}()
 
-	if err := pc.SetRemoteDescription(offer); err != nil {
-		return fail(err)
-	}
-	answer, err := pc.CreateAnswer(nil)
+	answer, err := answerOffer(pc, offer)
 	if err != nil {
 		return fail(err)
 	}
+	return answer, nil
+}
+
+func answerOffer(pc *webrtc.PeerConnection, offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {
+	if err := pc.SetRemoteDescription(offer); err != nil {
+		return nil, err
+	}
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		return nil, err
+	}
 	gathered := webrtc.GatheringCompletePromise(pc)
 	if err := pc.SetLocalDescription(answer); err != nil {
-		return fail(err)
+		return nil, err
 	}
 	select {
 	case <-gathered:
 	case <-time.After(5 * time.Second):
-		return fail(errors.New("ICE gathering timed out"))
+		return nil, errors.New("ICE gathering timed out")
 	}
 	return pc.LocalDescription(), nil
 }

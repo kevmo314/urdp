@@ -30,3 +30,14 @@ func TestRateControl(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoveryWhileApplicationLimited(t *testing.T) {
+	rc := newRateControl(500000, 20000000)
+	rc.update(613000, 3000000, true, 0)
+	if got := rc.update(1223000, 150000, false, 0); got != 1223000 {
+		t.Fatalf("recovery blocked by idle desktop: %d", got)
+	}
+	if got := rc.update(2000000, 150000, true, 0); got != 1223000 {
+		t.Fatalf("increased during overuse: %d", got)
+	}
+}

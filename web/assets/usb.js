@@ -22,7 +22,7 @@ export function setupUSB(hud, getPC, toast) {
   const btn = document.createElement('button');
   btn.textContent = 'USB';
   btn.title = 'Attach a USB device from this computer to the remote host (experimental; server needs -usb)';
-  hud.insertBefore(btn, hud.querySelector('#fullscreen'));
+  hud.append(btn);
   btn.onclick = () => {
     const pc = getPC();
     if (!pc || pc.connectionState !== 'connected') return toast('USB: not connected');

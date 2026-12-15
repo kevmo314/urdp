@@ -48,7 +48,7 @@ void ur_key(int key, int down, uint64_t flags, int repeat) {
   CGEventPost(kCGHIDEventTap, e);
   CFRelease(e);
 }
-int ur_focus(uint32_t window) {
+int ur_window(uint32_t window, int width, int height) {
   @autoreleasepool {
     NSArray *ws = CFBridgingRelease(
         CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window));
@@ -58,9 +58,12 @@ int ur_focus(uint32_t window) {
     pid_t pid = [info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
     NSRunningApplication *app =
         [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    BOOL resize = width > 0;
+    BOOL success = NO;
+    if (!resize)
+      [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
     // AX has no public window-ID lookup. Match the selected CG window's bounds
-    // and title against the owner's AX windows, then raise the matching window.
+    // and title against the owner's AX windows.
     AXUIElementRef ax = AXUIElementCreateApplication(pid);
     CFTypeRef value = NULL;
     if (AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute, &value) ==
@@ -86,14 +89,30 @@ int ur_focus(uint32_t window) {
         if (t)
           CFRelease(t);
         if (match) {
-          AXUIElementPerformAction(w, kAXRaiseAction);
-          AXUIElementSetAttributeValue(ax, kAXFocusedWindowAttribute, w);
+          if (resize) {
+            // ScreenCaptureKit uses the highest backing scale of intersecting displays.
+            CGFloat scale = 1;
+            for (NSScreen *screen in NSScreen.screens) {
+              CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+              if (CGRectIntersectsRect(rect, CGDisplayBounds(display)))
+                scale = MAX(scale, screen.backingScaleFactor);
+            }
+            CGSize size = CGSizeMake(width / scale, height / scale);
+            AXValueRef v = AXValueCreate(kAXValueCGSizeType, &size);
+            if (v) {
+              success = AXUIElementSetAttributeValue(w, kAXSizeAttribute, v) == kAXErrorSuccess;
+              CFRelease(v);
+            }
+          } else {
+            AXUIElementPerformAction(w, kAXRaiseAction);
+            AXUIElementSetAttributeValue(ax, kAXFocusedWindowAttribute, w);
+          }
           break;
         }
       }
       CFRelease(value);
     }
     CFRelease(ax);
-    return app != nil;
+    return resize ? success : app != nil;
   }
 }

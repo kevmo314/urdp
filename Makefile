@@ -14,7 +14,8 @@ windows-deps:
 
 # Windows links a minimal static FFmpeg for hardware encoding (tag libav).
 windows: windows-deps
-	$(WIN_ENV) go build -tags libav -ldflags "-s -w" -o bin/urdp.exe .
+	@# Go does not track changes to the static FFmpeg archives in its build cache.
+	$(WIN_ENV) go build -a -tags libav -ldflags "-s -w" -o bin/urdp.exe .
 
 test:
 	go test -race ./...

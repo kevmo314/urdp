@@ -83,3 +83,44 @@ func TestWheelClamped(t *testing.T) {
 		t.Errorf("calls %q, want %q", rec.calls, want)
 	}
 }
+
+func (r *recorder) Text(ch rune) error { r.add("text %c", ch); return nil }
+
+func TestCommittedText(t *testing.T) {
+	rec := &recorder{}
+	d := Dispatcher{Inj: rec}
+	for _, ch := range []string{"", "é", "😀", "multiple"} {
+		if err := d.Apply(Event{Type: "text", Code: ch}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(rec.calls, []string{"text é", "text 😀"}) {
+		t.Fatal(rec.calls)
+	}
+}
+
+func (r *recorder) ResizeWindow(id uint64, width, height int) error {
+	r.add("resize %#x %dx%d", id, width, height)
+	return nil
+}
+
+func TestResizeStreamedWindow(t *testing.T) {
+	rec := &recorder{}
+	d := Dispatcher{Inj: rec}
+	msg := []byte(`{"t":"resize","width":1280,"height":720,"id":999}`)
+	if err := d.Handle(msg); err == nil {
+		t.Fatal("desktop accepted window resize")
+	}
+	d.WindowID = 0x42
+	if err := d.Handle(msg); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range [][2]int{{0, 100}, {1280, -1}, {9000, 720}, {8192, 8192}} {
+		if err := d.Apply(Event{Type: "resize", Width: size[0], Height: size[1]}); err == nil {
+			t.Errorf("accepted size %v", size)
+		}
+	}
+	if !slices.Equal(rec.calls, []string{"resize 0x42 1280x720"}) {
+		t.Fatal(rec.calls)
+	}
+}

@@ -86,7 +86,19 @@ func (p *pipeline) targetKbps(sentBps int) int {
 	for _, v := range p.viewers {
 		st := v.bwe.GetStats()
 		loss, _ := st["averageLoss"].(float64)
-		target = min(target, v.rc.update(v.bwe.GetTargetBitrate(), sentBps, st["usage"] == "overuse", loss))
+		if b, ok := v.bwe.(interface{ setApplicationLimited(bool) }); ok {
+			b.setApplicationLimited(float64(sentBps) < appLimitedShare*float64(v.rc.cap))
+		}
+		// Only excess loss should prevent recovery on a lossy link.
+		if st["lossReady"] == true {
+			inherent, _ := st["inherentLoss"].(float64)
+			loss = max(0, loss-inherent)
+		}
+		var sample deliverySample
+		if b, ok := v.bwe.(*repairBWE); ok && st["cc"] != "loss-v2" {
+			sample = b.delivery.snapshot()
+		}
+		target = min(target, v.rc.withDelivery(time.Now(), sample, v.bwe.GetTargetBitrate(), sentBps, st["usage"] == "overuse", loss))
 	}
 	return target / 1000
 }
@@ -140,11 +152,16 @@ func (p *pipeline) run() {
 	}()
 
 	interval := time.Second / time.Duration(p.opts.FPS)
+	sourcePaced := false
+	if src, ok := p.src.(interface{ SetFrameInterval(time.Duration) bool }); ok {
+		sourcePaced = src.SetFrameInterval(interval)
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	start := time.Now()
 	kbps := p.opts.BitrateKbps
 	lastRate := start
+	var rateError bool
 	sentBytes := 0 // since lastRate
 
 	// Packetize here rather than via TrackLocalStaticSample so each frame
@@ -159,8 +176,9 @@ func (p *pipeline) run() {
 	// applyCapture picks the capture format for the encoder and scale: GPU
 	// frames (zero-copy) only once a backend that takes them is open, so a
 	// software fallback keeps getting CPU pixels, and only if the source can
-	// also scale them on the GPU; otherwise CPU frames scaled here. The
-	// current frame stays valid.
+	// also scale them on the GPU; otherwise CPU frames scaled here.
+	// Switching formats may release the current frame on Windows.
+	var pendingFormat bool
 	applyCapture := func() {
 		gs, hasGPU := p.src.(interface{ SetGPUOutput(bool) error })
 		sc, hasScale := p.src.(interface{ SetScale(int) bool })
@@ -195,7 +213,8 @@ func (p *pipeline) run() {
 	var lastStamp, deadline time.Time
 	countStart := time.Now()
 	tally := func() {
-		if time.Since(countStart) >= time.Second {
+		if elapsed := time.Since(countStart); elapsed >= time.Second {
+			res.observeFPS(counts.Sent, elapsed)
 			if n := float64(counts.Sent - 1); n > 0 {
 				mean := counts.sum / n
 				counts.SendIntervalMs = mean
@@ -219,6 +238,10 @@ func (p *pipeline) run() {
 		// frames over the moment they're presented; the timer below only
 		// enforces the frame-rate cap after a frame has been produced.
 		tally()
+		if pendingFormat {
+			applyCapture()
+			pendingFormat = false
+		}
 		captureStart := time.Now()
 		f, changed, err := p.src.Capture(interval)
 		t0 := time.Now()
@@ -235,13 +258,17 @@ func (p *pipeline) run() {
 		}
 		// Nothing new on screen: send nothing rather than re-encode an
 		// identical picture, unless a viewer needs a keyframe.
-		if !changed && !p.keyframe.Load() {
+		if !changed && enc != nil && !p.keyframe.Load() {
 			counts.Unchanged++
 			timer.Reset(0)
 			continue
 		}
-		deadline = nextCapture(deadline, captureStart, t0, interval)
-		timer.Reset(time.Until(deadline))
+		if sourcePaced {
+			timer.Reset(0)
+		} else {
+			deadline = nextCapture(deadline, captureStart, t0, interval)
+			timer.Reset(time.Until(deadline))
+		}
 		t1 := time.Now()
 
 		// Resolution scaling: when the bitrate can't carry the full
@@ -287,11 +314,16 @@ func (p *pipeline) run() {
 					lastOpenErr = msg
 				}
 				enc = nil
-				timer.Reset(time.Second)
+				if errors.Is(err, encoder.ErrHardwareBusy) {
+					// On a codec switch the old peer may still be closing.
+					timer.Reset(250 * time.Millisecond)
+				} else {
+					timer.Reset(time.Second)
+				}
 				continue
 			}
 			lastOpenErr = ""
-			applyCapture()
+			pendingFormat = true
 			p.keyframe.Store(true)
 		}
 		// Right after switching back from GPU output the source may still
@@ -306,6 +338,10 @@ func (p *pipeline) run() {
 			if k := p.targetKbps(sent); k < kbps*9/10 || k > kbps*11/10 {
 				if err := enc.SetBitrate(k); err == nil {
 					kbps = k
+					rateError = false
+				} else if !rateError {
+					log.Printf("source %s: change bitrate to %d kbps: %v", p.id, k, err)
+					rateError = true
 				}
 			}
 		}

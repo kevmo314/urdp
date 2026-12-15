@@ -16,11 +16,11 @@ struct URDPApp: App {
 /// Presents a stream over whatever is on screen. Streams are UIKit
 /// (GCEventViewController) so controller input bypasses SwiftUI focus.
 @MainActor
-func presentStream(api: API, source: Source) {
+func presentStream(api: API, source: Source, info: Info? = nil) {
     guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
           var top = scene.windows.first(where: \.isKeyWindow)?.rootViewController else { return }
     while let next = top.presentedViewController { top = next }
-    top.present(StreamViewController(api: api, source: source), animated: true)
+    top.present(StreamViewController(api: api, source: source, info: info), animated: true)
 }
 
 // MARK: - servers
@@ -73,8 +73,8 @@ struct ServersView: View {
             .navigationTitle("urdp")
             .navigationDestination(for: Server.self) { SourcesView(server: $0) }
         }
-        .sheet(isPresented: $adding) { ServerForm(server: nil) }
-        .sheet(item: $editing) { ServerForm(server: $0) }
+        .fullScreenCover(isPresented: $adding) { ServerForm(server: nil) }
+        .fullScreenCover(item: $editing) { ServerForm(server: $0) }
         .onReceive(NotificationCenter.default.publisher(for: .urdpNotice)) { notice = $0.object as? String }
         .alert(notice ?? "", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK") { notice = nil }
@@ -85,17 +85,20 @@ struct ServersView: View {
     }
 
     #if DEBUG
-    /// For testing: `-urdpServer http://host:8000 [-urdpSource display1]`.
+    /// For testing: `-urdpServer http://host:8000 [-urdpSource display1]`, `-urdpAdd YES` opens the add form.
     private func autoConnect() {
         if UserDefaults.standard.bool(forKey: "urdpBrowse"), let first = store.servers.first { path = [first] }
+        if UserDefaults.standard.bool(forKey: "urdpAdd") { adding = true }
         guard let s = UserDefaults.standard.string(forKey: "urdpServer"), let url = Server.parse(s) else { return }
         let source = UserDefaults.standard.string(forKey: "urdpSource") ?? ""
         let api = API(server: Server(name: url.host() ?? s, url: url,
                                      password: UserDefaults.standard.string(forKey: "urdpPassword") ?? ""))
         Task {
             try? await Task.sleep(for: .seconds(1))
-            presentStream(api: api, source: Source(id: source, kind: .desktop, title: source.isEmpty ? "Entire desktop" : source,
-                                                   subtitle: "", width: 0, height: 0))
+            let info = try? await api.info()
+            let kind: Source.Kind = source.isEmpty ? .desktop : source.hasPrefix("display") ? .display : .window
+            presentStream(api: api, source: source == "controller" ? .controller : Source(id: source, kind: kind, title: source.isEmpty ? "Entire desktop" : source,
+                                                   subtitle: "", width: 0, height: 0), info: info)
         }
     }
     #endif
@@ -143,34 +146,43 @@ struct ServerForm: View {
     @State private var error: String?
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("Address (e.g. desk.local or 192.168.1.20:8000)", text: $address)
-                        .textContentType(.URL)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    TextField("Name (optional)", text: $name)
-                    SecureField("Password (if the host uses -password)", text: $password)
-                } footer: {
-                    Text("Without a port, urdp's default 8000 is used. Start urdp with -hosts <name> if the host rejects the address you use here.")
-                }
-                if let error {
-                    Section { Text(error).foregroundStyle(.red) }
-                }
-                Section {
-                    Button(checking ? "Connecting…" : "Save") { Task { await save() } }
-                        .disabled(checking || address.isEmpty)
-                    if server != nil {
-                        Button("Delete", role: .destructive) {
-                            if let server { store.remove(server) }
-                            dismiss()
-                        }
+        VStack(spacing: 40) {
+            Text(server == nil ? "Add Server" : "Edit Server")
+                .font(.title2.bold())
+            VStack(spacing: 24) {
+                TextField("Address, e.g. desk.local or 100.64.0.2:8000", text: $address)
+                    .textContentType(.URL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                TextField("Name (optional)", text: $name)
+                SecureField("Password (if the host uses -password)", text: $password)
+            }
+            Text("Without a port, urdp's default 8000 is used. Start urdp with -hosts <name> if the host rejects the address you use here.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if let error {
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+            HStack(spacing: 40) {
+                Button(checking ? "Connecting…" : "Save") { Task { await save() } }
+                    .disabled(checking || address.isEmpty)
+                Button("Cancel", role: .cancel) { dismiss() }
+                if server != nil {
+                    Button("Delete", role: .destructive) {
+                        if let server { store.remove(server) }
+                        dismiss()
                     }
                 }
             }
-            .navigationTitle(server == nil ? "Add Server" : "Edit Server")
+            .padding(.top, 20)
         }
+        .frame(width: 1000)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.regularMaterial)
         .onAppear {
             if let server {
                 address = server.url.absoluteString
@@ -207,6 +219,7 @@ struct ServerForm: View {
 struct SourcesView: View {
     let server: Server
     @State private var sources: [Source] = []
+    @State private var info: Info?
     @State private var icons: [String: UIImage] = [:]
     @State private var error: String?
     @State private var loading = true
@@ -221,6 +234,12 @@ struct SourcesView: View {
                     }
                 } else if loading && sources.isEmpty {
                     ProgressView()
+                }
+                HStack(spacing: 32) {
+                    Button("Refresh") { Task { await load() } }.disabled(loading)
+                    Button("Gamepad Only") { presentStream(api: API(server: server), source: .controller, info: info) }
+                    NavigationLink("Stream Settings") { StreamSettings(server: server, info: info) }
+                    NavigationLink("Host Settings") { HostSettingsView(api: API(server: server)) }
                 }
                 section("Desktop", sources.filter { $0.kind != .window })
                 section("Windows", sources.filter { $0.kind == .window })
@@ -240,7 +259,7 @@ struct SourcesView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(400), spacing: 48), count: 4), alignment: .leading, spacing: 48) {
                 ForEach(items) { s in
                     Button {
-                        presentStream(api: API(server: server), source: s)
+                        presentStream(api: API(server: server), source: s, info: info)
                     } label: {
                         Tile(symbol: s.kind == .window ? "macwindow" : s.kind == .display ? "display" : "rectangle.on.rectangle",
                              image: icons[s.id], title: s.title, subtitle: s.subtitle)
@@ -256,7 +275,9 @@ struct SourcesView: View {
         defer { loading = false }
         let api = API(server: server)
         do {
+            async let details = api.info()
             sources = try await api.sources()
+            info = try? await details
             error = nil
         } catch {
             self.error = "Couldn't load sources: \(error.localizedDescription)"

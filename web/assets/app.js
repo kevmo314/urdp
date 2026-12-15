@@ -1,5 +1,13 @@
 // urdp web client: receives the stream and forwards input.
 
+import { clientSize, popupSize } from './sizing.js';
+import { setupClipboard } from './clipboard.js';
+import { setupRecorder } from './recorder.js';
+import { setupHUD } from './hud.js';
+import { setupMobile } from './mobile.js';
+import { gatheringComplete, gamepadChannels } from './peer.js';
+import { GamepadForwarder } from './gamepads.js';
+
 const video = document.getElementById('video');
 const gate = document.getElementById('gate');
 const hud = document.getElementById('hud');
@@ -11,7 +19,14 @@ const statusEl = document.getElementById('status');
 let source = decodeURIComponent(location.pathname.replace(/^\/+|\/+$/g, ''));
 
 const audioEl = new Audio();
-let pc, input, move, pads, micSender, camSender;
+const enableAudio = document.getElementById('enable-audio');
+function playAudio() {
+  audioEl.play().then(() => { enableAudio.hidden = true; }).catch(e => {
+    if (e.name === 'NotAllowedError') enableAudio.hidden = false;
+  });
+}
+enableAudio.onclick = playAudio;
+let pc, input, move, pads, padButtons, micSender, camSender;
 
 function toast(msg) {
   statusEl.textContent = msg;
@@ -29,8 +44,8 @@ async function connect() {
 }
 
 async function negotiate(pc) {
-  pc.addTransceiver('video', { direction: 'recvonly' });
-  pc.addTransceiver('audio', { direction: 'recvonly' });
+  const receivers = ['video', 'audio'].map(kind => pc.addTransceiver(kind, { direction: 'recvonly' }).receiver);
+  recorder.attach(pc, receivers, reconnect);
   // The viewer's mic and camera, sent to the host's virtual devices. They
   // start empty; toggling swaps tracks in without renegotiating.
   micSender = pc.addTransceiver('audio', { direction: 'sendonly' }).sender;
@@ -41,10 +56,12 @@ async function negotiate(pc) {
   for (const [sender, track] of [[micSender, micTrack], [camSender, camTrack]]) {
     if (track) sender.replaceTrack(track);
   }
-  pads = pc.createDataChannel('gamepad', { ordered: false, maxRetransmits: 0 });
-  statsChannel = pc.createDataChannel('stats', { ordered: false, maxRetransmits: 0 });
-  input = pc.createDataChannel('input', { ordered: true });
-  move = pc.createDataChannel('move', { ordered: false, maxRetransmits: 0 });
+  padError = undefined;
+  ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
+  statsChannel = pc.createDataChannel('stats', { ordered: false, maxRetransmits: 0, priority: 'very-low' });
+  input = pc.createDataChannel('input', { ordered: true, priority: 'high' });
+  input.onopen = () => scheduleResize(true);
+  move = pc.createDataChannel('move', { ordered: false, maxRetransmits: 0, priority: 'medium' });
   move.bufferedAmountLowThreshold = 0;
   move.onbufferedamountlow = flushMove;
   const cursors = new Map();
@@ -52,15 +69,26 @@ async function negotiate(pc) {
   video.style.cursor = 'default';
   input.onmessage = async (e) => {
     const m = JSON.parse(e.data);
+    if (m.t === 'clipboard' || m.t === 'clipboard-error') return clipboard.receive(e.target, m);
+    if (m.t === 'caret' && e.target === input) mobile?.caret(m.c);
     if (m.t === 'ended') sourceGone();
-    if (m.t === 'notice') deviceNotice(m);
+    if (m.t === 'notice') {
+      if (m.dev === 'resize') setScale('fit');
+      if (m.dev === 'gamepad') padError = m.msg;
+      deviceNotice(m);
+    }
+    if (m.t === 'pointer' && e.target === input) {
+      companionPoint = { x: m.x, y: m.y };
+      mobile?.mouse(companionPoint);
+      drawCompanion();
+    }
     if (m.t === 'cursor') {
       const update = ++cursorUpdate;
-      if (m.hidden) { video.style.cursor = 'none'; return; }
+      if (m.hidden) { video.style.cursor = 'none'; drawCompanion(); return; }
       if (m.css) cursors.set(m.id, m.css);
       if (m.png) cursors.set(m.id, imageCursor(m));
       const cursor = await cursors.get(m.id);
-      if (update === cursorUpdate) video.style.cursor = cursor || 'default';
+      if (update === cursorUpdate) { video.style.cursor = cursor || 'default'; drawCompanion(); }
     }
   };
 
@@ -78,7 +106,7 @@ async function negotiate(pc) {
       video.srcObject = new MediaStream([e.track]);
     } else {
       audioEl.srcObject = new MediaStream([e.track]);
-      audioEl.play().catch(() => {});
+      playAudio();
     }
   };
   pc.onconnectionstatechange = () => {
@@ -102,7 +130,13 @@ async function negotiate(pc) {
   await pc.setLocalDescription(offer);
   await gatheringComplete(pc);
   const codec = new URLSearchParams(location.search).get('codec') ?? '';
-  const res = await fetch(`/api/offer?source=${encodeURIComponent(source)}&codec=${encodeURIComponent(codec)}`, {
+  const screen = pc.localDescription.sdp.split(/^m=/m).find(section => section.startsWith('video ')) ?? '';
+  const offered = [...screen.matchAll(/^a=rtpmap:\d+ ([^/]+)\//gm)].map(m => m[1].toUpperCase());
+  const requested = codec.toUpperCase();
+  codecWarning = ['AV1', 'H264', 'H265', 'VP8', 'VP9'].includes(requested) && !offered.includes(requested)
+    ? `Browser did not offer ${requested}. Using auto.` : '';
+  document.getElementById('codec-warning').textContent = codecWarning;
+  const res = await fetch(`/api/offer?source=${encodeURIComponent(source)}&codec=${encodeURIComponent(codec)}&cc=${encodeURIComponent(ccEl.value)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(pc.localDescription),
@@ -110,6 +144,7 @@ async function negotiate(pc) {
   if (res.status === 404) return sourceGone();
   if (!res.ok) throw new Error(await res.text());
   await pc.setRemoteDescription(await res.json());
+  if (codecWarning) notify(codecWarning);
 }
 
 // Keep host-pixel sizing unless it exceeds browsers' cursor image limit.
@@ -133,30 +168,28 @@ function imageCursor(m) {
   });
 }
 
-function gatheringComplete(pc) {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
-  return new Promise((resolve) => {
-    // Host candidates arrive almost immediately; don't wait on slow STUN.
-    const t = setTimeout(resolve, 1000);
-    pc.addEventListener('icegatheringstatechange', () => {
-      if (pc.iceGatheringState === 'complete') { clearTimeout(t); resolve(); }
-    });
-  });
-}
-
-// The streamed window was closed (or no longer exists): drop back to the
-// source listing rather than retrying.
-function sourceGone() {
+// The streamed window has closed. Stop retrying this source.
+async function sourceGone() {
+  await recorder.close();
   const gone = source;
+  reset();
+  keyboard.close();
   pc?.close();
   pc = undefined;
   video.srcObject = null;
+  clearCompanion();
+  // Only windows created by our picker should close automatically. Direct
+  // links and installed app windows keep their normal navigation.
+  if (window.name === 'urdp-popup') return window.close();
   history.replaceState(null, '', '/' + location.search);
   source = '';
+  document.title = 'urdp';
+  if (scaleMode === 'resize') setScale('fit');
   gate.hidden = false;
-  hud.hidden = true;
+  controls.stream(false);
+  mobile?.stream(false);
   document.getElementById('start').textContent = 'Connect to desktop';
-  document.getElementById('back').hidden = true;
+  enableAudio.hidden = true;
   showTree();
   toast(`/${gone} was closed`);
   setTimeout(() => toast(''), 4000);
@@ -164,6 +197,10 @@ function sourceGone() {
 
 async function reconnect() {
   if (!gate.hidden) return; // back at the listing; nothing to reconnect
+  const previous = pc;
+  reset();
+  await recorder.close();
+  if (previous !== pc) return;
   pc?.close();
   prev = undefined;
   try { await connect(); } catch (e) { toast(`Error: ${e.message}`); setTimeout(reconnect, 2000); }
@@ -177,17 +214,41 @@ function send(ch, msg) {
 
 // The video's layout box, cached: raw pointer events can arrive at 1kHz
 // and reading layout for each is wasted work.
+const pointer = document.getElementById('pointer');
+let companionPoint;
+function drawCompanion() {
+  if (!companionPoint) return;
+  const r = contentRect();
+  const { x, y } = companionPoint;
+  pointer.style.transform = `translate(${r.left + x * r.width - 2}px, ${r.top + y * r.height - 2}px)`;
+  pointer.toggleAttribute('hidden', video.style.cursor === 'none');
+}
+function clearCompanion() {
+  if (!companionPoint) return;
+  companionPoint = null;
+  pointer.setAttribute('hidden', '');
+}
+video.addEventListener('pointerdown', clearCompanion);
 let videoRect = video.getBoundingClientRect();
-new ResizeObserver(() => { videoRect = video.getBoundingClientRect(); }).observe(video);
+function updateRect() {
+  videoRect = video.getBoundingClientRect();
+  mobile?.draw();
+  drawCompanion();
+}
+new ResizeObserver(updateRect).observe(video);
 
 // Normalized [0,1] position within the letterboxed video content.
-function norm(e) {
+function contentRect() {
   const r = videoRect;
   const vw = video.videoWidth || r.width, vh = video.videoHeight || r.height;
   const scale = Math.min(r.width / vw, r.height / vh);
   const w = vw * scale, h = vh * scale;
-  const x = (e.clientX - r.left - (r.width - w) / 2) / w;
-  const y = (e.clientY - r.top - (r.height - h) / 2) / h;
+  return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };
+}
+function norm(e) {
+  const r = contentRect();
+  const x = (e.clientX - r.left) / r.width;
+  const y = (e.clientY - r.top) / r.height;
   return { x: Math.min(Math.max(x, 0), 1), y: Math.min(Math.max(y, 0), 1) };
 }
 
@@ -207,9 +268,16 @@ function flushMove() {
 // exposed in secure contexts (https, localhost).
 const moveEvent = 'onpointerrawupdate' in window ? 'pointerrawupdate' : 'pointermove';
 video.addEventListener(moveEvent, (e) => {
-  pendingMove = { t: 'm', ...norm(e) };
-  flushMove();
+  if (mobile && e.pointerType === 'touch') return;
+  clearCompanion();
+  const point = norm(e);
+  mobile?.mouse(point);
+  queueMove(point);
 });
+function queueMove(point) {
+  pendingMove = { t: 'm', ...point };
+  flushMove();
+}
 // Capture keeps moves (and the final release) flowing while dragging
 // outside the video.
 video.addEventListener('pointerdown', (e) => video.setPointerCapture(e.pointerId));
@@ -219,6 +287,8 @@ video.addEventListener('pointerdown', (e) => video.setPointerCapture(e.pointerId
 // out) are forwarded but clicks on the HUD are not.
 const held = new Set();
 video.addEventListener('mousedown', (e) => {
+  if (mobile && e.sourceCapabilities?.firesTouchEvents) return;
+  flushMeta();
   video.focus();
   held.add(e.button);
   send(input, { t: 'd', b: e.button, ...norm(e) });
@@ -229,7 +299,38 @@ window.addEventListener('mouseup', (e) => {
   send(input, { t: 'u', b: e.button, ...norm(e) });
   e.preventDefault();
 });
-const reset = () => { held.clear(); send(input, { t: 'reset' }); };
+import { setupKeyboard } from './keyboard.js';
+const physicalKeys = new Set();
+function notify(msg) {
+  toast(msg);
+  setTimeout(() => { if (statusEl.textContent === msg) toast(''); }, 4000);
+}
+const clipboard = setupClipboard(() => input, notify);
+const recorder = setupRecorder(video, notify);
+function flushMeta() {
+  const c = clipboard.flushMeta();
+  if (!c) return;
+  physicalKeys.add(c);
+  send(input, { t: 'kd', c });
+}
+const keyboard = setupKeyboard(() => input?.readyState === 'open', (t, c) => {
+  if (!physicalKeys.has(c)) send(input, { t, c });
+});
+const controls = setupHUD(hud, video);
+const mobile = setupMobile({
+  overlay: controls.show,
+  video, hud, rect: contentRect, norm, move: queueMove, keyboard,
+  send: msg => send(input, msg),
+});
+function reset() {
+  pendingMove = undefined;
+  clipboard.cancel();
+  mobile?.reset();
+  held.clear();
+  physicalKeys.clear();
+  keyboard.clear();
+  send(input, { t: 'reset' });
+}
 video.addEventListener('pointercancel', reset);
 video.addEventListener('contextmenu', (e) => e.preventDefault());
 video.addEventListener('wheel', (e) => {
@@ -239,19 +340,26 @@ video.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 window.addEventListener('keydown', (e) => {
-  if (!gate.hidden || e.code === 'F11') return;
+  if (!gate.hidden || e.code === 'F11' || e.target.id === 'typing' || hud.contains(e.target) || e.target.id === 'record-stop') return;
+  if (clipboard.shortcut(e)) return e.preventDefault();
+  flushMeta();
+  physicalKeys.add(e.code);
+  if (keyboard.held(e.code)) return e.preventDefault();
   send(input, e.repeat ? { t: 'kd', c: e.code, r: true } : { t: 'kd', c: e.code });
   e.preventDefault();
 });
 window.addEventListener('keyup', (e) => {
-  if (!gate.hidden || e.code === 'F11') return;
-  send(input, { t: 'ku', c: e.code });
+  if (!gate.hidden || e.code === 'F11' || e.target.id === 'typing' || hud.contains(e.target) || e.target.id === 'record-stop') return;
+  flushMeta();
+  if (!physicalKeys.delete(e.code)) return;
+  if (!keyboard.held(e.code)) send(input, { t: 'ku', c: e.code });
   e.preventDefault();
 });
 // Don't leave modifiers stuck on the host when focus leaves the page.
 window.addEventListener('blur', reset);
 
 document.getElementById('fullscreen').onclick = async () => {
+  if (document.fullscreenElement) return document.exitFullscreen();
   await document.documentElement.requestFullscreen();
   // Lets Escape, Alt+Tab-adjacent and OS shortcuts reach the host.
   await navigator.keyboard?.lock?.().catch(() => {});
@@ -259,9 +367,30 @@ document.getElementById('fullscreen').onclick = async () => {
 
 // ---- sources ----
 
+// Only app windows get their own viewer. Keep desktop and monitor navigation
+// in place and preserve the user's codec and playback query parameters.
+function openWindow(win) {
+  const scale = scaleMode === 'native' ? 1 / devicePixelRatio :
+    scaleMode === 'zoom' ? Number(uiScale.value) / 100 : 1;
+  const { width, height } = popupSize(win, screen, scale);
+  const popup = window.open(win.path + location.search, '_blank',
+    `popup=yes,resizable=yes,width=${width},height=${height}`);
+  if (popup) {
+    popup.name = 'urdp-popup';
+    popup.opener = null;
+  } else {
+    toast('Allow pop-ups for this site to open a window.');
+    setTimeout(() => toast(''), 5000);
+  }
+}
+
+let windowSources = [];
 async function loadSources() {
   try {
     const [displays, wins] = await Promise.all(['/api/displays', '/api/windows'].map((u) => fetch(u).then((r) => r.json()).catch(() => [])));
+    windowSources = wins;
+    const current = wins.find(w => w.path.slice(1) === source);
+    if (current) document.title = (current.title || current.app || source) + ' · urdp';
     const opts = [
       ['/', 'Entire desktop'],
       ...displays.map((d) => [d.path, `Display ${d.index} — ${d.width}×${d.height}`]),
@@ -275,7 +404,17 @@ async function loadSources() {
   } catch { /* window listing is optional */ }
 }
 sourcesEl.onfocus = loadSources;
-sourcesEl.onchange = () => { location.href = sourcesEl.value + location.search; };
+sourcesEl.onchange = () => {
+  const win = windowSources.find(w => w.path === sourcesEl.value);
+  if (!win) {
+    const url = sourcesEl.value + location.search;
+    recorder.close().then(() => { location.href = url; });
+    return;
+  }
+  sourcesEl.value = '/' + source;
+  sourcesEl.blur();
+  openWindow(win);
+};
 
 // ---- stats ----
 
@@ -315,6 +454,7 @@ async function updateStats() {
     received: prev ? (v.framesReceived - prev.framesReceived) / dt : NaN,
     dropped: v.framesDropped,
     mbps: prev ? ((v.bytesReceived - prev.bytesReceived) * 8) / dt / 1e6 : NaN,
+    fecPacketsReceived: v.fecPacketsReceived, retransmittedPacketsReceived: v.retransmittedPacketsReceived,
     nacks: v.nackCount, plis: v.pliCount, lost: v.packetsLost,
     jitbuf: avgMs(v, prev, 'jitterBufferDelay', 'jitterBufferEmittedCount'),
     // Spread of the time between rendered frames (smoothness), and RTP
@@ -336,7 +476,7 @@ async function updateStats() {
   const avOffset = a?.estimatedPlayoutTimestamp && v.estimatedPlayoutTimestamp
     ? v.estimatedPlayoutTimestamp - a.estimatedPlayoutTimestamp : NaN;
   if (statsChannel?.readyState === 'open') {
-    statsChannel.send(JSON.stringify({ video, audio, avOffset, rtt: pair?.currentRoundTripTime * 1000, ua: navigator.userAgent }));
+    statsChannel.send(JSON.stringify({ video, audio, gamepad: padStatus, avOffset, rtt: pair?.currentRoundTripTime * 1000, ua: navigator.userAgent }));
   }
   prevAudio = a;
   prevPlayout = playout;
@@ -355,8 +495,9 @@ async function updateStats() {
     if (a) lines.push(`audio jitbuf ${audio.jitbuf.toFixed(0)}ms  out ${(Number.isNaN(audio.playout) ? audio.output : audio.playout).toFixed(0)}ms  a/v ${avOffset.toFixed(0)}ms`);
   }
   prev = v;
+
   if (probe) lines.push(probeStats());
-  statsEl.textContent = lines.join('\n');
+  statsEl.textContent = lines.join('\n').replaceAll('NaNms', '—');
 }
 
 // ---- viewer devices ----
@@ -400,35 +541,17 @@ function deviceNotice({ dev, msg }) {
 document.getElementById('mic').onclick = () => toggleDevice('mic');
 document.getElementById('cam').onclick = () => toggleDevice('cam');
 
-// Gamepads are polled (the Gamepad API has no change events) and each
-// changed state is sent whole, so a lost message is fixed by the next one;
-// a periodic resend covers a lost final state.
-const padState = new Map();
+const gamepads = new GamepadForwarder();
+const padButton = document.getElementById('gamepad');
+let padStatus, padError;
+padButton.onclick = () => deviceNotice({ dev: 'gamepad', msg: padStatus });
 function pollGamepads() {
   requestAnimationFrame(pollGamepads);
-  if (pads?.readyState !== 'open') return;
-  const seen = new Set();
-  const now = performance.now();
-  for (const gp of navigator.getGamepads()) {
-    if (!gp || gp.mapping !== 'standard') continue;
-    seen.add(gp.index);
-    const msg = JSON.stringify({
-      i: gp.index,
-      b: gp.buttons.slice(0, 17).map((b) => +b.value.toFixed(3)),
-      a: gp.axes.slice(0, 4).map((a) => +a.toFixed(3)),
-    });
-    const prev = padState.get(gp.index);
-    if (msg !== prev?.msg || now - prev.at > 250) {
-      pads.send(msg);
-      padState.set(gp.index, { msg, at: now });
-    }
-  }
-  for (const i of padState.keys()) {
-    if (!seen.has(i)) {
-      pads.send(JSON.stringify({ i, gone: true }));
-      padState.delete(i);
-    }
-  }
+  const forwarding = gamepads.poll(pads, padButtons, navigator, performance.now());
+  const status = padError || forwarding;
+  if (status === padStatus) return;
+  padStatus = padButton.title = status;
+  padButton.classList.toggle('on', !padError && gamepads.slots.some(Boolean));
 }
 requestAnimationFrame(pollGamepads);
 
@@ -445,14 +568,17 @@ function el(tag, cls, text) {
   return e;
 }
 
-function row(prefix, { path, name, meta, icon, glyph, dir }) {
+function row(prefix, { path, name, meta, icon, glyph, dir, win }) {
   const a = el(path ? 'a' : 'div');
   if (path) {
-    a.href = path;
+    a.href = path + location.search;
     if (path.replace(/^\//, '') === source) a.classList.add('current');
+    if (win) a.title = 'Open in a new window';
     a.onclick = (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       e.preventDefault();
-      history.pushState(null, '', path);
+      if (win) return openWindow(win);
+      history.pushState(null, '', a.href);
       source = path.replace(/^\//, '');
       start();
     };
@@ -476,7 +602,7 @@ async function loadTree() {
   const get = (u) => fetch(u).then((r) => (r.ok ? r.json() : [])).catch(() => []);
   let [info, displays, windows] = await Promise.all([get('/api/info'), get('/api/displays'), get('/api/windows')]);
   if (info.hostname) document.getElementById('host').textContent = info.hostname;
-  fillCodecs(info.codecs ?? []);
+  applyInfo(info);
 
   const groups = new Map();
   // Tray stubs and helper windows are rarely worth streaming.
@@ -517,7 +643,7 @@ async function loadTree() {
     rows.push(row(branch(appLast), { name: `${app}/`, dir: true, icon: iconURL(wins[0]), glyph: '▸' }));
     wins.forEach((w, j) => {
       rows.push(row(indent(appLast) + branch(j === wins.length - 1), {
-        path: w.path, name: w.title || '(untitled)', icon: iconURL(w), meta: size(w),
+        win: w, path: w.path, name: w.title || '(untitled)', icon: iconURL(w), meta: size(w),
       }));
     });
   }
@@ -529,15 +655,17 @@ async function loadTree() {
 // ---- USB passthrough (experimental; the server needs -usb) ----
 
 import { setupUSB } from './usb.js';
-setupUSB(hud, () => pc, toast);
+setupUSB(hud.querySelector('.device-actions'), () => pc, toast);
 
 // ---- start ----
 
 let started = false;
-// Audio playback needs a user gesture, so connect behind a click.
+// Direct links may need a later user gesture for audio playback.
 async function start() {
   gate.hidden = true;
-  hud.hidden = false;
+  scaleSelect.querySelector('[value="resize"]').hidden = !isWindow();
+  controls.stream(true);
+  mobile?.stream(true);
   audioEl.play().catch(() => {}); // unlocks audio within the click
   video.focus();
   loadSources();
@@ -549,20 +677,14 @@ async function start() {
 document.getElementById('start').onclick = start;
 window.addEventListener('popstate', () => location.reload());
 
-if (source) {
-  document.getElementById('start').textContent = `Connect to /${source}`;
-  document.getElementById('back').hidden = false;
-} else {
-  document.getElementById('start').textContent = 'Connect to desktop';
-}
 // Refresh the listing while it's on screen.
 let treeTimer;
 function showTree() {
+  gate.hidden = false;
   loadTree();
   clearInterval(treeTimer);
   treeTimer = setInterval(() => (gate.hidden ? clearInterval(treeTimer) : loadTree()), 2000);
 }
-showTree();
 
 // ---- latency probe ----
 // With ?probe, while viewing this machine's own desktop, the page paints a
@@ -632,15 +754,6 @@ function probeStats() {
   return `e2e p50 ${p(0.5)}ms  p90 ${p(0.9)}ms`;
 }
 
-// ---- HUD ----
-// Keep the HUD out of the render tree unless the pointer is near the top:
-// anything drawn over the video stops the browser from scanning it out as
-// a hardware overlay, which can cost a compositor frame.
-window.addEventListener('pointermove', (e) => {
-  if (!gate.hidden) return;
-  hud.hidden = e.clientY > 48 && !hud.matches(':hover') && document.activeElement !== sourcesEl;
-});
-
 // ---- playback buffer ----
 // 0 ("Live"): frames render the moment they decode, for the lowest latency.
 // Otherwise the browser buffers that many ms of video and audio so they
@@ -680,45 +793,107 @@ smoothSel.onchange = () => {
 // "fit" scales the stream to the window; "native" shows host pixels 1:1
 // (per device pixel, so it stays sharp on HiDPI screens) and scrolls.
 
-const scaleBtn = document.getElementById('scale');
-let scaleMode = 'fit';
-try { scaleMode = localStorage.getItem('urdp.scale') || 'fit'; } catch { /* storage unavailable */ }
+const scaleSelect = document.getElementById('scale');
+const uiScale = document.getElementById('ui-scale');
+const isWindow = () => /^(?:0[xX][\da-fA-F]+|\d+)$/.test(source);
+let scaleMode = 'fit', resizeTimer, lastSize;
+try {
+  const saved = localStorage.getItem('urdp.scale');
+  if (saved === 'native' || saved === 'zoom') scaleMode = saved;
+  const zoom = localStorage.getItem('urdp.uiScale');
+  if ([...uiScale.options].some(o => o.value === zoom && zoom !== 'device')) uiScale.value = zoom;
+} catch {}
+
+// Resize changes the host app, so opt in per viewer. Fit the returned picture
+// while the window manager responds or if the app constrains its dimensions.
+function scheduleResize(force = false) {
+  clearTimeout(resizeTimer);
+  if (force) lastSize = undefined;
+  if (scaleMode !== 'resize' || !isWindow()) return;
+  resizeTimer = setTimeout(() => {
+    if (input?.readyState !== 'open' || !gate.hidden) return;
+    const r = video.getBoundingClientRect();
+    const { width, height } = clientSize(r.width, r.height, uiScale.value, devicePixelRatio);
+    if (!width || !height || (width === lastSize?.width && height === lastSize.height)) return;
+    lastSize = { width, height };
+    send(input, { t: 'resize', width, height });
+  }, 180);
+}
 
 function applyScale() {
-  const native = scaleMode === 'native';
-  document.documentElement.classList.toggle('native', native);
-  video.style.width = native && video.videoWidth ? `${video.videoWidth / devicePixelRatio}px` : '';
-  video.style.height = native && video.videoHeight ? `${video.videoHeight / devicePixelRatio}px` : '';
-  scaleBtn.textContent = native ? '1:1' : 'Fit';
-  videoRect = video.getBoundingClientRect();
+  const zoom = scaleMode === 'zoom';
+  const scroll = zoom || scaleMode === 'native';
+  uiScale.hidden = !zoom && scaleMode !== 'resize';
+  uiScale.querySelector('[value="device"]').hidden = zoom;
+  if (zoom && uiScale.value === 'device') uiScale.value = '100';
+  const factor = zoom ? Number(uiScale.value) / 100 : 1 / devicePixelRatio;
+  document.documentElement.classList.toggle('native', scroll);
+  video.style.width = scroll && video.videoWidth ? `${video.videoWidth * factor}px` : '';
+  video.style.height = scroll && video.videoHeight ? `${video.videoHeight * factor}px` : '';
+  scaleSelect.value = scaleMode;
+  updateRect();
 }
-scaleBtn.onclick = () => {
-  scaleMode = scaleMode === 'fit' ? 'native' : 'fit';
-  try { localStorage.setItem('urdp.scale', scaleMode); } catch { /* storage unavailable */ }
+function setScale(mode) {
+  scaleMode = mode;
+  if (mode !== 'resize') {
+    try { localStorage.setItem('urdp.scale', mode); } catch { /* storage unavailable */ }
+  }
   applyScale();
+  scheduleResize(true);
+}
+uiScale.onchange = () => {
+  if (uiScale.value !== 'device') {
+    try { localStorage.setItem('urdp.uiScale', uiScale.value); } catch {}
+  }
+  applyScale();
+  scheduleResize();
+  uiScale.blur();
 };
-// The stream's size changes when the source resizes; so does the device
-// pixel ratio when the window moves between screens.
+scaleSelect.onchange = () => {
+  setScale(scaleSelect.value);
+  scaleSelect.blur();
+};
 video.addEventListener('resize', applyScale);
-matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener?.('change', applyScale);
+new ResizeObserver(() => scheduleResize()).observe(video);
+function watchPixelRatio() {
+  matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener?.('change', () => {
+    applyScale();
+    scheduleResize();
+    watchPixelRatio();
+  }, { once: true });
+}
+watchPixelRatio();
 // Scrolling moves the video without resizing it.
-window.addEventListener('scroll', () => { videoRect = video.getBoundingClientRect(); }, { passive: true });
+window.addEventListener('scroll', updateRect, { passive: true });
 applyScale();
 
 // ---- codec ----
 // The server picks the best codec both sides support; ?codec= asks for a
 // specific one.
 
+let codecWarning = '';
 const codecEl = document.getElementById('codec');
-function fillCodecs(codecs) {
+function applyInfo({ os, codecs = [] }) {
+  mobile?.host(os);
+  if (os) keyboard.setOS(os);
   if (codecEl.options.length === codecs.length + 1) return;
   const want = new URLSearchParams(location.search).get('codec')?.toUpperCase() ?? '';
   codecEl.replaceChildren(new Option('auto', ''), ...codecs.map((c) => new Option(c, c)));
   codecEl.value = codecs.includes(want) ? want : '';
 }
-codecEl.onchange = () => {
+const ccEl = document.getElementById('cc');
+ccEl.value = new URLSearchParams(location.search).get('cc') === 'loss-v2' ? 'loss-v2' : '';
+codecEl.onchange = ccEl.onchange = ({ target }) => {
   const q = new URLSearchParams(location.search);
-  if (codecEl.value) q.set('codec', codecEl.value); else q.delete('codec');
-  location.search = q.toString();
+  if (target.value) q.set(target.id, target.value); else q.delete(target.id);
+  history.replaceState(null, '', location.pathname + (q.size ? '?' + q : ''));
+  reconnect();
 };
-fetch('/api/info').then((r) => r.json()).then((i) => fillCodecs(i.codecs ?? [])).catch(() => {});
+// Start only after the codec, playback and input controls are initialized.
+if (isWindow() || /^display[1-9]\d*$/.test(source)) {
+  fetch('/api/info').then((r) => r.json()).then(applyInfo).catch(() => {});
+  start();
+} else {
+  source = '';
+  showTree();
+}

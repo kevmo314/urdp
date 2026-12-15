@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d0d0d">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/assets/icon-180.png">
+<script type="module" src="/assets/install.js"></script>
+<title>Settings · urdp</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body class="settings-page">
+<main class="settings-panel">
+  <button id="install" data-install hidden>Install URDP</button>
+  <a href="/">← all sources</a>
+  <h1>Settings</h1>
+  <p class="hint">Configure this urdp host. Anyone with access to this UI can manage these settings.</p>
+  <form id="settings-form">
+    <fieldset id="settings-fields" disabled>
+      <legend>System</legend>
+      <label class="startup-setting"><input id="startup" type="checkbox"> Start on system startup</label>
+      <p class="hint" id="startup-hint">On Windows, urdp starts at boot before sign-in as a system service. Changing this setting requires administrator approval on the host. Enabling takes effect on the next boot; disabling prevents future automatic starts.</p>
+      <h2>Streaming defaults</h2>
+      <p class="hint">Saved defaults apply after restarting urdp. Existing streams continue with their current configuration.</p>
+      <label for="fps">Frame rate (fps)</label>
+      <input id="fps" type="number" min="1" max="240" required>
+      <label for="bitrate">Maximum video bitrate (kbps)</label>
+      <input id="bitrate" type="number" min="100" max="200000" required>
+      <label for="audio">Audio bitrate (kbps, 0 disables audio)</label>
+      <input id="audio" type="number" min="0" max="510" required>
+      <label for="encoder">Encoder backend</label>
+      <input id="encoder" type="text" maxlength="100" list="encoders" placeholder="Automatic (hardware first)">
+      <datalist id="encoders"><option value="hardware"><option value="software"><option value="x264"></datalist>
+      <p class="hint">Leave blank for automatic selection, or enter a backend name such as x264 or libav-h264_amf.</p>
+      <p id="overrides" class="hint" hidden></p>
+      <button type="submit" id="save">Save settings</button>
+    </fieldset>
+  </form>
+  <p id="settings-status" role="status" aria-live="polite">Loading settings…</p>
+</main>
+<script src="/assets/settings.js" type="module"></script>
+</body>
+</html>

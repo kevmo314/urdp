@@ -3,7 +3,7 @@
 # from the user's NVIDIA driver at runtime, including on toolkit-free hosts.
 set -euo pipefail
 prefix=$1
-ffmpeg=n8.1.3
+ffmpeg=n9.1
 headers=n13.0.19.1
 mkdir -p "$prefix/src"
 cd "$prefix/src"

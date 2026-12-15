@@ -4,9 +4,12 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/cc"
 	"github.com/pion/interceptor/pkg/flexfec"
+	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 )
@@ -26,6 +29,67 @@ const (
 	fecMax      = 0.50
 )
 
+// Pion binds one writer per media track, but GCC routes packets by SSRC.
+// Register negotiated repair SSRCs on the same writer as the primary.
+type repairBWE struct {
+	cc.BandwidthEstimator
+	delivery deliveryMonitor
+	rtx, fec repairStats
+	router   *feedbackRouter
+}
+
+type repairStats struct {
+	negotiated atomic.Bool
+	sent       atomic.Uint64
+}
+
+func (b *repairBWE) AddStream(info *interceptor.StreamInfo, w interceptor.RTPWriter) interceptor.RTPWriter {
+	if b.router != nil && strings.HasPrefix(strings.ToLower(info.MimeType), "video/") {
+		b.router.setVideo(info.SSRC)
+		b.delivery.mu.Lock()
+		b.delivery.video = info.SSRC
+		b.delivery.mu.Unlock()
+	}
+	// See https://github.com/pion/interceptor/issues/406.
+	register := func(ssrc uint32, pt uint8, stats *repairStats) {
+		if ssrc == 0 || pt == 0 {
+			return
+		}
+		stats.negotiated.Store(true)
+		repair := *info
+		repair.SSRC, repair.PayloadType = ssrc, pt
+		b.BandwidthEstimator.AddStream(&repair, interceptor.RTPWriterFunc(func(h *rtp.Header, p []byte, a interceptor.Attributes) (int, error) {
+			n, err := w.Write(h, p, a)
+			if err == nil {
+				stats.sent.Add(1)
+			}
+			return n, err
+		}))
+	}
+	register(info.SSRCRetransmission, info.PayloadTypeRetransmission, &b.rtx)
+	register(info.SSRCForwardErrorCorrection, info.PayloadTypeForwardErrorCorrection, &b.fec)
+	return b.BandwidthEstimator.AddStream(info, w)
+}
+
+func (b *repairBWE) setApplicationLimited(limited bool) {
+	if v, ok := b.BandwidthEstimator.(*lossV2); ok {
+		v.setApplicationLimited(limited)
+	}
+}
+
+func (b *repairBWE) GetStats() map[string]any {
+	stats := b.BandwidthEstimator.GetStats()
+	s := b.delivery.snapshot()
+	if !s.at.IsZero() {
+		stats["mediaDeliveryBps"] = s.bps
+		stats["mediaLoss"] = s.loss
+		stats["minQueueMs"] = s.queue.Milliseconds()
+	}
+	stats["rtxNegotiated"], stats["rtxPacketsSent"] = b.rtx.negotiated.Load(), b.rtx.sent.Load()
+	stats["flexFecNegotiated"], stats["flexFecPacketsSent"] = b.fec.negotiated.Load(), b.fec.sent.Load()
+	return stats
+}
+
 // frameFEC generates FlexFEC-03 repair packets (interleaved XOR, via
 // pion's encoder) for each viewer's video stream. Unlike pion's stock
 // interceptor, which waits for a fixed packet count and so may hold a
@@ -39,6 +103,7 @@ func (frameFECFactory) NewInterceptor(string) (interceptor.Interceptor, error) {
 
 type frameFEC struct {
 	interceptor.NoOp
+	twcc twcc.HeaderExtensionInterceptor
 	mu   sync.Mutex
 	loss map[uint32]*lossEstimate // by media SSRC
 }
@@ -97,8 +162,11 @@ func (f *frameFEC) BindRTCPReader(reader interceptor.RTCPReader) interceptor.RTC
 
 func (f *frameFEC) BindLocalStream(info *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
 	if info.PayloadTypeForwardErrorCorrection == 0 || info.SSRCForwardErrorCorrection == 0 || !fecUsable(info.MimeType) {
-		return writer
+		return f.twcc.BindLocalStream(info, writer)
 	}
+	// Compute parity over the final media header, including its transport
+	// sequence number. Repair packets need independent numbers too.
+	repairWriter := f.twcc.BindLocalStream(info, writer)
 	media := info.SSRC
 	loss := &lossEstimate{}
 	f.mu.Lock()
@@ -112,7 +180,7 @@ func (f *frameFEC) BindLocalStream(info *interceptor.StreamInfo, writer intercep
 		nextSeq uint16
 		started bool
 	)
-	return interceptor.RTPWriterFunc(func(h *rtp.Header, payload []byte, a interceptor.Attributes) (int, error) {
+	protect := interceptor.RTPWriterFunc(func(h *rtp.Header, payload []byte, a interceptor.Attributes) (int, error) {
 		n, err := writer.Write(h, payload, a)
 		if h.SSRC != media {
 			return n, err
@@ -137,12 +205,13 @@ func (f *frameFEC) BindLocalStream(info *interceptor.StreamInfo, writer intercep
 		}
 		mu.Unlock()
 		for i := range repair {
-			if _, werr := writer.Write(&repair[i].Header, repair[i].Payload, a); werr != nil && err == nil {
+			if _, werr := repairWriter.Write(&repair[i].Header, repair[i].Payload, a); werr != nil && err == nil {
 				err = werr
 			}
 		}
 		return n, err
 	})
+	return f.twcc.BindLocalStream(info, protect)
 }
 
 func (f *frameFEC) UnbindLocalStream(info *interceptor.StreamInfo) {
@@ -151,12 +220,10 @@ func (f *frameFEC) UnbindLocalStream(info *interceptor.StreamInfo) {
 	delete(f.loss, info.SSRC)
 }
 
-// fecUsable reports whether Chrome recovers lost packets with FlexFEC for
-// this codec. It ignores FEC for H.264 and H.265 (measured: no recovery),
-// so sending it there would only waste bandwidth.
+// Only protect primary video streams with negotiated FlexFEC.
 func fecUsable(mime string) bool {
 	switch strings.ToLower(mime) {
-	case "video/vp8", "video/vp9", "video/av1":
+	case "video/h264", "video/h265", "video/vp8", "video/vp9", "video/av1":
 		return true
 	}
 	return false

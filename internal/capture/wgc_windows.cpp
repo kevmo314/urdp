@@ -26,6 +26,14 @@ struct DxgiAccess : IUnknown {
 static const GUID iidDxgiAccess = {
     0xa9b3d012, 0x3df2, 0x4ee3, {0xb8, 0xd1, 0x86, 0x95, 0xf4, 0x57, 0xd3, 0xc1}};
 
+// MinGW's capture header predates IGraphicsCaptureSession6 (Windows 11 24H2).
+struct CaptureSession6 : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_IncludeSecondaryWindows(boolean *value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_IncludeSecondaryWindows(boolean value) = 0;
+};
+static const GUID iidCaptureSession6 = {
+    0xd7419236, 0xbe20, 0x5e9f, {0xbc, 0xd6, 0xc4, 0xe9, 0x8f, 0xd6, 0xaf, 0xdc}};
+
 // Scope COM initialization to each native call: Go can migrate between threads.
 struct Apartment {
     HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
@@ -156,6 +164,13 @@ extern "C" HRESULT capture_wgc_open(HWND hwnd, ID3D11Device *device, capture_wgc
             cursor->put_IsCursorCaptureEnabled(false);
         if (SUCCEEDED(s->session.As(&border)))
             border->put_IsBorderRequired(false);
+        // Have DWM composite overlapping menus and tool windows directly
+        // into the captured texture. Older systems keep single-window capture.
+        ComPtr<CaptureSession6> secondary;
+        if (SUCCEEDED(s->session->QueryInterface(
+                iidCaptureSession6,
+                reinterpret_cast<void **>(secondary.GetAddressOf()))))
+            secondary->put_IncludeSecondaryWindows(true);
         s->arrived.Attach(new (std::nothrow) FrameEvent);
         if (!s->arrived || !s->arrived->event)
             hr = E_OUTOFMEMORY;

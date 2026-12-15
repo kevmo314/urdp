@@ -8,7 +8,7 @@ int ur_trusted(void);
 void ur_mouse(int,int,int,int,int,int);
 void ur_wheel(int,int);
 void ur_key(int,int,uint64_t,int);
-int ur_focus(uint32_t);
+int ur_window(uint32_t,int,int);
 */
 import "C"
 import (
@@ -104,8 +104,16 @@ func (i *darwinInjector) Focus(id uint64) error {
 	if i.closed {
 		return fmt.Errorf("input closed")
 	}
-	if id > 1<<32-1 || C.ur_focus(C.uint32_t(id)) == 0 {
+	if id > 1<<32-1 || C.ur_window(C.uint32_t(id), 0, 0) == 0 {
 		return fmt.Errorf("window not found")
+	}
+	return nil
+}
+func (i *darwinInjector) ResizeWindow(id uint64, width, height int) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.closed || id > 1<<32-1 || C.ur_window(C.uint32_t(id), C.int(width), C.int(height)) == 0 {
+		return fmt.Errorf("cannot resize this window")
 	}
 	return nil
 }

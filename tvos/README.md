@@ -1,6 +1,12 @@
 # urdp for Apple TV
 
-A native tvOS viewer for urdp. It negotiates with the server the same way the web page does: one non-trickle offer to `/api/offer`, then the `input`, `move` and `gamepad` data channels. Video is decoded by WebRTC (VideoToolbox for H.264/H.265) and shown through `AVSampleBufferDisplayLayer`, with every frame marked for immediate display.
+A native viewer for tvOS 17 and later. Add a urdp server, then select a display or window. The app uses WebRTC for audio, video and input. It presents decoded frames immediately through `AVSampleBufferDisplayLayer`.
+
+## Choosing a session
+
+- **Stream Settings** saves preferences per server on this Apple TV. Choose a codec, GCC or GCC + Loss V2, and whether to forward controllers. Live requests immediate playout. Adaptive buffer lets WebRTC adjust to jitter. Applying changes during playback reconnects the stream.
+- **Gamepad Only** sends controller input without receiving audio or video. To watch on Apple TV with a controller paired to a phone, open Input only (`/controller`) on the phone and open the display on the TV. Turn off Forward gamepads on the TV if you only want input from the phone.
+- **Host Settings** changes defaults for everyone using the server. You can edit frame rate, video and audio bitrates, encoder and startup behavior where supported. The app indicates when a host restart is needed.
 
 ## Build
 
@@ -19,15 +25,41 @@ WebRTC comes from [livekit/webrtc-xcframework](https://github.com/livekit/webrtc
 | Click | left button; hold it to drag |
 | Play/Pause | right click |
 | Hold Play/Pause and swipe | scroll |
-| Back | menu: type text, send keys (Esc, Alt+Tab, Ctrl+Alt+Del, …), stats, disconnect |
+| Back | open the stream menu to change settings, switch sources, send keys, enter text, show stats or disconnect |
 | Game controllers | forwarded to the host as gamepads (up to 4) |
 | Hold Menu + Options for 1s on a controller | open the menu |
-| Bluetooth keyboard / mouse | forwarded as is (keys by physical position) |
+| Bluetooth keyboard | forwarded by physical key position when available |
+| Mouse / keyboard via another device | open `/controller` in its browser, select the TV stream and activate the pad |
+
+A mouse paired directly to Apple TV may not deliver events to tvOS apps. Input only lets you pair it with another device instead.
 
 The host's cursor isn't part of the video, so the app draws it, using the shapes the host sends.
 
-Debug builds accept `-urdpServer http://host:8000 [-urdpSource display1] [-urdpPassword …] [-urdpStats YES]` as launch arguments to connect straight away.
+**Display Size** offers Fit, 1:1 device pixels and zoom with pointer panning. For a window, Resize to TV changes the actual host window for all viewers. Choose Larger Controls for easier reading across the room.
+
+**Text and Clipboard** lets you type text or paste Unicode through the host clipboard. Copy Host Selection holds the selected text in app memory for reuse with Paste Copied Text. Backgrounding the app clears the copy. tvOS has no shared system clipboard. Original-stream recording remains available in the web client.
+
+Button transitions use a reliable channel alongside frequent gamepad snapshots. The viewer reports playback statistics to the server even when the stats overlay is hidden.
+
+## Testing
+
+Run the controller, SDP and saved preferences checks from `tvos/`.
+
+```sh
+swiftc urdp/StreamOptions.swift tests/main.swift -o /tmp/urdp-tests
+/tmp/urdp-tests
+```
+
+Debug builds accept `-urdpServer http://host:8000 [-urdpSource display1] [-urdpPassword …] [-urdpStats YES]` as launch arguments to connect straight away. Use `-urdpSource controller` for Gamepad Only or `-urdpMenu YES` to open the stream menu on connection.
 
 ## Release
+
+The [tvOS TestFlight workflow](../.github/workflows/testflight.yml) runs on pushes to `main` that change the app, tests, build scripts, project or workflow. You can also run it from Actions on `main`. It runs the Swift checks, signs with the dedicated urdp distribution identity and uploads to App Store Connect using the `urdp tvOS TestFlight CI` profile.
+
+The [testflight environment](https://github.com/kevmo314/urdp/settings/environments) is restricted to `main`. Set the `ASC_API_KEY_ID` environment variable to the App Store Connect team key ID and the `ASC_API_PRIVATE_KEY` secret to its original multiline PEM from the `.p8` file. The key needs profile read and build upload access. Set `ASC_API_ISSUER_ID` to override the team's default issuer if needed. After adding credentials, rerun the workflow on `main`.
+
+Store the dedicated Apple Distribution identity as `APPLE_DISTRIBUTION_CERTIFICATE_P12`, a base64-encoded PKCS#12 file with an empty password. Before the certificate expires, renew the identity, regenerate the tvOS App Store profile with the new certificate and replace the secret. The release script imports the identity into a temporary keychain on the runner.
+
+### Manual release
 
 `scripts/release.sh` archives with the Okaeri Communications distribution certificate (imported into a throwaway keychain) and the "urdp tvOS App Store" profile, then exports an `.ipa`, or uploads it to TestFlight with `UPLOAD=1`. It needs an App Store Connect API key and the certificate; see the header of the script. New builds go to the "Internal" TestFlight group automatically.
