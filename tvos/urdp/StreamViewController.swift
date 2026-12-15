@@ -11,7 +11,7 @@ import LiveKitWebRTC
 /// drag), Play/Pause is a right click, and Play/Pause held while swiping
 /// scrolls. Back opens the stream menu. Gamepads are forwarded to the host
 /// as gamepads; holding Menu and Options together for a second opens the
-/// menu. Bluetooth keyboards and mice are forwarded as they are.
+/// menu. Keyboards and mice exposed by GameController are forwarded.
 final class StreamViewController: GCEventViewController {
     private let api: API
     private var source: Source
@@ -871,6 +871,12 @@ extension StreamViewController: SessionDelegate {
             if m["t"] as? String == "clipboard-error" { notice(text) }
             else if text.isEmpty { notice("Pasted") }
             else if text.utf8.count <= 32768 { clipboard = text; notice("Copied to this session") }
+        case "pointer":
+            // A second device is driving this stream via Input only.
+            guard let x = m["x"] as? Double, let y = m["y"] as? Double else { return }
+            pendingMove = nil
+            pointer = CGPoint(x: x, y: y)
+            placeCursor()
         case "cursor":
             if m["hidden"] as? Bool == true {
                 cursorHidden = true

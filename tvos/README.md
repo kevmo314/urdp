@@ -5,7 +5,7 @@ A native viewer for tvOS 17 and later. Add a urdp server, then select a display 
 ## Choosing a session
 
 - **Stream Settings** saves preferences per server on this Apple TV. Choose a codec, GCC or GCC + Loss V2, and whether to forward controllers. Live requests immediate playout. Adaptive buffer lets WebRTC adjust to jitter. Applying changes during playback reconnects the stream.
-- **Gamepad Only** sends controller input without receiving audio or video. To watch on Apple TV with a controller paired to a phone, start Gamepad Only on the phone and open the display on the TV. Turn off Forward gamepads on the TV if you only want input from the phone.
+- **Gamepad Only** sends controller input without receiving audio or video. To watch on Apple TV with a controller paired to a phone, open Input only (`/controller`) on the phone and open the display on the TV. Turn off Forward gamepads on the TV if you only want input from the phone.
 - **Host Settings** changes defaults for everyone using the server. You can edit frame rate, video and audio bitrates, encoder and startup behavior where supported. The app indicates when a host restart is needed.
 
 ## Build
@@ -28,7 +28,10 @@ WebRTC comes from [livekit/webrtc-xcframework](https://github.com/livekit/webrtc
 | Back | open the stream menu to change settings, switch sources, send keys, enter text, show stats or disconnect |
 | Game controllers | forwarded to the host as gamepads (up to 4) |
 | Hold Menu + Options for 1s on a controller | open the menu |
-| Bluetooth keyboard / mouse | forwarded as is (keys by physical position) |
+| Bluetooth keyboard | forwarded by physical key position when available |
+| Mouse / keyboard via another device | open `/controller` in its browser, select the TV stream and activate the pad |
+
+A mouse paired directly to Apple TV may not deliver events to tvOS apps. Input only lets you pair it with another device instead.
 
 The host's cursor isn't part of the video, so the app draws it, using the shapes the host sends.
 
