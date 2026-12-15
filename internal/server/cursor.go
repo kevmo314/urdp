@@ -22,6 +22,7 @@ func (s *Server) addCursorSession(sess *session) {
 		s.cursorSessions = make(map[*session]bool)
 	}
 	s.cursorSessions[sess] = true
+	s.updateCompanions()
 	if s.cursorCurrent != nil {
 		sess.sendCursor(*s.cursorCurrent)
 	}
@@ -54,6 +55,7 @@ func (s *Server) removeCursorSession(sess *session) {
 	defer s.cursorMu.Unlock()
 	sess.cursorClosed = true
 	delete(s.cursorSessions, sess)
+	s.updateCompanions()
 	if len(s.cursorSessions) == 0 && s.cursorStop != nil {
 		s.cursorStop()
 		s.cursorStop, s.cursorPrevDone = nil, s.cursorDone

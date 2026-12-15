@@ -56,14 +56,16 @@ func TestResScaler(t *testing.T) {
 	}
 }
 
-// TestPipelineScalesDown streams a 1280x720 source with only 100 kbps
+// TestPipelineScalesDown streams a 1280x720 source with only 30 kbps
 // allowed: the encoder should drop to 640x360, then 320x180.
 func TestPipelineScalesDown(t *testing.T) {
 	if testing.Short() {
 		t.Skip("takes several seconds")
 	}
 	s, ts := newTestServer(t, &fakeInjector{}, func(c *Config) {
-		c.Encoder.BitrateKbps = 100
+		// Stay below the 640x360 downscale threshold even at the 8 fps
+		// floor when race instrumentation slows down the test source.
+		c.Encoder.BitrateKbps = 30
 		c.Encoder.Backend = "software"
 		c.OpenSource = func(string) (capture.Source, error) { return capture.NewTestSource(1280, 720), nil }
 	})
@@ -84,5 +86,24 @@ func TestPipelineScalesDown(t *testing.T) {
 		if !seen[w] {
 			t.Errorf("never encoded at width %d (saw %v)", w, seen)
 		}
+	}
+}
+
+func TestResolutionRecoversOnQuietDesktop(t *testing.T) {
+	r := resScaler{scale: 4}
+	now := time.Unix(0, 0)
+	run := func(fps, seconds int) int {
+		for range seconds {
+			now = now.Add(time.Second)
+			r.observeFPS(fps, time.Second)
+			r.update(now, 3440, 1440, 500000)
+		}
+		return r.scale
+	}
+	if run(3, 5) != 4 || run(3, 20) != 2 {
+		t.Fatalf("expected sustained quiet to recover 1720x720, divisor %d", r.scale)
+	}
+	if run(30, 8) != 4 {
+		t.Fatalf("expected motion to restore 860x360, divisor %d", r.scale)
 	}
 }

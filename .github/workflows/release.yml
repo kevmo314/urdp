@@ -48,7 +48,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: third_party/windows
-          key: windows-deps-${{ hashFiles('scripts/build-windows-deps.sh') }}
+          key: windows-deps-${{ hashFiles('scripts/build-windows-deps.sh', 'scripts/ffmpeg-amf-reconf.patch') }}
       - name: Build
         run: make windows
       - run: mv bin/urdp.exe urdp-windows-amd64.exe

@@ -26,13 +26,48 @@ html.native video { position: static; display: block; margin: auto; object-fit: 
 .term .hint { margin-top: 10px; font: 12px system-ui, sans-serif; }
 .overlay button { font-size: 18px; padding: 12px 24px; border-radius: 8px; border: 1px solid #555; background: #222; color: #fff; cursor: pointer; }
 .hint { color: #999; margin: 0; }
-#hud { position: fixed; top: 8px; right: 8px; display: flex; gap: 6px; align-items: center; padding: 4px 8px; border-radius: 6px; background: rgba(20, 20, 20, .75); }
-#hud select, #hud button { background: #222; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 2px 6px; max-width: 280px; }
-#hud button.on { background: #1f4d2b; border-color: #3c8c50; }
-#stats { font-variant-numeric: tabular-nums; white-space: pre; }
+#hud {
+  position: fixed; top: 8px; right: 8px; box-sizing: border-box;
+  max-width: calc(100vw - 16px); max-height: calc(100dvh - 24px - var(--keyboard-height, 0px));
+  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+  border: 1px solid #ffffff26; border-radius: 14px;
+  background: #14171bf5; box-shadow: 0 6px 26px #0005;
+}
+.quick, .device-actions, #stream-panel footer { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.quick { padding: 5px; justify-content: flex-end; position: sticky; top: 0; background: #171a1e; }
+#hud :is(button, select), #record-stop {
+  font: 500 13px system-ui, sans-serif; color: #f1f3f5;
+  background: #282c32; border: 1px solid transparent; border-radius: 8px;
+  min-height: 32px; padding: 4px 9px; cursor: pointer;
+}
+#hud :is(button, select):hover { background: #363d45; }
+#hud button.on, #stream-options[aria-expanded=true] { background: #204435; color: #a1f0c5; }
+#stream-options::after { content: '⌄'; margin-left: 6px; }
+#stream-options[aria-expanded=true]::after { content: '⌃'; }
+#hud :is(#keyboard-toggle, #device-keyboard, #fullscreen) { font-size: 18px; line-height: 1; }
+#hud #collapse { color: #bcc4cd; background: transparent; }
+#record::before, #record-stop::before {
+  content: ''; display: inline-block; width: 9px; height: 9px; background: #ff6067; border-radius: 50%; margin-right: 6px;
+}
+#record[aria-pressed=true]::before, #record-stop::before { border-radius: 2px; }
+#hud #record[aria-pressed=true], #record-stop { background: #421d25; color: #ffdade; font-variant-numeric: tabular-nums; }
+#record-stop { position: fixed; top: calc(env(titlebar-area-height, 0px) + 9px); left: 50%; transform: translateX(-50%); }
+#hud:not([hidden]) + #record-stop { display: none; }
+#stream-panel { border-top: 1px solid #ffffff1c; width: min(346px, 100vw - 52px); margin: auto; padding: 0 14px 10px; }
+#stream-panel h2 { margin: 14px 0 8px; color: #91adcb; font: 600 11px system-ui; letter-spacing: .08em; text-transform: uppercase; }
+#stream-panel label { display: grid; grid-template-columns: 43% 57%; align-items: center; margin-block: 5px; }
+#stream-panel label:has(select[hidden]) { display: none; }
+#codec-warning { color: #ffcb86; }
+#stream-panel select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+#stream-panel details { margin-top: 14px; border-block: 1px solid #ffffff1c; }
+#stream-panel summary { cursor: pointer; padding: 11px 0; }
+#stream-panel footer { padding-top: 9px; justify-content: space-between; }
+#stream-panel a { text-decoration: none; }
+#stream-panel a:hover { text-decoration: underline; }
+#stats { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, monospace; color: #bdc6ce; padding-bottom: 10px; }
 .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 6px; background: rgba(30, 30, 30, .9); }
 
-body.settings-page { height: auto; min-height: 100%; overflow: auto; background: #0d0d0d; }
+body.settings-page { overflow: auto; background: #0d0d0d; }
 .settings-panel { box-sizing: border-box; max-width: 640px; margin: 40px auto; padding: 24px; }
 .settings-panel a, #hud a { color: #78a8ff; }
 .settings-panel h1 { font-size: 26px; }
@@ -51,9 +86,6 @@ body.settings-page { height: auto; min-height: 100%; overflow: auto; background:
 html:not(.native) video { height: calc(100% - var(--keyboard-height, 0px)); }
 html.native body::after { content: ""; display: block; height: var(--keyboard-height, 0px); }
 .toast { bottom: calc(16px + var(--keyboard-height, 0px)); pointer-events: none; }
-#hud { max-width: calc(100% - 32px); flex-wrap: wrap; justify-content: flex-end; }
-#hud select { min-width: 0; }
-#hud button { cursor: pointer; }
 #keyboard { position: fixed; inset: auto 0 0; padding: 4px 8px max(8px, env(safe-area-inset-bottom)); border-top: 1px solid #383838; background: #131313; user-select: none; }
 #keyboard header, #keys > div { display: flex; max-width: 960px; margin: auto; gap: 5px; }
 #keyboard header { align-items: center; justify-content: space-between; color: #bbb; font-size: 12px; }
@@ -66,9 +98,85 @@ html.native body::after { content: ""; display: block; height: var(--keyboard-he
 }
 #keyboard button[aria-pressed=true], #keyboard button:active { background: #1f4d2b; border-color: #62b576; }
 @media (max-width: 650px) {
-  #stats { display: none; }
   #keyboard { padding-inline: 3px; }
   #keyboard header { font-size: 10px; }
   #keys > div { gap: 2px; margin-top: 3px; }
   #keys button { border-radius: 4px; }
 }
+
+.actions { flex-wrap: wrap; }
+.term { box-sizing: border-box; }
+#pointer { position: fixed; top: 0; left: 0; pointer-events: none; filter: drop-shadow(0 1px 2px #0009); }
+#typing { position: fixed; top: 0; left: 0; width: 1px; height: 1px; padding: 0; opacity: 0; pointer-events: none; font-size: 16px; }
+.touch video { touch-action: manipulation; -webkit-touch-callout: none; }
+.touch video.relative { touch-action: none; }
+html.touch:not(.native) video { height: calc(100% - var(--keyboard-height, 0px) - var(--device-inset, 0px)); }
+#hud-toggle { position: fixed; right: 8px; top: 8px; width: 44px; height: 44px; border-radius: 50%; font-size: 21px; background: #151515bb; border: 1px solid #ffffff50; color: white; touch-action: none; cursor: grab; user-select: none; -webkit-touch-callout: none; }
+#hud-toggle:active { cursor: grabbing; }
+html:not(.touch) #hud-toggle { width: 30px; height: 30px; font-size: 15px; padding: 0; opacity: .55; }
+html:not(.touch) #hud-toggle:hover { opacity: 1; }
+#hud.manual { top: var(--hud-offset, 44px); max-height: calc(100dvh - var(--hud-offset, 44px) - 24px - var(--keyboard-height, 0px) - var(--device-inset, 0px)); overflow: auto; }
+.touch { --hud-offset: 58px; }
+.hud-left :is(#hud, #hud-toggle) { left: 8px; right: auto; }
+.hud-bottom #hud-toggle { top: auto; bottom: calc(8px + var(--keyboard-height, 0px) + var(--device-inset, 0px)); }
+.hud-bottom #hud.manual { top: auto; bottom: calc(var(--hud-offset, 44px) + var(--keyboard-height, 0px) + var(--device-inset, 0px)); }
+.touch #hud :is(button, select), .touch #record-stop { min-height: 42px; min-width: 42px; }
+.touch #hud select { font-size: 16px; }
+.touch #hud .quick { justify-content: center; }
+.touch #hud #keyboard-toggle { font-size: 14px; }
+.touch #stream-panel footer a { padding: 10px 3px; }
+#gesture-tip { flex-basis: 100%; text-align: right; color: #bdbdbd; }
+@media (max-width: 600px) {
+  .term { padding: 12px; font-size: 12px; }
+  .tree .meta { display: none; }
+  .tree { overflow-x: auto; }
+}
+
+/* Leave the desktop window controls to the OS. Only the grab handle
+   intercepts drags, so the rest of the top edge still accepts remote input. */
+@media (display-mode: window-controls-overlay) {
+  body::before {
+    content: ""; position: fixed; z-index: 1;
+    top: env(titlebar-area-y, 0px);
+    left: calc(env(titlebar-area-x, 0px) + env(titlebar-area-width, 100vw) / 2);
+    transform: translateX(-50%); width: min(92px, env(titlebar-area-width, 100vw)); height: 16px;
+    background: linear-gradient(#aaa, #aaa) center / 44px 3px no-repeat #1119;
+    border-radius: 0 0 8px 8px; -webkit-app-region: drag; app-region: drag;
+  }
+  html:not(.hud-bottom) :is(#hud, #hud-toggle) { top: calc(env(titlebar-area-height, 32px) + 6px); }
+  html:not(.hud-bottom) #hud.manual { top: calc(env(titlebar-area-height, 32px) + var(--hud-offset, 44px)); }
+  #hud { max-height: calc(100dvh - env(titlebar-area-height, 32px) - 24px); }
+  #hud.manual { max-height: calc(100dvh - env(titlebar-area-height, 32px) - var(--hud-offset, 44px) - 24px); }
+  .settings-panel { margin-top: calc(env(titlebar-area-height, 32px) + 12px); }
+}
+
+#install { float: right; margin: 0 0 8px 10px; padding: 7px 12px; font: 14px system-ui, sans-serif; color: #a8dbff; border-color: #3c566a; background: #162431; }
+.tree { clear: both; }
+#install-help { width: min(360px, 80vw); padding: 20px; border: 1px solid #444; border-radius: 12px; color: #ddd; background: #151515; font: 15px/1.5 system-ui, sans-serif; }
+#install-help::backdrop { background: #000a; }
+#install-help h2 { margin: 0; font-size: 19px; }
+#install-help form { text-align: right; }
+#install-help button { padding: 9px 18px; border-radius: 6px; border: 1px solid #555; background: #222; color: #fff; cursor: pointer; }
+
+.controller-link { display: inline-block; padding: 6px 0; margin-bottom: 8px; color: #78a8ff; }
+.controller-page { background: #080a0d; overflow: auto; display: grid; place-items: center; font-size: 16px; }
+.controller-page main { width: min(560px, 90vw); margin: 28px auto; }
+.controller-page a { color: #89b5ff; }
+.controller-page h1 { font-size: 28px; margin: 12px 0; }
+.controller-page #connection { font-weight: 600; color: #b6becc; }
+.controller-page.connected #connection { color: #7fd17f; }
+.controller-page p { line-height: 1.5; }
+.controller-page .hint { font-size: 14px; color: #a1a7b1; margin-top: 8px; }
+.controller-page button { font: inherit; padding: 12px 20px; border-radius: 8px; border: 1px solid #555; background: #222; color: #fff; margin-top: 24px; cursor: pointer; }
+.controller-page section { margin: 22px 0 12px; }
+.controller-page label { font-weight: 600; }
+.controller-page select { display: block; width: 100%; margin-top: 10px; background: #16191e; color: #eee; border: 1px solid #414650; border-radius: 8px; padding: 10px; font: inherit; }
+.controller-page #trackpad {
+  width: 100%; height: clamp(150px, 31vh, 340px); margin-top: 12px; touch-action: none;
+  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  background: radial-gradient(#29303a 1px, transparent 1px) 0 0 / 18px 18px, #101318;
+}
+.controller-page #pad-tip { display: block; margin-top: 8px; color: #b6becc; font-size: 14px; }
+.controller-page #trackpad:disabled { opacity: .6; cursor: default; }
+.controller-page #trackpad.active { border-color: #7fd17f; color: #7fd17f; outline: 1px solid #7fd17f; }
+.controller-page #toggle { margin-top: 12px; }

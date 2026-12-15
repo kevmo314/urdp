@@ -91,7 +91,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: third_party/windows
-          key: windows-deps-${{ hashFiles('scripts/build-windows-deps.sh') }}
+          key: windows-deps-${{ hashFiles('scripts/build-windows-deps.sh', 'scripts/ffmpeg-amf-reconf.patch') }}
       - name: Build x264 and Opus
         run: scripts/build-windows-deps.sh
       - name: Vet

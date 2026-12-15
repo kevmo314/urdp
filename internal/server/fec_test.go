@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/flexfec"
 	"github.com/pion/rtp"
 )
 
@@ -82,16 +84,39 @@ func TestFECCount(t *testing.T) {
 	}
 }
 
-func TestFECSkippedForH264(t *testing.T) {
-	f, _ := frameFECFactory{}.NewInterceptor("")
-	out := &packetLog{}
-	w := f.BindLocalStream(&interceptor.StreamInfo{
-		SSRC: 1, MimeType: "video/H264", PayloadTypeForwardErrorCorrection: FlexFECPayloadType, SSRCForwardErrorCorrection: 2,
-	}, out)
-	for i := range 5 {
-		w.Write(&rtp.Header{Version: 2, SSRC: 1, SequenceNumber: uint16(i), Marker: i == 4}, make([]byte, 100), nil)
-	}
-	if len(out.pkts) != 5 {
-		t.Errorf("H.264: %d packets out, want 5 (no repair)", len(out.pkts))
+func TestH26xFEC(t *testing.T) {
+	for _, mime := range []string{"video/H264", "video/H265"} {
+		t.Run(mime, func(t *testing.T) {
+			f, _ := frameFECFactory{}.NewInterceptor("")
+			info := &interceptor.StreamInfo{SSRC: 1, MimeType: mime}
+			out := &packetLog{}
+			if f.BindLocalStream(info, out) != out {
+				t.Fatal("enabled repair without negotiation")
+			}
+			info.PayloadTypeForwardErrorCorrection = 118
+			info.SSRCForwardErrorCorrection = 2
+			var parity []byte
+			w := f.BindLocalStream(info, interceptor.RTPWriterFunc(func(h *rtp.Header, payload []byte, _ interceptor.Attributes) (int, error) {
+				if h.SSRC == 2 && h.PayloadType == 118 {
+					parity = bytes.Clone(payload)
+				}
+				return len(payload), nil
+			}))
+			// Recover a missing middle packet using the two surviving payloads.
+			frame := [][]byte{{1, 2, 3}, {4, 5, 6}, {7, 8, 9}}
+			for i, payload := range frame {
+				w.Write(&rtp.Header{Version: 2, SSRC: 1, SequenceNumber: uint16(i), Marker: i == 2}, payload, nil)
+			}
+			if len(parity) != flexfec.BaseFec03HeaderSize+len(frame[1]) {
+				t.Fatalf("unexpected repair length %d", len(parity))
+			}
+			recovered := parity[flexfec.BaseFec03HeaderSize:]
+			for i := range recovered {
+				recovered[i] ^= frame[0][i] ^ frame[2][i]
+			}
+			if !bytes.Equal(recovered, frame[1]) {
+				t.Fatalf("recovered %v, want %v", recovered, frame[1])
+			}
+		})
 	}
 }

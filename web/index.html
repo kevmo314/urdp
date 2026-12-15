@@ -3,35 +3,89 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d0d0d">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/assets/icon-180.png">
+<script type="module" src="/assets/install.js"></script>
 <title>urdp</title>
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
 <video id="video" autoplay playsinline muted disablepictureinpicture></video>
-<div id="gate" class="overlay">
+<div id="gate" class="overlay" hidden>
   <div class="term">
+    <button id="install" data-install hidden>Install URDP</button>
     <div class="prompt"><span class="host" id="host">urdp</span>:<span class="cwd">/</span>$ tree</div>
+    <a class="controller-link" href="/controller">Input only</a>
     <div id="tree" class="tree"></div>
     <div class="actions">
       <button id="start">Connect</button>
       <a href="/settings">Settings</a>
-      <a id="back" href="/" hidden>← all sources</a>
     </div>
     <p class="hint">Keyboard, mouse and audio are captured while the stream has focus.</p>
   </div>
 </div>
+<svg id="pointer" hidden aria-hidden="true" width="21" height="26" viewBox="0 0 21 26">
+  <path d="M2 2v20l5-5 4 8 4-2-4-8h8Z" fill="white" stroke="#111" stroke-width="1.6" stroke-linejoin="round"/>
+</svg>
+<textarea id="typing" aria-label="Type on remote desktop" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" tabindex="-1"></textarea>
+<button id="hud-toggle" title="Stream controls · Drag to move" aria-label="Stream controls" aria-controls="hud" aria-expanded="false" hidden>☰</button>
 <div id="hud" hidden>
-  <div id="stats"></div>
-  <a href="/settings" target="_blank" rel="noopener">Settings</a>
-  <select id="sources" title="Source"></select>
-  <button id="keyboard-toggle" title="Virtual keyboard" aria-label="Virtual keyboard" aria-controls="keyboard" aria-expanded="false">⌨</button>
-  <button id="mic" title="Share your microphone with the host">🎤</button>
-  <button id="cam" title="Share your camera with the host">📷</button>
-  <select id="codec" title="Video codec"></select>
-  <select id="smooth" title="Playback buffer. Live: lowest latency, frames show the moment they arrive. A buffer evens out a jittery network, at that much extra latency"></select>
-  <button id="scale" title="Toggle between scaling to the window and native 1:1 pixels">Fit</button>
-  <button id="fullscreen" title="Fullscreen (F11)">⛶</button>
+  <div class="quick">
+    <button id="stream-options" aria-expanded="false" aria-controls="stream-panel">Stream</button>
+    <button id="record" aria-pressed="false" title="Record remote video and audio on this device">Record</button>
+    <button id="device-keyboard" hidden aria-label="Device keyboard" title="Device keyboard">⌨</button>
+    <button id="keyboard-toggle" title="Virtual keyboard" aria-label="Virtual keyboard" aria-controls="keyboard" aria-expanded="false">⌨</button>
+    <button id="fullscreen" title="Fullscreen (F11)" aria-label="Fullscreen">⛶</button>
+    <button id="collapse" title="Switch between hover and a draggable menu button">Collapse</button>
+    <button id="enable-audio" hidden>Enable audio</button>
+  </div>
+  <section id="stream-panel" hidden aria-label="Stream settings">
+    <h2>Display</h2>
+    <label>Source <select id="sources" title="Source"></select></label>
+    <label>Sizing <select id="scale" aria-label="Stream sizing" title="Stream sizing">
+    <option value="fit">Fit</option>
+    <option value="native">1:1</option>
+    <option value="zoom">Zoom</option>
+    <option value="resize" hidden>Resize to client</option>
+  </select></label>
+    <label>UI scale <select id="ui-scale" hidden aria-label="UI scale" title="UI scale relative to browser pixels">
+    <option value="75">75%</option>
+    <option value="100" selected>100%</option>
+    <option value="125">125%</option>
+    <option value="150">150%</option>
+    <option value="175">175%</option>
+    <option value="200">200%</option>
+    <option value="device">Device pixels</option>
+  </select></label>
+    <h2>Playback</h2>
+    <label>Video codec <select id="codec" title="Video codec"></select></label>
+    <div id="codec-warning" role="status"></div>
+    <label>Buffer <select id="smooth" title="Playback buffer. Live: lowest latency, frames show the moment they arrive. A buffer evens out a jittery network, at that much extra latency"></select></label>
+    <label>Congestion control <select id="cc" title="Congestion control" aria-label="Congestion control">
+    <option value="">GCC</option>
+    <option value="loss-v2">GCC + Loss V2</option>
+  </select></label>
+    <h2>Input &amp; devices</h2>
+    <div class="device-actions">
+      <button id="copy" title="Copy remote selection to this device">Copy</button>
+      <button id="paste" title="Paste text into the remote app">Paste</button>
+      <button id="trackpad" hidden>Trackpad</button>
+      <button id="auto-keyboard" hidden title="Open keyboard on a text cursor">Auto keyboard</button>
+      <button id="mic" title="Share your microphone with the host">Microphone</button>
+      <button id="cam" title="Share your camera with the host">Camera</button>
+      <button id="gamepad" title="Gamepad status">Gamepad</button>
+    </div>
+    <p id="gesture-tip" hidden></p>
+    <details><summary>Stream statistics</summary><div id="stats"></div></details>
+    <footer>
+      <a href="/settings" target="_blank" rel="noopener">Host settings ↗</a>
+      <a href="/controller" title="Forward a mouse, keyboard or gamepad without audio or video">Input only</a>
+      <button data-install hidden>Install</button>
+    </footer>
+  </section>
 </div>
+<button id="record-stop" title="Stop and save recording" hidden></button>
 <section id="keyboard" hidden aria-label="Virtual keyboard">
   <header>
     <span>Tap modifiers to hold until the next key. Tap again to release.</span>

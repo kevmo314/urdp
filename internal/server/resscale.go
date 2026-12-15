@@ -9,6 +9,7 @@ import "time"
 // bits. Going down is quick; coming back needs clear headroom held for a
 // while, since every change costs a keyframe.
 type resScaler struct {
+	fps    float64
 	scale  int
 	since  time.Time // when the current candidate condition started
 	moving int       // the divisor that condition points to (0: none)
@@ -24,8 +25,21 @@ const (
 	resAssumedFPS = 30
 )
 
-func bitsPerPixel(bps, w, h, scale int) float64 {
-	px := float64(w/scale) * float64(h/scale) * resAssumedFPS
+// A mostly static desktop sends only changed frames. Smooth the actual
+// rate and bound the idle discount so one pause cannot force full size.
+func (r *resScaler) observeFPS(sent int, elapsed time.Duration) {
+	if r.fps == 0 {
+		r.fps = resAssumedFPS
+	}
+	r.fps += 0.25 * (min(resAssumedFPS, float64(sent)/elapsed.Seconds()) - r.fps)
+}
+
+func (r *resScaler) bitsPerPixel(bps, w, h, scale int) float64 {
+	fps := r.fps
+	if fps == 0 {
+		fps = resAssumedFPS
+	}
+	px := float64(w/scale) * float64(h/scale) * max(8, fps)
 	if px <= 0 {
 		return 0
 	}
@@ -39,9 +53,9 @@ func (r *resScaler) update(now time.Time, w, h, bps int) int {
 	}
 	want := r.scale
 	switch {
-	case r.scale < resMaxScale && w/(r.scale*2) >= resMinWidth && bitsPerPixel(bps, w, h, r.scale) < resDownBPP:
+	case r.scale < resMaxScale && w/(r.scale*2) >= resMinWidth && r.bitsPerPixel(bps, w, h, r.scale) < resDownBPP:
 		want = r.scale * 2
-	case r.scale > 1 && bitsPerPixel(bps, w, h, r.scale/2) > resUpBPP:
+	case r.scale > 1 && r.bitsPerPixel(bps, w, h, r.scale/2) > resUpBPP:
 		want = r.scale / 2
 	}
 	if want == r.scale {

@@ -3,11 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d0d0d">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/assets/icon-180.png">
+<script type="module" src="/assets/install.js"></script>
 <title>Settings · urdp</title>
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body class="settings-page">
 <main class="settings-panel">
+  <button id="install" data-install hidden>Install URDP</button>
   <a href="/">← all sources</a>
   <h1>Settings</h1>
   <p class="hint">Configure this urdp host. Anyone with access to this UI can manage these settings.</p>

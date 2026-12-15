@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#080a0d">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/assets/icon-180.png">
+<link rel="stylesheet" href="/assets/style.css">
+<title>Input only · URDP</title>
+</head>
+<body class="controller-page">
+<main>
+  <a href="/">← All sources</a>
+  <h1>Input only</h1>
+  <p id="connection" role="status">Connecting…</p>
+  <p class="hint">Watch on your TV and control it from here. No audio or video is sent to this device.</p>
+  <section>
+    <label for="target">Mouse and keyboard</label>
+    <select id="target" disabled><option>Waiting for a stream…</option></select>
+    <button id="trackpad" disabled>
+      <strong id="pad-label">Click or tap to start</strong>
+      <span id="pad-tip">Open a stream on your TV first.</span>
+    </button>
+    <p id="input-status" class="hint" role="status"></p>
+  </section>
+  <section>
+    <strong>Gamepad</strong>
+    <p id="pad-status" class="hint" aria-live="polite"></p>
+  </section>
+  <p id="wake-status" class="hint"></p>
+  <button id="toggle">Disconnect</button>
+</main>
+<script type="module" src="/assets/controller.js"></script>
+</body>
+</html>

@@ -14,7 +14,10 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const cableHelp = "install VB-Audio Virtual Cable (https://vb-audio.com/Cable/), then select CABLE Output in your app; URDP_MIC_DEVICE may specify an exact render endpoint name"
@@ -201,8 +204,21 @@ func (g *windowsGamepad) Update(state GamepadState) error {
 		}
 	}
 	trigger := func(v float64) C.uint8_t { return C.uint8_t(math.Round(clamp(v, 0, 1) * 255)) }
-	code := C.pad_update(g.native, C.uint16_t(buttons), trigger(state.Buttons[6]), trigger(state.Buttons[7]),
-		stick(state.Axes[0]), stick(-state.Axes[1]), stick(state.Axes[2]), stick(-state.Axes[3]))
+	// XUSB can briefly have no pending read. Retry locally before
+	// accepting the next transition, without waiting for a network refresh.
+	var code C.ulong
+	for attempt := 0; ; attempt++ {
+		code = C.pad_update(g.native, C.uint16_t(buttons), trigger(state.Buttons[6]), trigger(state.Buttons[7]),
+			stick(state.Axes[0]), stick(-state.Axes[1]), stick(state.Axes[2]), stick(-state.Axes[3]))
+		if uint32(code) != uint32(windows.ERROR_NO_MORE_ITEMS) {
+			break
+		}
+		if attempt == 3 {
+			// No consumer polling yet. The viewer refreshes held state.
+			return nil
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if code != 0 {
 		return fmt.Errorf("ViGEmBus: update (Windows error %d)", uint32(code))
 	}

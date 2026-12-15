@@ -10,3 +10,5 @@ const hostAutoRepeats = false
 func New() (Injector, error) {
 	return nil, errors.New("input injection not supported on this platform")
 }
+
+func clipboardVersion() string { return "" }

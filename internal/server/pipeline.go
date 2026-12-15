@@ -86,7 +86,19 @@ func (p *pipeline) targetKbps(sentBps int) int {
 	for _, v := range p.viewers {
 		st := v.bwe.GetStats()
 		loss, _ := st["averageLoss"].(float64)
-		target = min(target, v.rc.update(v.bwe.GetTargetBitrate(), sentBps, st["usage"] == "overuse", loss))
+		if b, ok := v.bwe.(interface{ setApplicationLimited(bool) }); ok {
+			b.setApplicationLimited(float64(sentBps) < appLimitedShare*float64(v.rc.cap))
+		}
+		// Only excess loss should prevent recovery on a lossy link.
+		if st["lossReady"] == true {
+			inherent, _ := st["inherentLoss"].(float64)
+			loss = max(0, loss-inherent)
+		}
+		var sample deliverySample
+		if b, ok := v.bwe.(*repairBWE); ok && st["cc"] != "loss-v2" {
+			sample = b.delivery.snapshot()
+		}
+		target = min(target, v.rc.withDelivery(time.Now(), sample, v.bwe.GetTargetBitrate(), sentBps, st["usage"] == "overuse", loss))
 	}
 	return target / 1000
 }
@@ -149,6 +161,7 @@ func (p *pipeline) run() {
 	start := time.Now()
 	kbps := p.opts.BitrateKbps
 	lastRate := start
+	var rateError bool
 	sentBytes := 0 // since lastRate
 
 	// Packetize here rather than via TrackLocalStaticSample so each frame
@@ -200,7 +213,8 @@ func (p *pipeline) run() {
 	var lastStamp time.Time
 	countStart := time.Now()
 	tally := func() {
-		if time.Since(countStart) >= time.Second {
+		if elapsed := time.Since(countStart); elapsed >= time.Second {
+			res.observeFPS(counts.Sent, elapsed)
 			if n := float64(counts.Sent - 1); n > 0 {
 				mean := counts.sum / n
 				counts.SendIntervalMs = mean
@@ -244,7 +258,7 @@ func (p *pipeline) run() {
 		}
 		// Nothing new on screen: send nothing rather than re-encode an
 		// identical picture, unless a viewer needs a keyframe.
-		if !changed && !p.keyframe.Load() {
+		if !changed && enc != nil && !p.keyframe.Load() {
 			counts.Unchanged++
 			timer.Reset(0)
 			continue
@@ -307,7 +321,12 @@ func (p *pipeline) run() {
 					lastOpenErr = msg
 				}
 				enc = nil
-				timer.Reset(time.Second)
+				if errors.Is(err, encoder.ErrHardwareBusy) {
+					// On a codec switch the old peer may still be closing.
+					timer.Reset(250 * time.Millisecond)
+				} else {
+					timer.Reset(time.Second)
+				}
 				continue
 			}
 			lastOpenErr = ""
@@ -326,6 +345,10 @@ func (p *pipeline) run() {
 			if k := p.targetKbps(sent); k < kbps*9/10 || k > kbps*11/10 {
 				if err := enc.SetBitrate(k); err == nil {
 					kbps = k
+					rateError = false
+				} else if !rateError {
+					log.Printf("source %s: change bitrate to %d kbps: %v", p.id, k, err)
+					rateError = true
 				}
 			}
 		}

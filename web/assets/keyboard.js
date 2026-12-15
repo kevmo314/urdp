@@ -6,6 +6,7 @@ export function setupKeyboard(connected, sendKey) {
   const held = new Set();
   const modifiers = new Set(['ControlLeft', 'ShiftLeft', 'AltLeft', 'AltRight', 'MetaLeft']);
   const letters = (s) => [...s].map((c) => ['Key' + c, c]);
+  const characters = new Map();
   let os;
 
   function setOS(host) {
@@ -24,11 +25,20 @@ export function setupKeyboard(connected, sendKey) {
       [['ControlLeft', 'Ctrl', 1.5], ...(mac ? [alt, meta] : [meta, alt]), ['Space', 'Space', 4],
         ['AltRight', mac ? 'Opt' : 'AltGr', 1.5], ['Home', 'Home', 1.6], ['ArrowLeft', '←'], ['ArrowDown', '↓'], ['ArrowRight', '→']],
     ];
+    characters.clear();
+    characters.set(' ', ['Space', false]);
     keys.replaceChildren();
     for (const row of rows) {
       const line = document.createElement('div');
       for (const [code, label = code, width = 1, shifted] of row) {
         const button = document.createElement('button');
+        if (/^Key[A-Z]$/.test(code)) {
+          characters.set(label.toLowerCase(), [code, false]);
+          characters.set(label, [code, true]);
+        } else if (shifted) {
+          characters.set(label, [code, false]);
+          characters.set(shifted, [code, true]);
+        }
         button.dataset.code = code;
         button.style.flexGrow = width;
         button.textContent = label;
@@ -88,5 +98,13 @@ export function setupKeyboard(connected, sendKey) {
     document.documentElement.style.setProperty('--keyboard-height', panel.offsetHeight + 'px');
   }).observe(panel);
   setOS('');
-  return { setOS, clear, close, held: (code) => held.has(code) };
+  function type(ch) {
+    const entry = characters.get(ch);
+    if (!entry || !connected()) return;
+    const [code, shift] = entry;
+    if (shift) sendKey('kd', 'ShiftLeft');
+    press(code);
+    if (shift) sendKey('ku', 'ShiftLeft');
+  }
+  return { setOS, clear, close, type, held: (code) => held.has(code) };
 }

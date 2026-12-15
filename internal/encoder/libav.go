@@ -15,6 +15,7 @@ package encoder
 /*
 #cgo pkg-config: libavcodec libavutil
 #include <libavcodec/avcodec.h>
+#include <libavutil/dict.h>
 #include <libavutil/opt.h>
 #include <libavutil/frame.h>
 #include <libavutil/error.h>
@@ -93,10 +94,28 @@ static int pkt_is_key(AVPacket *p) { return (p->flags & AV_PKT_FLAG_KEY) != 0; }
 static void errstr(int e, char *buf, int n) { av_strerror(e, buf, n); }
 
 static int set_bitrate(AVCodecContext *c, int kbps) {
-	// Most hardware wrappers re-read these on the next frame.
-	c->bit_rate = (int64_t)kbps * 1000;
-	c->rc_max_rate = (int64_t)kbps * 1000;
-	c->rc_buffer_size = kbps * 100;
+	if (kbps <= 0 || kbps > INT_MAX / 100)
+		return AVERROR(EINVAL);
+	int64_t rate = (int64_t)kbps * 1000;
+#ifdef AV_CODEC_CAP_ENCODER_RECONF
+	if (c->codec->capabilities & AV_CODEC_CAP_ENCODER_RECONF) {
+		AVDictionary *opts = NULL;
+		int ret = av_dict_set_int(&opts, "b", rate, 0);
+		if (ret >= 0) ret = av_dict_set_int(&opts, "maxrate", rate, 0);
+		if (ret >= 0) ret = av_dict_set_int(&opts, "bufsize", rate / 10, 0);
+		if (ret >= 0) ret = avcodec_encode_reconfigure(c, &opts);
+		av_dict_free(&opts);
+		return ret;
+	}
+#endif
+	// Unpatched AMF reads these fields only at open. Don't report a
+	// successful rate change when linked against such a system library.
+	if (strstr(c->codec->name, "_amf"))
+		return AVERROR(ENOSYS);
+	// NVENC still picks up changed context fields on the next frame.
+	c->bit_rate = rate;
+	c->rc_max_rate = rate;
+	c->rc_buffer_size = rate / 10;
 	return 0;
 }
 */
@@ -224,7 +243,7 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 	hwSession.Lock()
 	if hwBusy {
 		hwSession.Unlock()
-		return nil, errors.New("another hardware encode session is active")
+		return nil, ErrHardwareBusy
 	}
 	hwBusy = true
 	hwSession.Unlock()
@@ -309,7 +328,9 @@ func (e *libavEncoder) AcceptsGPUFrames() bool { return e.gpu }
 func (e *libavEncoder) Codec() Codec     { return e.codec }
 func (e *libavEncoder) Size() (int, int) { return e.w, e.h }
 func (e *libavEncoder) SetBitrate(k int) error {
-	C.set_bitrate(e.ctx, C.int(k))
+	if ret := C.set_bitrate(e.ctx, C.int(k)); ret < 0 {
+		return averr("set bitrate", ret)
+	}
 	return nil
 }
 
