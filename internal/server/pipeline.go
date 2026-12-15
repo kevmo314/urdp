@@ -210,7 +210,7 @@ func (p *pipeline) run() {
 		}
 	}
 	var counts, rates frameCounts
-	var lastStamp time.Time
+	var lastStamp, deadline time.Time
 	countStart := time.Now()
 	tally := func() {
 		if elapsed := time.Since(countStart); elapsed >= time.Second {
@@ -266,15 +266,8 @@ func (p *pipeline) run() {
 		if sourcePaced {
 			timer.Reset(0)
 		} else {
-			// Space frames at least one interval apart, measured from when this
-			// frame was grabbed: the capture start, unless Capture spent a
-			// while waiting for the screen to change (allow a quarter interval
-			// for the grab itself).
-			grabbed := captureStart
-			if g := t0.Add(-interval / 4); g.After(grabbed) {
-				grabbed = g
-			}
-			timer.Reset(interval - time.Since(grabbed))
+			deadline = nextCapture(deadline, captureStart, t0, interval)
+			timer.Reset(time.Until(deadline))
 		}
 		t1 := time.Now()
 
@@ -428,4 +421,18 @@ func (p *pipeline) Close() {
 		close(p.stop)
 	}
 	<-p.done
+}
+
+// nextCapture keeps a steady cadence despite small timer wakeup delays.
+// Rebase after a stall so we never send a burst to catch up. A capture
+// that blocked waiting for changes counts from near the end of the wait.
+func nextCapture(deadline, start, end time.Time, interval time.Duration) time.Time {
+	grabbed := start
+	if g := end.Add(-interval / 4); g.After(start) {
+		grabbed = g
+	}
+	if late := grabbed.Sub(deadline); deadline.IsZero() || late < 0 || late > min(2*time.Millisecond, interval/4) {
+		deadline = grabbed
+	}
+	return deadline.Add(interval)
 }
