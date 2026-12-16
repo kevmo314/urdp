@@ -180,3 +180,6 @@ html:not(.touch) #hud-toggle:hover { opacity: 1; }
 .controller-page #trackpad:disabled { opacity: .6; cursor: default; }
 .controller-page #trackpad.active { border-color: #7fd17f; color: #7fd17f; outline: 1px solid #7fd17f; }
 .controller-page #toggle { margin-top: 12px; }
+.settings-panel .stream-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-bottom: 1px solid #333; overflow-wrap: anywhere; }
+.settings-panel .stream-row button { flex: none; margin: 0; color: #ffaca7; }
+.settings-panel .stream-row small { display: block; color: #aaa; margin-top: 4px; }

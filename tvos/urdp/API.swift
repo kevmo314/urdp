@@ -37,6 +37,14 @@ struct Source: Identifiable, Hashable {
                                    subtitle: "No video or audio", width: 0, height: 0)
 }
 
+struct ActiveStream: Identifiable, Decodable {
+    let id: String
+    let source: String
+    let codec: String
+    let client: String
+    let started: Double
+}
+
 struct Info: Decodable {
     var hostname: String
     var os: String
@@ -98,6 +106,19 @@ struct API {
         let (data, resp) = try await URLSession.shared.data(for: request(path))
         try check(data, resp)
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    func streams() async throws -> [ActiveStream] { try await get("/api/streams") }
+
+    func endStream(_ stream: ActiveStream) async throws {
+        guard !stream.id.isEmpty, stream.id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            throw APIError(message: "Invalid stream ID")
+        }
+        var r = request("/api/streams/" + stream.id)
+        r.httpMethod = "DELETE"
+        let (data, response) = try await URLSession.shared.data(for: r)
+        if (response as? HTTPURLResponse)?.statusCode == 404 { return }
+        try check(data, response)
     }
 
     func info() async throws -> Info { try await get("/api/info") }

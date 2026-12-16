@@ -31,6 +31,7 @@ final class Session: NSObject {
     let options: StreamOptions
 
     private var pc: LKRTCPeerConnection?
+    private(set) var playoutDelayNegotiated = false
     private(set) var input: LKRTCDataChannel?
     private(set) var move: LKRTCDataChannel?
     private(set) var pads: LKRTCDataChannel?
@@ -102,6 +103,7 @@ final class Session: NSObject {
                 if let err { c.resume(throwing: err) } else { c.resume() }
             }
         }
+        playoutDelayNegotiated = StreamOptions.hasVideoPlayoutDelay(answer)
         for t in pc.transceivers where t.mediaType == .video {
             if let track = t.receiver.track as? LKRTCVideoTrack {
                 DispatchQueue.main.async { self.delegate?.session(self, didReceive: track) }

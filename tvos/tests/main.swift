@@ -49,3 +49,22 @@ options.save(host)
 precondition(StreamOptions.load(host) == options && StreamOptions.load(UUID()) == StreamOptions())
 UserDefaults.standard.removeObject(forKey: "stream." + host.uuidString)
 print("Controller, SDP and per-host settings checks passed")
+
+precondition(StreamOptions.hasVideoPlayoutDelay(offer))
+precondition(!StreamOptions.hasVideoPlayoutDelay(options.offerSDP(offer)))
+precondition(!StreamOptions.hasVideoPlayoutDelay(base + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" + header))
+
+// Two edge notifications and a display tick, all within one 60 Hz frame.
+var quick = PadSender(index: 0)
+var edges: [Int] = []
+for (time, value) in [(0.0, Float(0)), (0.002, Float(1)), (0.008, Float(0)), (0.016, Float(0))] {
+    var state = PadSender.State.neutral
+    state.buttons[0] = value
+    quick.update(state, now: time, congested: false) { data, reliable in
+        let m = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+        precondition(reliable)
+        edges.append(m["edge"] as! Int)
+        return true
+    }
+}
+precondition(edges == [1, 2, 3])

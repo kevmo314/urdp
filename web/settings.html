@@ -16,6 +16,13 @@
   <a href="/">← all sources</a>
   <h1>Settings</h1>
   <p class="hint">Configure this urdp host. Anyone with access to this UI can manage these settings.</p>
+  <section aria-labelledby="streams-title">
+    <h2 id="streams-title">Active streams</h2>
+    <p class="hint">End a viewer’s connection without closing the host application or disconnecting other viewers.</p>
+    <div id="stream-list"></div>
+    <button id="refresh-streams" type="button">Refresh streams</button>
+    <p id="stream-status" role="status"></p>
+  </section>
   <form id="settings-form">
     <fieldset id="settings-fields" disabled>
       <legend>System</legend>

@@ -19,7 +19,10 @@ struct URDPApp: App {
 func presentStream(api: API, source: Source, info: Info? = nil) {
     guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
           var top = scene.windows.first(where: \.isKeyWindow)?.rootViewController else { return }
-    while let next = top.presentedViewController { top = next }
+    while let next = top.presentedViewController {
+        guard !(next is StreamViewController) else { return }
+        top = next
+    }
     top.present(StreamViewController(api: api, source: source, info: info), animated: true)
 }
 
@@ -239,6 +242,7 @@ struct SourcesView: View {
                     Button("Refresh") { Task { await load() } }.disabled(loading)
                     Button("Gamepad Only") { presentStream(api: API(server: server), source: .controller, info: info) }
                     NavigationLink("Stream Settings") { StreamSettings(server: server, info: info) }
+                    NavigationLink("Active Streams") { ActiveStreamsView(api: API(server: server), sources: sources) }
                     NavigationLink("Host Settings") { HostSettingsView(api: API(server: server)) }
                 }
                 section("Desktop", sources.filter { $0.kind != .window })
@@ -291,6 +295,66 @@ struct SourcesView: View {
             for await (id, img) in group {
                 if let img { icons[id] = img }
             }
+        }
+    }
+}
+
+private struct ActiveStreamsView: View {
+    let api: API
+    let sources: [Source]
+    @State private var streams: [ActiveStream] = []
+    @State private var selected: ActiveStream?
+    @State private var busy = false
+    @State private var error: String?
+
+    private func title(_ stream: ActiveStream) -> String {
+        sources.first { $0.id == stream.source }?.title ?? stream.source
+    }
+
+    var body: some View {
+        List {
+            Button("Refresh") { Task { await refresh() } }
+            if let error { Text(error) }
+            if streams.isEmpty && !busy && error == nil { Text("No active streams.") }
+            ForEach(streams) { stream in
+                Button {
+                    selected = stream
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(title(stream) + " · " + stream.codec)
+                            let start = Date(timeIntervalSince1970: stream.started / 1000)
+                            let client = stream.client.isEmpty ? "Viewer" : stream.client
+                            Text("\(client) · \(start.formatted(date: .omitted, time: .standard)) · \(stream.id.prefix(6))")
+                                .font(.caption)
+                        }
+                        Spacer()
+                        Text("End Stream")
+                    }
+                }
+            }
+        }
+        .disabled(busy)
+        .navigationTitle("Active Streams")
+        .task { await refresh() }
+        .alert(item: $selected) { stream in
+            Alert(title: Text("End stream for \(title(stream))?"),
+                  message: Text("This disconnects only this viewer. The host application stays open."),
+                  primaryButton: .destructive(Text("End Stream")) { Task { await refresh(ending: stream) } },
+                  secondaryButton: .cancel())
+        }
+    }
+
+    @MainActor private func refresh(ending stream: ActiveStream? = nil) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            if let stream { try await api.endStream(stream) }
+            streams = try await api.streams()
+            error = nil
+        } catch {
+            self.error = "Couldn’t manage streams. Check that the host is up to date. \(error.localizedDescription)"
         }
     }
 }

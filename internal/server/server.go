@@ -81,6 +81,7 @@ type Server struct {
 
 	mu        sync.Mutex
 	pipelines map[string]*pipeline
+	streams   map[string]*stream
 
 	injOnce sync.Once
 	inj     input.Injector
@@ -141,7 +142,7 @@ func New(cfg Config) (*Server, error) {
 	if _, _, err := newAPI(cfg, false); err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, mux: http.NewServeMux(), pipelines: map[string]*pipeline{}}
+	s := &Server{cfg: cfg, mux: http.NewServeMux(), pipelines: map[string]*pipeline{}, streams: map[string]*stream{}}
 
 	h := agent.Handler(agent.Deps{
 		OpenSource:   cfg.OpenSource,
@@ -162,6 +163,8 @@ func New(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("GET /api/windows/{id}/icon", s.handleIcon)
 	s.mux.HandleFunc("POST /api/offer", s.handleOffer)
 	s.mux.HandleFunc("GET /api/stats", s.handleStats)
+	s.mux.HandleFunc("GET /api/streams", s.handleStreams)
+	s.mux.HandleFunc("DELETE /api/streams/{id}", s.handleEndStream)
 	if cfg.WebFS != nil {
 		for path, mime := range map[string]string{
 			"manifest.webmanifest": "application/manifest+json",
@@ -542,11 +545,13 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		return nil, err
 	}
 	sess := &session{p: p, pc: pc, usb: s.cfg.USB, server: s}
+	m := s.trackStream(sess)
 	closed := make(chan struct{})
 	var closeOnce sync.Once
 	cleanup := func() {
 		closeOnce.Do(func() {
 			close(closed)
+			defer s.untrackStream(m)
 			s.removeCursorSession(sess)
 			sess.pads.close()
 			p.removeViewer(sess)
@@ -621,6 +626,16 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		for {
 			select {
 			case <-closed:
+				return
+			case <-m.stop:
+				// Older clients already stop reconnecting on an ended message.
+				sess.send(`{"t":"ended","reason":"host"}`)
+				select {
+				case <-closed:
+					return
+				case <-time.After(350 * time.Millisecond):
+				}
+				cleanup()
 				return
 			case <-p.done:
 				// The source disappeared (window closed).

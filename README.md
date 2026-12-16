@@ -166,6 +166,8 @@ The viewer's microphone, webcam and gamepads can appear on the host as virtual d
 
 ### Host settings
 
+Open **Settings → Active streams** to see video connections, including viewers waiting for the encoder. Select **End stream** and confirm to disconnect one viewer. Other viewers and the host application keep running. Anyone with access to the host UI can use this control. The same operations are available through `GET /api/streams` and `DELETE /api/streams/{id}`. Input-only connections are excluded.
+
 Open **Settings** in the web UI (or `/settings`) to save frame rate, maximum
 video bitrate, audio bitrate, and encoder defaults. Streaming defaults take
 effect after restarting urdp. Explicit `-fps`, `-bitrate`, `-audio`, and

@@ -71,7 +71,7 @@ async function negotiate(pc) {
     const m = JSON.parse(e.data);
     if (m.t === 'clipboard' || m.t === 'clipboard-error') return clipboard.receive(e.target, m);
     if (m.t === 'caret' && e.target === input) mobile?.caret(m.c);
-    if (m.t === 'ended') sourceGone();
+    if (m.t === 'ended') sourceGone(m.reason === 'host');
     if (m.t === 'notice') {
       if (m.dev === 'resize') setScale('fit');
       if (m.dev === 'gamepad') padError = m.msg;
@@ -169,7 +169,7 @@ function imageCursor(m) {
 }
 
 // The streamed window has closed. Stop retrying this source.
-async function sourceGone() {
+async function sourceGone(endedByHost = false) {
   await recorder.close();
   const gone = source;
   reset();
@@ -191,7 +191,7 @@ async function sourceGone() {
   document.getElementById('start').textContent = 'Connect to desktop';
   enableAudio.hidden = true;
   showTree();
-  toast(`/${gone} was closed`);
+  toast(endedByHost ? 'The host ended this stream.' : `/${gone} was closed`);
   setTimeout(() => toast(''), 4000);
 }
 

@@ -16,11 +16,22 @@ struct StreamOptions: Codable, Equatable {
         UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "stream." + id.uuidString)
     }
 
+    private static let playoutDelayURI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+
+    static func hasVideoPlayoutDelay(_ sdp: String) -> Bool {
+        var video = false
+        for line in sdp.split(whereSeparator: { $0.isNewline }) {
+            if line.hasPrefix("m=") { video = line.hasPrefix("m=video ") }
+            if video && line.hasPrefix("a=extmap:") && line.contains(playoutDelayURI) { return true }
+        }
+        return false
+    }
+
     // Omit the zero-delay extension to let WebRTC choose the playout delay.
     func offerSDP(_ sdp: String) -> String {
         guard adaptive else { return sdp }
         return sdp.components(separatedBy: "\r\n").filter {
-            !($0.hasPrefix("a=extmap:") && $0.contains("http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"))
+            !($0.hasPrefix("a=extmap:") && $0.contains(Self.playoutDelayURI))
         }.joined(separator: "\r\n")
     }
 }

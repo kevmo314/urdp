@@ -13,6 +13,8 @@ import LiveKitWebRTC
 /// as gamepads; holding Menu and Options together for a second opens the
 /// menu. Keyboards and mice exposed by GameController are forwarded.
 final class StreamViewController: GCEventViewController {
+    // A display link retains its target even after UIKit dismisses the view.
+    private static weak var active: StreamViewController?
     private let api: API
     private var source: Source
     private let info: Info?
@@ -78,6 +80,8 @@ final class StreamViewController: GCEventViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        Self.active?.stopStreaming()
+        Self.active = self
         view.backgroundColor = .black
         controllerUserInteractionEnabled = false
 
@@ -181,7 +185,16 @@ final class StreamViewController: GCEventViewController {
 
     // MARK: connection
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // Full-screen settings cover the stream without dismissing it.
+        if isBeingDismissed || presentingViewController == nil {
+            stopStreaming()
+        }
+    }
+
     private func connect() {
+        guard !closed else { return }
         lastStats = nil
         codecChecked = false
         pendingClipboard = nil
@@ -189,6 +202,7 @@ final class StreamViewController: GCEventViewController {
         s.delegate = self
         session = s
         Task { @MainActor [weak self] in
+            guard self?.session === s else { return }
             do {
                 try await s.connect()
             } catch is SourceGone {
@@ -218,9 +232,10 @@ final class StreamViewController: GCEventViewController {
         reconnecting = false
     }
 
-    func close(message: String? = nil) {
+    private func stopStreaming() {
         guard !closed else { return }
         closed = true
+        if Self.active === self { Self.active = nil }
         UIApplication.shared.isIdleTimerDisabled = false
         releaseAll()
         session?.close()
@@ -238,6 +253,11 @@ final class StreamViewController: GCEventViewController {
             m.mouseInput?.middleButton?.pressedChangedHandler = nil
             m.mouseInput?.scroll.valueChangedHandler = nil
         }
+    }
+
+    func close(message: String? = nil) {
+        guard !closed else { return }
+        stopStreaming()
         presentingViewController?.dismiss(animated: true) { [onClose] in
             onClose?()
             if let message { NotificationCenter.default.post(name: .urdpNotice, object: message) }
@@ -400,11 +420,18 @@ final class StreamViewController: GCEventViewController {
     // MARK: devices
 
     private func attach(_ c: GCController) {
-        if c.extendedGamepad != nil {
+        if let gamepad = c.extendedGamepad {
             if padIndex[ObjectIdentifier(c)] == nil {
                 let used = Set(padIndex.values)
                 if let free = (0..<4).first(where: { !used.contains($0) }) {
                     padIndex[ObjectIdentifier(c)] = free
+                    // Read changes on the same queue as tick and the WebRTC senders.
+                    // A press and release can both occur between display refreshes.
+                    gamepad.valueChangedHandler = { [weak self, weak c] pad, _ in
+                        guard let self, let c, !self.closed, !self.suspended,
+                              !self.menuOpen, let index = self.padIndex[ObjectIdentifier(c)] else { return }
+                        self.forward(pad, index: index, at: CACurrentMediaTime())
+                    }
                 }
             }
         } else if let remote = c.microGamepad {
@@ -420,7 +447,11 @@ final class StreamViewController: GCEventViewController {
     }
 
     private func detachHandlers(_ c: GCController) {
-        guard c.extendedGamepad == nil, let r = c.microGamepad else { return }
+        if let pad = c.extendedGamepad {
+            pad.valueChangedHandler = nil
+            return
+        }
+        guard let r = c.microGamepad else { return }
         r.dpad.valueChangedHandler = nil
         r.buttonA.pressedChangedHandler = nil
         r.buttonX.pressedChangedHandler = nil
@@ -520,9 +551,27 @@ final class StreamViewController: GCEventViewController {
         }
     }
 
-    /// Per display frame: gamepad state (sent whole when it changes, and
-    /// periodically in case a motion packet was lost), the
-    /// Menu+Options chord, and keyboard auto-repeat.
+    private func forward(_ g: GCExtendedGamepad, index i: Int, at now: CFTimeInterval) {
+        guard controllerOnly || options.forwardPads else { return }
+        if menuOpen {
+            session?.gamepad(i, .neutral, at: now)
+            return
+        }
+        let b: [Float] = [
+            g.buttonA.value, g.buttonB.value, g.buttonX.value, g.buttonY.value,
+            g.leftShoulder.value, g.rightShoulder.value, g.leftTrigger.value, g.rightTrigger.value,
+            g.buttonOptions?.value ?? 0, g.buttonMenu.value,
+            g.leftThumbstickButton?.value ?? 0, g.rightThumbstickButton?.value ?? 0,
+            g.dpad.up.value, g.dpad.down.value, g.dpad.left.value, g.dpad.right.value,
+            g.buttonHome?.value ?? 0,
+        ]
+        let a: [Float] = [g.leftThumbstick.xAxis.value, -g.leftThumbstick.yAxis.value,
+                          g.rightThumbstick.xAxis.value, -g.rightThumbstick.yAxis.value]
+        session?.gamepad(i, PadSender.State(buttons: b, axes: a), at: now)
+    }
+
+    // Keep periodic snapshots for initial state, loss recovery, the Menu+Options
+    // chord and keyboard repeat. PadSender suppresses unchanged duplicates.
     @objc private func tick() {
         guard !suspended else { return }
         let now = CACurrentMediaTime()
@@ -534,23 +583,7 @@ final class StreamViewController: GCEventViewController {
         for c in GCController.controllers() {
             guard let g = c.extendedGamepad, let i = padIndex[ObjectIdentifier(c)] else { continue }
             if g.buttonMenu.isPressed && (g.buttonOptions?.isPressed ?? false) { chord = true }
-            guard controllerOnly || options.forwardPads else { continue }
-            // Keep the virtual device attached while the remote navigates menus.
-            if menuOpen {
-                session?.gamepad(i, .neutral, at: now)
-                continue
-            }
-            let b: [Float] = [
-                g.buttonA.value, g.buttonB.value, g.buttonX.value, g.buttonY.value,
-                g.leftShoulder.value, g.rightShoulder.value, g.leftTrigger.value, g.rightTrigger.value,
-                g.buttonOptions?.value ?? 0, g.buttonMenu.value,
-                g.leftThumbstickButton?.value ?? 0, g.rightThumbstickButton?.value ?? 0,
-                g.dpad.up.value, g.dpad.down.value, g.dpad.left.value, g.dpad.right.value,
-                g.buttonHome?.value ?? 0,
-            ]
-            let a: [Float] = [g.leftThumbstick.xAxis.value, -g.leftThumbstick.yAxis.value,
-                              g.rightThumbstick.xAxis.value, -g.rightThumbstick.yAxis.value]
-            session?.gamepad(i, PadSender.State(buttons: b, axes: a), at: now)
+            forward(g, index: i, at: now)
         }
         if chord {
             if let since = menuChordSince {
@@ -813,6 +846,8 @@ final class StreamViewController: GCEventViewController {
         video["decoderImplementation"] = s.decoderImplementation
         video["powerEfficientDecoder"] = s.powerEfficientDecoder
         video["bufferPath"] = videoView.bufferPath
+        video["playback"] = options.adaptive ? "adaptive" : "live"
+        video["playoutDelayNegotiated"] = peer.playoutDelayNegotiated
         var report: [String: Any] = ["video": video, "audio": ["jitbuf": audioJB, "concealed": s.concealed],
             "ua": "urdp/tvOS", "gamepad": "\(padIndex.count) connected"]
         if s.rtt.isFinite { report["rtt"] = s.rtt }
@@ -866,7 +901,8 @@ extension StreamViewController: SessionDelegate {
         guard s === session else { return }
         switch m["t"] as? String {
         case "ended":
-            close(message: "\(source.title) was closed")
+            let byHost = (m["reason"] as? String) == "host"
+            close(message: byHost ? "The host ended this stream." : "\(source.title) was closed")
         case "notice":
             if m["dev"] as? String == "resize" { resizeFactor = nil }
             if let msg = m["msg"] as? String { notice(msg) }

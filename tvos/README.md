@@ -6,6 +6,7 @@ A native viewer for tvOS 17 and later. Add a urdp server, then select a display 
 
 - **Stream Settings** saves preferences per server on this Apple TV. Choose a codec, GCC or GCC + Loss V2, and whether to forward controllers. Live requests immediate playout. Adaptive buffer lets WebRTC adjust to jitter. Applying changes during playback reconnects the stream.
 - **Gamepad Only** sends controller input without receiving audio or video. To watch on Apple TV with a controller paired to a phone, open Input only (`/controller`) on the phone and open the display on the TV. Turn off Forward gamepads on the TV if you only want input from the phone.
+- **Active Streams** lists video connections on this host. Select **End Stream** to disconnect one viewer without closing the application. Requires a host with the streams API.
 - **Host Settings** changes defaults for everyone using the server. You can edit frame rate, video and audio bitrates, encoder and startup behavior where supported. The app indicates when a host restart is needed.
 
 ## Build
@@ -18,6 +19,8 @@ cd tvos && xcodegen generate && open urdp.xcodeproj
 WebRTC comes from [livekit/webrtc-xcframework](https://github.com/livekit/webrtc-xcframework) through Swift Package Manager. Its tvOS simulator slice is arm64 only, so simulator builds need an Apple silicon Mac. `scripts/icons.py` regenerates the icon and top shelf images.
 
 ## Controls
+
+Controller changes are forwarded on arrival. Display ticks also refresh held state and recover from dropped motion packets. Leaving the player closes its connection. Opening full-screen stream settings keeps it connected.
 
 | Input | Action |
 |---|---|
