@@ -11,7 +11,15 @@
 #include <string.h>
 #include <windows.h>
 
+typedef struct DxReader DxReader;
+void dx_reader_close(DxReader *);
+void dx_reader_release(DxReader *);
+HRESULT dx_reader_acquire(DxReader **, ID3D11Device *, ID3D11DeviceContext *, HWND, UINT, ID3D11Texture2D **);
+
 struct capture_native {
+    DxReader *reader;
+    ULONGLONG retry_dx, last_dx;
+    int direct;
     HWND hwnd;
     UINT adapter_index, output_index;
     capture_native **outputs;
@@ -366,6 +374,8 @@ long capture_open(uint64_t hwnd, capture_native **out) {
     if (!s)
         return E_OUTOFMEMORY;
     s->hwnd = (HWND)(uintptr_t)hwnd;
+    char opt[2];
+    s->direct = GetEnvironmentVariableA("URDP_DXGI_PRESENT", opt, sizeof(opt)) == 1 && opt[0] == '1';
     capture_rect r;
     HRESULT hr = hwnd ? capture_bounds(s, &r) : open_desktop(s);
     if (SUCCEEDED(hr) && s->outputs) {
@@ -645,6 +655,30 @@ static long frame(capture_native *s, capture_image *image, unsigned int timeout_
         hr = window_bounds(s);
         if (FAILED(hr))
             return hr;
+        if (s->direct && s->gpu_mode && s->device && GetTickCount64() >= s->retry_dx) {
+            ID3D11Texture2D *back = NULL;
+            hr = dx_reader_acquire(&s->reader, s->device, s->context, s->hwnd, timeout_ms, &back);
+            if (hr == S_OK) {
+                D3D11_TEXTURE2D_DESC desc;
+                ID3D11Texture2D_GetDesc(back, &desc);
+                s->present = capture_now_100ns();
+                s->last_dx = GetTickCount64();
+                hr = texture_frame(s, back, NULL, NULL);
+                dx_reader_release(s->reader);
+                if (SUCCEEDED(hr)) {
+                    s->rect.w = desc.Width;
+                    s->rect.h = desc.Height;
+                    *image = s->image;
+                    return S_OK;
+                }
+            } else if (hr == S_FALSE && s->image.texture && GetTickCount64() - s->last_dx < 250) {
+                *image = s->image;
+                return S_FALSE;
+            }
+            dx_reader_close(s->reader);
+            s->reader = NULL;
+            s->retry_dx = GetTickCount64() + 1000;
+        }
         if (s->wgc) {
             ID3D11Texture2D *texture = NULL;
             D3D11_BOX box;
@@ -827,6 +861,7 @@ void capture_close(capture_native *s) {
         return;
     for (int i = 0; i < s->output_count; i++)
         capture_close(s->outputs[i]);
+    dx_reader_close(s->reader);
     free(s->outputs);
     free(s->composite);
     if (s->poll_timer)

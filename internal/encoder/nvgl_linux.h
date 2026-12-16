@@ -5,7 +5,11 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext_cuda.h>
 
+#include "vkgl_linux.h"
+
 typedef struct {
+	vkgl vk;
+	GLuint program;
 	Display *d;
 	GLXPixmap view;
 	GLXPbuffer surface;
@@ -89,6 +93,7 @@ static int init_shader(nvgl *g, int w, int h, const char *shader) {
 		fprintf(stderr, "nvgl shader: %s\n", log);
 		return -1;
 	}
+	g->program = program;
 	glUseProgram(program);
 	unsigned int inverted = 0;
 	glXQueryDrawable(g->d, g->view, GLX_Y_INVERTED_EXT, &inverted);
@@ -185,20 +190,34 @@ static int copy_cuda(nvgl *g, AVFrame *f) {
 
 // Go may move us between OS threads. Bind and release both contexts
 // within this call and always unmap before the next GL write.
-static int grab_gl(AVCodecContext *c, AVFrame *f, AVFrame *cpu) {
+static int grab_gl(AVCodecContext *c, AVFrame *f, AVFrame *cpu, uint64_t generation, int fd,
+				   uint64_t bytes, int bgra) {
 	av_frame_unref(f);
 	int r = av_hwframe_get_buffer(c->hw_frames_ctx, f, 0);
-	if (r < 0) return r;
-	if (cpu) return av_hwframe_transfer_data(f, cpu, 0);
+	if (r < 0)
+		return r;
+	if (cpu)
+		return av_hwframe_transfer_data(f, cpu, 0);
 	nvgl *g = ((AVHWFramesContext *)c->hw_frames_ctx->data)->user_opaque;
 	Display *d = g->d;
-	if (!glXMakeCurrent(d, g->surface, g->gl)) return -1;
+	if (!glXMakeCurrent(d, g->surface, g->gl))
+		return -1;
 	// XSync confirms request delivery, but the GPU may still be drawing.
-	glXWaitX();
-	g->bind(d, g->view, GLX_FRONT_LEFT_EXT, NULL);
+	glUniform3i(glGetUniformLocation(g->program, "source"), generation ? f->width : 0, f->height, bgra);
+	if (generation) {
+		if (vkgl_bind(&g->vk, generation, fd, bytes)) {
+			glXMakeCurrent(d, None, NULL);
+			return -3;
+		}
+		glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+	} else {
+		glXWaitX();
+		g->bind(d, g->view, GLX_FRONT_LEFT_EXT, NULL);
+	}
 	glDispatchCompute((f->width + 31) / 32, (f->height + 31) / 32, 1);
 	glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
-	g->release(d, g->view, GLX_FRONT_LEFT_EXT);
+	if (!generation)
+		g->release(d, g->view, GLX_FRONT_LEFT_EXT);
 	r = -2;
 	if (glGetError() == GL_NO_ERROR && !g->cu->cuCtxPushCurrent(g->ctx)) {
 		CUcontext prev;

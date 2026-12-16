@@ -5,20 +5,29 @@ layout(local_size_x=16, local_size_y=16) in;
 layout(binding=0) uniform sampler2D desktop;
 layout(r8ui, binding=0) writeonly uniform uimage2D nv12;
 uniform bool flip;
+layout(std430, binding=1) readonly buffer VulkanPixels { uint rgba[]; };
+uniform ivec3 source; // external width (0 for GLX), height, BGRA flag
 
 void putByte(ivec2 pos, int v) {
     imageStore(nv12, pos, uvec4(uint(v), 0, 0, 0));
 }
 
 void main() {
-    ivec2 size = textureSize(desktop, 0);
+    ivec2 size = source.x > 0 ? source.xy : textureSize(desktop, 0);
     ivec2 p = ivec2(gl_GlobalInvocationID.xy) * 2;
     if (any(greaterThanEqual(p, size))) return;
     ivec3 sum = ivec3(0);
     for (int i=0; i<4; i++) {
         ivec2 dst = p + ivec2(i & 1, i >> 1);
         ivec2 src = ivec2(dst.x, flip ? size.y - 1 - dst.y : dst.y);
-        ivec3 c = ivec3(round(texelFetch(desktop, src, 0).rgb * 255.0));
+        ivec3 c;
+        if (source.x > 0) {
+            uint pixel = rgba[dst.y * source.x + dst.x];
+            c = ivec3(pixel, pixel >> 8, pixel >> 16) & 255;
+            if (source.z != 0) c = c.bgr;
+        } else {
+            c = ivec3(round(texelFetch(desktop, src, 0).rgb * 255.0));
+        }
         putByte(dst, ((47*c.r + 157*c.g + 16*c.b + 128) >> 8) + 16);
         sum += c;
     }

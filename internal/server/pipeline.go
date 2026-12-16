@@ -265,7 +265,7 @@ func (p *pipeline) run() {
 		}
 		// Nothing new on screen: send nothing rather than re-encode an
 		// identical picture, unless a viewer needs a keyframe.
-		if !changed && enc != nil && !p.keyframe.Load() {
+		if !changed && (f.Pending || (enc != nil && !p.keyframe.Load())) {
 			counts.Unchanged++
 			timer.Reset(0)
 			continue

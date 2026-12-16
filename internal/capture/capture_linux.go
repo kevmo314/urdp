@@ -103,6 +103,16 @@ static void grabber_gpu_copy(grabber *g) {
 	XSync(g->dpy, False);
 }
 
+static int matches_window(grabber *g, Window win) {
+    if (!win || !g->win) return 0;
+    if (win == g->win) return 1;
+    Window root, parent, *children = NULL;
+    unsigned int count;
+    if (!XQueryTree(g->dpy,win,&root,&parent,&children,&count)) return 0;
+    if (children) XFree(children);
+    return parent == g->win;
+}
+
 static Pixmap grabber_gpu_pixmap(grabber *g) {
 	if (!g->gpu_pix) {
 		int major, minor;
@@ -452,6 +462,7 @@ import (
 )
 
 type x11Source struct {
+	vk    vkReader
 	mu    sync.Mutex
 	g     *C.grabber
 	win   uint64
@@ -566,6 +577,32 @@ func (s *x11Source) stamp() {
 func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.gpu && !s.vk.disabled && s.vk.path != "" && s.win != 0 {
+		if f, ok := s.vk.read(wait, time.Duration(s.g.interval_us)*time.Microsecond, int(s.g.w), int(s.g.h), func(win uint32) bool { return C.matches_window(s.g, C.Window(win)) != 0 }); ok {
+			if f == nil {
+				return &Frame{Pending: true}, false, nil
+			}
+			if s.vk.nextBounds.Before(time.Now()) {
+				s.vk.nextBounds = time.Now().Add(time.Second)
+				switch C.grabber_relocate(s.g) {
+				case -2:
+					return nil, false, ErrNotFound
+				case 0:
+					s.setBounds(image.Rect(int(s.g.x), int(s.g.y), int(s.g.x)+f.Width, int(s.g.y)+f.Height))
+				default:
+					s.vk.close()
+					s.refresh = true
+					return &Frame{Pending: true}, false, nil
+				}
+			}
+			s.refresh = false
+			s.frame = *f
+			return &s.frame, true, nil
+		}
+		if _, ok := s.frame.GPU.(VulkanBuffer); ok {
+			s.refresh = true
+		}
+	}
 	if s.refresh {
 		wait = 0
 	}
@@ -667,6 +704,7 @@ func (s *x11Source) WindowID() uint64 { return s.win }
 func (s *x11Source) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.vk.close()
 	if s.g != nil {
 		C.grabber_close(s.g)
 		s.g = nil
@@ -705,4 +743,14 @@ func listWindows() ([]Window, error) {
 		out = append(out, win)
 	}
 	return out, nil
+}
+
+// DisableVulkan keeps GLX available when external memory import fails.
+func (d X11Desktop) DisableVulkan() {
+	s := d.source
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.vk.close()
+	s.vk.disabled = true
+	s.refresh = true
 }

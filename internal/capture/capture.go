@@ -13,10 +13,13 @@ import (
 // Frame is a BGRA (little-endian 0xAARRGGBB) image. Pix is only valid until the
 // next call to Capture on the same Source.
 type Frame struct {
-	Pix    []byte
-	Stride int
-	Width  int
-	Height int
+	// Pending means the producer owns the previous surface again. There
+	// is no image to repeat for a keyframe until the next update.
+	Pending bool
+	Pix     []byte
+	Stride  int
+	Width   int
+	Height  int
 	// Dirty lists the regions that changed since the previous frame from
 	// the same source. nil means the whole frame may have changed.
 	Dirty []image.Rectangle

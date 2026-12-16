@@ -51,6 +51,11 @@ func (e *libavEncoder) sendGPU(f *capture.Frame, ptsMs int64, keyframe bool) err
 func (e *libavEncoder) prepareGPU(f *capture.Frame) error {
 	d := e.device.(capture.X11Desktop)
 	var cpu *C.AVFrame
+	vk, external := f.GPU.(capture.VulkanBuffer)
+	var bgra C.int
+	if vk.BGRA {
+		bgra = 1
+	}
 	if f.GPU == nil {
 		// The pipeline opens the encoder after capturing its first CPU frame.
 		if f.Pix == nil {
@@ -66,11 +71,15 @@ func (e *libavEncoder) prepareGPU(f *capture.Frame) error {
 			return err
 		}
 		cpu = e.frame
-	} else if f.GPU != d.Pixmap() {
+	} else if !external && f.GPU != d.Pixmap() {
 		return fmt.Errorf("%w: X11 pixmap changed", ErrReopen)
 	}
-	if r := C.grab_gl(e.ctx, e.hw, cpu); r != 0 {
-		d.Disable()
+	if r := C.grab_gl(e.ctx, e.hw, cpu, C.uint64_t(vk.Generation), C.int(vk.FD), C.uint64_t(vk.Bytes), bgra); r != 0 {
+		if external {
+			d.DisableVulkan()
+		} else {
+			d.Disable()
+		}
 		return fmt.Errorf("%w: GLX/CUDA capture failed (%d)", ErrReopen, r)
 	}
 	return nil
