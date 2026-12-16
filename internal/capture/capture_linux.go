@@ -88,10 +88,11 @@ static int grabber_alloc_image(grabber *g, Visual *vis, int depth, int w, int h)
 	return 0;
 }
 
-// Only the full, unscaled desktop uses GPU pixmaps. Synchronize before the
-// encoder binds this pixmap from its own X connection.
+// Window coordinates are local to the drawable. Only a monitor capture
+// has a nonzero crop origin. Synchronize before the encoder binds the
+// pixmap from its own X connection.
 static void grabber_gpu_copy(grabber *g) {
-	XCopyArea(g->dpy, g->target, g->gpu_pix, g->gc, 0, 0, g->w, g->h, 0, 0);
+	XCopyArea(g->dpy, g->target, g->gpu_pix, g->gc, g->cx, g->cy, g->w, g->h, 0, 0);
 	// DRI3 consumers need the GL rendering commands flushed, not just
 	// the X requests processed. Triggering a fence flushes glamor.
 	if (g->fence) {
@@ -191,7 +192,7 @@ static int grabber_wait(grabber *g, int64_t timeout_us) {
 	// repeated early frames to increase the configured average rate.
 	int64_t slack = g->interval_us / 8;
 	if (slack > 1500) slack = 1500;
-	int damaged = 0, synced = 0;
+	int damaged = 0, synced = 0, waited = 0;
 	for (;;) {
 		while (XPending(g->dpy)) {
 			XEvent e;
@@ -207,7 +208,12 @@ static int grabber_wait(grabber *g, int64_t timeout_us) {
 				synced = 1;
 				continue;
 			}
-			if (!g->interval_us || !timeout_us || now >= g->next_us - slack) break;
+			// A fresh update after blocking on an idle drawable can be
+			// out of phase with our timer after a stall. Borrow up to one
+			// slot without advancing the clock origin. Continuous drawing
+			// still coalesces, and the next deadline charges the slot.
+			int64_t early = waited ? g->interval_us : slack;
+			if (!g->interval_us || !timeout_us || now >= g->next_us - early) break;
 			// Above the cap, keep draining presents for the most recent
 			// frame. If the producer stops, still deliver its last update.
 			int64_t limit = g->next_us + (g->present_us ? slack : 0);
@@ -218,6 +224,7 @@ static int grabber_wait(grabber *g, int64_t timeout_us) {
 		int result = poll(&p, 1, (until - now + 999) / 1000);
 		if (result < 0 && errno == EINTR) continue;
 		if (result <= 0) break;
+		if (!damaged && now_us() - now >= 1000) waited = 1;
 	}
 	if (damaged && g->interval_us) {
 		int64_t now = now_us(), base = g->present_us;
@@ -449,7 +456,9 @@ type x11Source struct {
 	g     *C.grabber
 	win   uint64
 	frame Frame
-	rect  image.Rectangle
+	// Input must not wait behind XDamage polling or GPU capture.
+	boundsMu sync.Mutex
+	rect     image.Rectangle
 
 	gpu, gpuFailed, refresh bool
 }
@@ -566,13 +575,14 @@ func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 		case -2:
 			return nil, false, ErrNotFound
 		case 0:
-			s.rect = image.Rect(int(s.g.x), int(s.g.y), int(s.g.x)+s.frame.Width, int(s.g.y)+s.frame.Height)
+			s.setBounds(image.Rect(int(s.g.x), int(s.g.y), int(s.g.x)+s.frame.Width, int(s.g.y)+s.frame.Height))
 			return &s.frame, false, nil
 		}
 	}
 	// A geometry change goes through the normal resize path below.
 	if s.gpu && C.grabber_relocate(s.g) == 0 {
 		C.grabber_gpu_copy(s.g)
+		s.setBounds(image.Rect(int(s.g.x), int(s.g.y), int(s.g.x+s.g.w), int(s.g.y+s.g.h)))
 		s.frame = Frame{Width: int(s.g.w), Height: int(s.g.h), GPU: uint64(s.g.gpu_pix)}
 		s.refresh = false
 		s.stamp()
@@ -610,12 +620,12 @@ func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 		}
 	}
 	x, y := int(s.g.x), int(s.g.y)
-	s.rect = image.Rect(x, y, x+w, y+h)
+	s.setBounds(image.Rect(x, y, x+w, y+h))
 	s.stamp()
 	return &s.frame, true, nil
 }
 
-// X11Desktop describes the unscaled root drawable for GPU encoders.
+// X11Desktop describes the unscaled source drawable for GPU encoders.
 type X11Desktop struct {
 	source        *x11Source
 	Width, Height int
@@ -634,15 +644,21 @@ func (d X11Desktop) Pixmap() uint64 {
 	s := d.source
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.g == nil || s.gpuFailed || s.g.img == nil || s.g.img.depth != 24 || s.win != 0 || s.g.cw != 0 {
+	if s.g == nil || s.gpuFailed || s.g.img == nil || s.g.img.depth != 24 {
 		return 0
 	}
 	return uint64(C.grabber_gpu_pixmap(s.g))
 }
 
+func (s *x11Source) setBounds(r image.Rectangle) {
+	s.boundsMu.Lock()
+	s.rect = r
+	s.boundsMu.Unlock()
+}
+
 func (s *x11Source) Bounds() image.Rectangle {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.boundsMu.Lock()
+	defer s.boundsMu.Unlock()
 	return s.rect
 }
 

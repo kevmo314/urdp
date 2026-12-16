@@ -146,7 +146,8 @@ var libavEncoders = []struct {
 	experimental bool
 }{
 	// NVIDIA: ultra-low-latency tuning, no frame delay or lookahead.
-	{"h264_nvenc", H264, []string{"preset", "p1", "tune", "ull", "zerolatency", "1", "delay", "0", "rc-lookahead", "0", "rc", "cbr", "forced-idr", "1", "surfaces", "1"}, true},
+	// Match the constrained-baseline profile advertised in H.264 SDP.
+	{"h264_nvenc", H264, []string{"profile", "baseline", "coder", "cavlc", "preset", "p1", "tune", "ull", "zerolatency", "1", "delay", "0", "rc-lookahead", "0", "rc", "cbr", "forced-idr", "1", "surfaces", "1"}, true},
 	{"hevc_nvenc", H265, []string{"preset", "p1", "tune", "ull", "zerolatency", "1", "delay", "0", "rc-lookahead", "0", "rc", "cbr", "forced-idr", "1", "surfaces", "1"}, true},
 	{"av1_nvenc", AV1, []string{"preset", "p1", "tune", "ull", "zerolatency", "1", "delay", "0", "rc-lookahead", "0", "rc", "cbr", "forced-idr", "1", "surfaces", "1"}, true},
 	// AMD: the ultra-low-latency usage preset. async_depth defaults to 16

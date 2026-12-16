@@ -160,6 +160,8 @@ final class Session: NSObject {
         var fec = 0, rtx = 0, nacks = 0, plis = 0, dropped = 0
         var audioDelay = 0.0, audioEmitted = 0.0, concealed = 0
         var codec = "", width = 0, height = 0
+        var decoderImplementation: String?
+        var powerEfficientDecoder: Bool?
         var framesDecoded = 0.0, bytes = 0.0, timestamp = 0.0
         var lost = 0, rtt = Double.nan, jitterBuffer = 0.0, emitted = 0.0, decodeTime = 0.0
     }
@@ -176,6 +178,8 @@ final class Session: NSObject {
             let v = st.values
             if st.type == "inbound-rtp", v["kind"] as? String == "video" {
                 found = true
+                s.decoderImplementation = v["decoderImplementation"] as? String
+                s.powerEfficientDecoder = (v["powerEfficientDecoder"] as? NSNumber)?.boolValue
                 s.fec = (v["fecPacketsReceived"] as? NSNumber)?.intValue ?? 0
                 s.rtx = (v["retransmittedPacketsReceived"] as? NSNumber)?.intValue ?? 0
                 s.nacks = (v["nackCount"] as? NSNumber)?.intValue ?? 0

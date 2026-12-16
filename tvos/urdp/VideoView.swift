@@ -11,6 +11,11 @@ final class VideoView: UIView, LKRTCVideoRenderer {
     /// Called on the main queue when the decoded frame size changes.
     var onSizeChange: ((CGSize) -> Void)?
 
+    // Report the actual buffer path even when WebRTC omits decoder stats.
+    // A native buffer by itself does not establish hardware decoding.
+    private var lastNativeBuffer: Bool?
+    private(set) var bufferPath = "unknown"
+
     private var format: CMVideoFormatDescription?
     private var size = CGSize.zero
     private var pool: CVPixelBufferPool?
@@ -28,6 +33,13 @@ final class VideoView: UIView, LKRTCVideoRenderer {
 
     func renderFrame(_ frame: LKRTCVideoFrame?) {
         guard let frame, let pixelBuffer = pixelBuffer(for: frame) else { return }
+        let native = frame.buffer is LKRTCCVPixelBuffer
+        if native != lastNativeBuffer {
+            lastNativeBuffer = native
+            DispatchQueue.main.async { [weak self] in
+                self?.bufferPath = native ? "CVPixelBuffer" : "I420 copy"
+            }
+        }
         let w = CVPixelBufferGetWidth(pixelBuffer), h = CVPixelBufferGetHeight(pixelBuffer)
         let newSize = CGSize(width: w, height: h)
         if newSize != size {

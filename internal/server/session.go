@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
@@ -18,6 +19,7 @@ import (
 type session struct {
 	reportMu sync.Mutex
 	report   json.RawMessage
+	pace     decodePace // guarded by reportMu
 
 	server       *Server
 	cursorIDs    map[uint64]bool
@@ -53,6 +55,7 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 			if len(m.Data) <= 4096 && json.Valid(m.Data) {
 				s.reportMu.Lock()
 				s.report = append(json.RawMessage(nil), m.Data...)
+				s.pace.observe(time.Now(), m.Data)
 				s.reportMu.Unlock()
 			}
 		})

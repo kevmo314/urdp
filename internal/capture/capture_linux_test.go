@@ -275,3 +275,21 @@ func TestDirtyRectsReported(t *testing.T) {
 		t.Errorf("dirty area %d of %d for a small window: %v", area, f.Width*f.Height, f.Dirty)
 	}
 }
+
+func TestInputBoundsDuringCapture(t *testing.T) {
+	var s x11Source
+	want := image.Rect(12, 34, 640, 480)
+	s.setBounds(want)
+	s.mu.Lock() // Capture holds this while waiting for the next X11 event.
+	defer s.mu.Unlock()
+	got := make(chan image.Rectangle, 1)
+	go func() { got <- s.Bounds() }()
+	select {
+	case r := <-got:
+		if r != want {
+			t.Fatalf("bounds = %v, want %v", r, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("input blocked on capture")
+	}
+}

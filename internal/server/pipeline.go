@@ -215,6 +215,13 @@ func (p *pipeline) run() {
 	tally := func() {
 		if elapsed := time.Since(countStart); elapsed >= time.Second {
 			res.observeFPS(counts.Sent, elapsed)
+			if next := p.captureInterval(time.Now()); next != interval {
+				interval = next
+				deadline = time.Time{}
+				if src, ok := p.src.(interface{ SetFrameInterval(time.Duration) bool }); ok {
+					sourcePaced = src.SetFrameInterval(interval)
+				}
+			}
 			if n := float64(counts.Sent - 1); n > 0 {
 				mean := counts.sum / n
 				counts.SendIntervalMs = mean
@@ -346,23 +353,6 @@ func (p *pipeline) run() {
 			}
 		}
 
-		data, _, err := enc.Encode(f, t0.Sub(start).Milliseconds(), p.keyframe.Swap(false))
-		if err != nil {
-			log.Printf("source %s: encode: %v", p.id, err)
-			counts.EncodeErrors++
-			if errors.Is(err, encoder.ErrReopen) {
-				enc.Close()
-				enc = nil
-			}
-			continue
-		}
-		t2 := time.Now()
-		if len(data) == 0 {
-			counts.Empty++
-			continue
-		}
-		counts.Sent++
-		sentBytes += len(data)
 		// Stamp the frame with when it was on screen when the source says
 		// (the grab can lag that by up to an interval of pacing), kept
 		// increasing.
@@ -373,29 +363,62 @@ func (p *pipeline) run() {
 		if !stamp.After(lastStamp) {
 			stamp = lastStamp.Add(time.Millisecond)
 		}
+		ts := tsBase + uint32(stamp.Sub(start)*90000/time.Second)
+		size := 0
+		var sending time.Duration
+		emit := func(data []byte, last bool) {
+			started := time.Now()
+			size += len(data)
+			for _, pkt := range packetizer.Packetize(data, 0) {
+				pkt.Timestamp = ts
+				pkt.Marker = pkt.Marker && last
+				_ = p.track.WriteRTP(pkt)
+			}
+			sending += time.Since(started)
+		}
+		pts, key := t0.Sub(start).Milliseconds(), p.keyframe.Swap(false)
+		if slices, ok := enc.(interface {
+			EncodeSlices(*capture.Frame, int64, bool, func([]byte, bool)) (bool, error)
+		}); ok {
+			_, err = slices.EncodeSlices(f, pts, key, emit)
+		} else {
+			var data []byte
+			data, _, err = enc.Encode(f, pts, key)
+			if err == nil && len(data) > 0 {
+				emit(data, true)
+			}
+		}
+		if err != nil {
+			log.Printf("source %s: encode: %v", p.id, err)
+			counts.EncodeErrors++
+			if errors.Is(err, encoder.ErrReopen) {
+				enc.Close()
+				enc = nil
+			}
+			continue
+		}
+		encodeTime := time.Since(t1) - sending
+		if size == 0 {
+			counts.Empty++
+			continue
+		}
+		counts.Sent++
+		sentBytes += size
 		if !lastStamp.IsZero() && counts.Sent > 1 {
 			d := float64(stamp.Sub(lastStamp).Microseconds()) / 1000
 			counts.sum += d
 			counts.sq += d * d
 		}
 		lastStamp = stamp
-		ts := tsBase + uint32(stamp.Sub(start)*90000/time.Second)
-		for _, pkt := range packetizer.Packetize(data, 0) {
-			pkt.Timestamp = ts
-			// An error means some viewer failed; keep going so the others
-			// get the whole frame.
-			_ = p.track.WriteRTP(pkt)
-		}
 
-		t3 := time.Now()
 		ew, eh := enc.Size()
 		p.statsMu.Lock()
 		p.stats = pipelineStats{
 			Width: ew, Height: eh, Rates: rates,
-			SendMs:      float64(t3.Sub(t2).Microseconds()) / 1000,
+			SendMs:      float64(sending.Microseconds()) / 1000,
 			CaptureMs:   float64(t0.Sub(captureStart).Microseconds()) / 1000, // includes waiting for an update
-			EncodeMs:    float64(t2.Sub(t1).Microseconds()) / 1000,
-			Bytes:       len(data),
+			EncodeMs:    float64(encodeTime.Microseconds()) / 1000,
+			Bytes:       size,
 			BitrateKbps: kbps,
 		}
 		p.statsMu.Unlock()

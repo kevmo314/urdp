@@ -807,15 +807,21 @@ final class StreamViewController: GCEventViewController {
         let dec = df > 0 ? (s.decodeTime - p.decodeTime) / df * 1000 : 0
         let samples = s.audioEmitted - p.audioEmitted
         let audioJB = samples > 0 ? (s.audioDelay - p.audioDelay) * 1000 / samples : 0
-        let video: [String: Any] = ["fps": fps, "mbps": mbps, "jitbuf": jb, "decode": dec, "lost": s.lost,
+        var video: [String: Any] = ["fps": fps, "mbps": mbps, "jitbuf": jb, "decode": dec, "lost": s.lost,
             "dropped": s.dropped, "fecPacketsReceived": s.fec, "retransmittedPacketsReceived": s.rtx,
             "nacks": s.nacks, "plis": s.plis, "codec": s.codec]
+        video["decoderImplementation"] = s.decoderImplementation
+        video["powerEfficientDecoder"] = s.powerEfficientDecoder
+        video["bufferPath"] = videoView.bufferPath
         var report: [String: Any] = ["video": video, "audio": ["jitbuf": audioJB, "concealed": s.concealed],
             "ua": "urdp/tvOS", "gamepad": "\(padIndex.count) connected"]
         if s.rtt.isFinite { report["rtt"] = s.rtt }
         if peer.statsChannel?.bufferedAmount == 0 { peer.send(peer.statsChannel, report) }
         statsLabel.text = String(format: " %@ %d×%d %.0ffps %.1fMbps \n rtt %.0fms  jitbuf %.0fms  dec %.1fms  lost %d ",
                                  s.codec, s.width, s.height, fps, mbps, s.rtt, jb, dec, s.lost)
+        let decoder = s.decoderImplementation ?? "unknown"
+        let efficient = s.powerEfficientDecoder.map { $0 ? "yes" : "no" } ?? "unknown"
+        statsLabel.text?.append("\n Decoder \(decoder)  power efficient \(efficient)  \(videoView.bufferPath) ")
         statsLabel.text?.append("\n FEC \(s.fec)  RTX \(s.rtx)  NACK \(s.nacks)  PLI \(s.plis)  dropped \(s.dropped) ")
         view.setNeedsLayout()
     }

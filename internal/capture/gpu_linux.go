@@ -7,7 +7,7 @@ import "errors"
 func (s *x11Source) GPUDevice() any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.g == nil || s.win != 0 || s.g.cw != 0 || s.gpuFailed {
+	if s.g == nil || s.gpuFailed {
 		return nil
 	}
 	return X11Desktop{s, int(s.g.w), int(s.g.h)}

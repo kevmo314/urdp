@@ -130,20 +130,21 @@ H.264 and HEVC can be encoded on the GPU through VA-API (`vaapi-h264`, `vaapi-he
 
 Install `libxpresent-dev` for both builds below. Xorg updates drive capture, with `-fps` limiting the average rate. When the captured drawable reports a Present completion, urdp uses its presentation time for RTP. XDamage covers other updates, including child windows whose Present events are unavailable on the root. The `xpresent` build tag also enables presentation timing without GPU capture.
 
-These optional build tags keep full-desktop frames on the GPU after the first CPU frame. Use a local Xorg display at depth 24, with the display and encoder on the same GPU. The server logs `GPU frames` when the path is active. Individual windows, single monitors, scaled streams and unsupported configurations use the existing CPU capture path.
+These optional build tags keep unscaled desktop, monitor and window frames on the GPU after the first CPU frame. Use a local Xorg display at depth 24, with the display and encoder on the same GPU. The server logs `GPU frames` when the path is active. Scaled streams and unsupported configurations use the existing CPU capture path.
 
 - **NVIDIA** uses GLX texture binding, an OpenGL 4.3 compute shader and CUDA interop. In addition to the libav build dependencies, install OpenGL development headers and NVIDIA's nv-codec-headers (`ffnvcodec.pc`). The FFmpeg build needs CUDA hardware contexts and NVENC.
   ```sh
   go build -tags libav,nvgl -o bin/urdp .
   bin/urdp -addr 127.0.0.1:8000 -encoder libav-h264_nvenc
   ```
+  To overlap transmission with encoding, try `-encoder nvenc-slices` on NVIDIA hardware with H.264 subframe readback. This experimental backend polls the driver and sends complete slices with a single RTP timestamp per frame. Polling can cost CPU time, and sliced encoding may exceed the requested bitrate. If initialization fails, URDP tries `libav-h264_nvenc`.
 - **VA-API** imports a single-plane Xorg pixmap through DRI3 1.2 and DMA-BUF, then uses the driver's video processor for NV12 conversion. This requires `libxcb-dri3-dev`, DRM PRIME 2 import and VA video processing support. Tested on AMD Raphael. Intel and discrete Radeon hardware remain unverified.
   ```sh
   go build -tags vadri3 -o bin/urdp .
   bin/urdp -addr 127.0.0.1:8000 -encoder vaapi-h264
   ```
 
-Combine the tags with `-tags libav,nvgl,vadri3` to build both paths. To check the initial frame, GPU handoff and return to CPU capture on a test display, run `URDP_TEST_X11_GPU=vaapi-h264 go test -count=1 -tags vadri3 -run TestX11GPU ./internal/encoder`. For NVIDIA substitute `libav-h264_nvenc` and `-tags libav,nvgl`.
+Combine the tags with `-tags libav,nvgl,vadri3` to build both paths. To check the initial frame, GPU handoff and return to CPU capture on a test display, run `URDP_TEST_X11_GPU=vaapi-h264 go test -count=1 -tags vadri3 -run TestX11GPU ./internal/encoder`. Set `URDP_TEST_X11_SOURCE` to a display such as `display1` or a window ID to test that source. For NVIDIA substitute `libav-h264_nvenc` and `-tags libav,nvgl`.
 
 **Only on a disposable Xorg display**, `URDP_TEST_PRESENT=libav-h264_nvenc go test -v -count=1 -tags libav,nvgl -run TestX11PresentPacing ./internal/encoder` draws moving bars over the root desktop. It measures presentation to encoded packet latency with 60 Hz and 120 Hz producers at a 60 fps cap.
 
