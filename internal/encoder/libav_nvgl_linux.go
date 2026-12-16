@@ -91,7 +91,7 @@ type sliceEncoder struct {
 }
 
 func init() {
-	Register(Backend{Name: "nvenc-slices", Codec: H264, Hardware: true, Experimental: true, New: func(w, h int, o Options) (Encoder, error) {
+	Register(Backend{Name: "nvenc-slices", Codec: H264, Hardware: true, New: func(w, h int, o Options) (Encoder, error) {
 		if o.GPUDevice != nil && h >= 256 {
 			e, err := newSlices(w, h, o)
 			if err == nil {

@@ -182,3 +182,45 @@ func TestBackendSelection(t *testing.T) {
 		t.Error("expected an error for an unknown backend")
 	}
 }
+
+func TestAutomaticHardwareSelection(t *testing.T) {
+	for _, codec := range []Codec{H264, H265, AV1, VP8, VP9} {
+		software := false
+		for _, b := range Backends(codec) {
+			if !b.Hardware {
+				software = true
+				continue
+			}
+			if software || !allowed(b, "") || !allowed(b, "hardware") || allowed(b, "software") {
+				t.Errorf("%s must be available automatically before software", b.Name)
+			}
+		}
+	}
+}
+
+func TestAutomaticFallback(t *testing.T) {
+	const codec Codec = "test-auto"
+	mu.Lock()
+	original, cache := backends, broken
+	backends, broken = nil, map[string]bool{}
+	mu.Unlock()
+	defer func() { mu.Lock(); backends, broken = original, cache; mu.Unlock() }()
+	var tried []string
+	for _, name := range []string{"cpu", "gpu1", "gpu2"} {
+		Register(Backend{Name: name, Codec: codec, Hardware: name != "cpu", New: func(w, h int, o Options) (Encoder, error) {
+			tried = append(tried, name)
+			if name != "cpu" {
+				return nil, ErrHardwareBusy
+			}
+			return newX264(w, h, o)
+		}})
+	}
+	enc, err := New(codec, 320, 240, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	if !slices.Equal(tried, []string{"gpu1", "gpu2", "cpu"}) {
+		t.Fatalf("unexpected order %v", tried)
+	}
+}

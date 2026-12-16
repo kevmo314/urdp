@@ -136,37 +136,33 @@ import (
 
 // libavEncoders lists hardware encoders and the options that put each into
 // its lowest-latency mode. Earlier entries for a codec are preferred.
-//
-// experimental entries haven't been verified on real hardware yet, so
-// they're used only when named (-encoder libav-h264_nvenc).
 var libavEncoders = []struct {
-	name         string
-	codec        Codec
-	opts         []string
-	experimental bool
+	name  string
+	codec Codec
+	opts  []string
 }{
 	// NVIDIA: ultra-low-latency tuning, no frame delay or lookahead.
 	// Match the constrained-baseline profile advertised in H.264 SDP.
-	{"h264_nvenc", H264, []string{"profile", "baseline", "coder", "cavlc", "preset", "p1", "tune", "ull", "zerolatency", "1", "delay", "0", "rc-lookahead", "0", "rc", "cbr", "forced-idr", "1", "surfaces", "1"}, true},
-	{"hevc_nvenc", H265, []string{"preset", "p1", "tune", "ull", "zerolatency", "1", "delay", "0", "rc-lookahead", "0", "rc", "cbr", "forced-idr", "1", "surfaces", "1"}, true},
-	{"av1_nvenc", AV1, []string{"preset", "p1", "tune", "ull", "zerolatency", "1", "delay", "0", "rc-lookahead", "0", "rc", "cbr", "forced-idr", "1", "surfaces", "1"}, true},
+	{"h264_nvenc", H264, []string{"profile", "baseline", "coder", "cavlc", "preset", "p1", "tune", "ull", "zerolatency", "1", "delay", "0", "rc-lookahead", "0", "rc", "cbr", "forced-idr", "1", "surfaces", "1"}},
+	{"hevc_nvenc", H265, []string{"preset", "p1", "tune", "ull", "zerolatency", "1", "delay", "0", "rc-lookahead", "0", "rc", "cbr", "forced-idr", "1", "surfaces", "1"}},
+	{"av1_nvenc", AV1, []string{"preset", "p1", "tune", "ull", "zerolatency", "1", "delay", "0", "rc-lookahead", "0", "rc", "cbr", "forced-idr", "1", "surfaces", "1"}},
 	// AMD: the ultra-low-latency usage preset. async_depth defaults to 16
 	// queued frames, and without AV_CODEC_FLAG_LOW_DELAY (set in
 	// alloc_encoder) FFmpeg holds back one frame before polling for output.
-	{"h264_amf", H264, []string{"usage", "ultralowlatency", "quality", "speed", "rc", "cbr", "header_insertion_mode", "idr", "latency", "1", "async_depth", "1", "forced_idr", "1"}, false},
-	{"hevc_amf", H265, []string{"usage", "ultralowlatency", "quality", "speed", "rc", "cbr", "header_insertion_mode", "idr", "latency", "1", "async_depth", "1", "forced_idr", "1"}, false},
-	{"av1_amf", AV1, []string{"usage", "ultralowlatency", "quality", "speed", "rc", "cbr", "header_insertion_mode", "frame", "latency", "1", "async_depth", "1", "forced_idr", "1"}, false},
+	{"h264_amf", H264, []string{"usage", "ultralowlatency", "quality", "speed", "rc", "cbr", "header_insertion_mode", "idr", "latency", "1", "async_depth", "1", "forced_idr", "1"}},
+	{"hevc_amf", H265, []string{"usage", "ultralowlatency", "quality", "speed", "rc", "cbr", "header_insertion_mode", "idr", "latency", "1", "async_depth", "1", "forced_idr", "1"}},
+	{"av1_amf", AV1, []string{"usage", "ultralowlatency", "quality", "speed", "rc", "cbr", "header_insertion_mode", "frame", "latency", "1", "async_depth", "1", "forced_idr", "1"}},
 	// Intel: no pipelining, no lookahead, fixed-function encoder.
-	{"h264_qsv", H264, []string{"async_depth", "1", "preset", "veryfast", "look_ahead", "0", "low_power", "1", "forced_idr", "1"}, true},
-	{"hevc_qsv", H265, []string{"async_depth", "1", "preset", "veryfast", "look_ahead", "0", "low_power", "1", "forced_idr", "1"}, true},
-	{"av1_qsv", AV1, []string{"async_depth", "1", "preset", "veryfast", "look_ahead", "0", "low_power", "1"}, true},
+	{"h264_qsv", H264, []string{"async_depth", "1", "preset", "veryfast", "look_ahead", "0", "low_power", "1", "forced_idr", "1"}},
+	{"hevc_qsv", H265, []string{"async_depth", "1", "preset", "veryfast", "look_ahead", "0", "low_power", "1", "forced_idr", "1"}},
+	{"av1_qsv", AV1, []string{"async_depth", "1", "preset", "veryfast", "look_ahead", "0", "low_power", "1"}},
 	// Apple: real-time mode, speed over quality.
-	{"h264_videotoolbox", H264, []string{"realtime", "1", "prio_speed", "1", "allow_sw", "0"}, true},
-	{"hevc_videotoolbox", H265, []string{"realtime", "1", "prio_speed", "1", "allow_sw", "0"}, true},
+	{"h264_videotoolbox", H264, []string{"realtime", "1", "prio_speed", "1", "allow_sw", "0"}},
+	{"hevc_videotoolbox", H265, []string{"realtime", "1", "prio_speed", "1", "allow_sw", "0"}},
 	// Windows Media Foundation (vendor-neutral fallback): the remote
 	// display scenario is Microsoft's low-latency preset.
-	{"h264_mf", H264, []string{"hw_encoding", "1", "scenario", "display_remoting", "rate_control", "cbr"}, true},
-	{"hevc_mf", H265, []string{"hw_encoding", "1", "scenario", "display_remoting", "rate_control", "cbr"}, true},
+	{"h264_mf", H264, []string{"hw_encoding", "1", "scenario", "display_remoting", "rate_control", "cbr"}},
+	{"hevc_mf", H265, []string{"hw_encoding", "1", "scenario", "display_remoting", "rate_control", "cbr"}},
 }
 
 func init() {
@@ -181,7 +177,7 @@ func init() {
 			continue
 		}
 		Register(Backend{
-			Name: "libav-" + e.name, Codec: e.codec, Hardware: true, Experimental: e.experimental,
+			Name: "libav-" + e.name, Codec: e.codec, Hardware: true,
 			New: func(w, h int, o Options) (Encoder, error) { return newLibav(e.name, e.codec, e.opts, w, h, o) },
 		})
 	}
