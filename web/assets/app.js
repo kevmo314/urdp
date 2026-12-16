@@ -66,6 +66,7 @@ async function negotiate(pc) {
   move.onbufferedamountlow = flushMove;
   const cursors = new Map();
   let cursorUpdate = 0;
+  setRelativeMouse(false);
   video.style.cursor = 'default';
   input.onmessage = async (e) => {
     const m = JSON.parse(e.data);
@@ -82,7 +83,8 @@ async function negotiate(pc) {
       mobile?.mouse(companionPoint);
       drawCompanion();
     }
-    if (m.t === 'cursor') {
+    if (m.t === 'cursor' && e.target === input) {
+      setRelativeMouse(!!m.relative);
       const update = ++cursorUpdate;
       if (m.hidden) { video.style.cursor = 'none'; drawCompanion(); return; }
       if (m.css) cursors.set(m.id, m.css);
@@ -172,6 +174,7 @@ function imageCursor(m) {
 async function sourceGone(endedByHost = false) {
   await recorder.close();
   const gone = source;
+  setRelativeMouse(false);
   reset();
   keyboard.close();
   pc?.close();
@@ -255,6 +258,43 @@ function norm(e) {
 // Only the latest position matters for an absolute pointer, so while the
 // channel is backed up, keep just the newest one and send it once it drains.
 let pendingMove;
+let relativeMouse = false;
+const locked = () => document.pointerLockElement === video;
+function setRelativeMouse(on) {
+  if (relativeMouse === on) return;
+  relativeMouse = on;
+  pendingMove = undefined;
+  if (!on && locked()) document.exitPointerLock();
+  if (on && video.requestPointerLock) notify('Click video to capture mouse · Esc to release');
+}
+async function lockMouse() {
+  try {
+    await video.requestPointerLock({ unadjustedMovement: true });
+  } catch (err) {
+    if (err.name !== 'NotSupportedError') return notify('Click video again to capture mouse');
+    try { await video.requestPointerLock(); }
+    catch { notify('Click video again to capture mouse'); }
+  }
+}
+document.addEventListener('pointerlockchange', () => {
+  pendingMove = undefined;
+  if (!locked()) return reset();
+  if (!relativeMouse) return document.exitPointerLock();
+  controls.show(false);
+  toast('');
+});
+// Locked client coordinates are constant. Send actual motion once, without
+// scaling by video resolution or treating the center as displacement.
+video.addEventListener('mousemove', e => {
+  if (!relativeMouse || (video.requestPointerLock && !locked())) return;
+  const dx = e.movementX, dy = e.movementY;
+  if (!dx && !dy) return;
+  if (pendingMove?.rel) {
+    pendingMove.dx += dx;
+    pendingMove.dy += dy;
+  } else pendingMove = { t: 'm', rel: true, dx, dy };
+  flushMove();
+});
 function flushMove() {
   // A little slack: a single queued message usually means it's in flight,
   // not that the link is congested.
@@ -268,7 +308,7 @@ function flushMove() {
 // exposed in secure contexts (https, localhost).
 const moveEvent = 'onpointerrawupdate' in window ? 'pointerrawupdate' : 'pointermove';
 video.addEventListener(moveEvent, (e) => {
-  if (mobile && e.pointerType === 'touch') return;
+  if (relativeMouse || locked() || (mobile && e.pointerType === 'touch')) return;
   clearCompanion();
   const point = norm(e);
   mobile?.mouse(point);
@@ -280,7 +320,9 @@ function queueMove(point) {
 }
 // Capture keeps moves (and the final release) flowing while dragging
 // outside the video.
-video.addEventListener('pointerdown', (e) => video.setPointerCapture(e.pointerId));
+video.addEventListener('pointerdown', e => {
+  if (!relativeMouse && !locked()) video.setPointerCapture(e.pointerId);
+});
 // mousedown/up rather than pointerdown/up: pointer events only fire for
 // the first press and last release, losing chorded buttons.
 // Buttons pressed on the video, so releases elsewhere (e.g. after dragging
@@ -290,13 +332,18 @@ video.addEventListener('mousedown', (e) => {
   if (mobile && e.sourceCapabilities?.firesTouchEvents) return;
   flushMeta();
   video.focus();
+  if (relativeMouse && !locked() && video.requestPointerLock) {
+    e.preventDefault();
+    lockMouse();
+    return;
+  }
   held.add(e.button);
-  send(input, { t: 'd', b: e.button, ...norm(e) });
+  send(input, { t: 'd', b: e.button, ...(relativeMouse ? { rel: true } : norm(e)) });
   e.preventDefault();
 });
 window.addEventListener('mouseup', (e) => {
   if (!held.delete(e.button)) return;
-  send(input, { t: 'u', b: e.button, ...norm(e) });
+  send(input, { t: 'u', b: e.button, ...(relativeMouse ? { rel: true } : norm(e)) });
   e.preventDefault();
 });
 import { setupKeyboard } from './keyboard.js';

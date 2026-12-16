@@ -124,3 +124,36 @@ func TestResizeStreamedWindow(t *testing.T) {
 		t.Fatal(rec.calls)
 	}
 }
+
+type relativeRecorder struct{ recorder }
+
+func (r *relativeRecorder) MouseRelative(x, y int) error { r.add("delta %d,%d", x, y); return nil }
+func TestRelativeWindow(t *testing.T) {
+	r := &relativeRecorder{}
+	d := Dispatcher{Inj: r, Bounds: func() image.Rectangle { return image.Rect(0, 0, 3840, 2160) }}
+	if d.SetRelativePointer(true) {
+		t.Fatal("desktop should stay absolute")
+	}
+	d.WindowID = 42
+	if !d.SetRelativePointer(true) {
+		t.Fatal("missing relative support")
+	}
+	for _, msg := range []string{
+		`{"t":"m","x":0.75,"y":0.75}`, `{"t":"m","x":0.751,"y":0.749}`,
+		`{"t":"m","x":0.1,"y":0.1}`,
+		`{"t":"d","b":0,"x":0.6,"y":0.4}`, `{"t":"u","b":0,"rel":true}`,
+		`{"t":"m","rel":true,"dx":3,"dy":-2}`,
+		`{"t":"m","rel":true,"dx":1920,"dy":1080}`,
+	} {
+		if err := d.Handle([]byte(msg)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.SetRelativePointer(false)
+	d.Apply(Event{Type: "m", Relative: true, DX: 13})
+	d.Apply(Event{Type: "m", X: 0.5, Y: 0.5})
+	want := []string{"delta 3,-3", "focus 0x2a", "button 0 true", "button 0 false", "delta 3,-2", "move 1920,1080"}
+	if !slices.Equal(r.calls, want) {
+		t.Fatalf("got %v want %v", r.calls, want)
+	}
+}

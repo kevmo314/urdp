@@ -20,6 +20,7 @@ static Display *xt_open(void) {
 }
 
 static void xt_move(Display *d, int x, int y) { XTestFakeMotionEvent(d, -1, x, y, CurrentTime); XFlush(d); }
+static void xt_relative(Display *d, int dx, int dy) { XTestFakeRelativeMotionEvent(d, dx, dy, CurrentTime); XFlush(d); }
 static void xt_button(Display *d, unsigned int b, int down) { XTestFakeButtonEvent(d, b, down, CurrentTime); XFlush(d); }
 
 static void xt_clicks(Display *d, unsigned int b, int n) {
@@ -85,6 +86,13 @@ func (x *xtest) MouseMove(px, py int) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	C.xt_move(x.d, C.int(px), C.int(py))
+	return nil
+}
+
+func (x *xtest) MouseRelative(dx, dy int) error {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	C.xt_relative(x.d, C.int(dx), C.int(dy))
 	return nil
 }
 

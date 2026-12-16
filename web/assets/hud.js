@@ -46,7 +46,7 @@ export function setupHUD(hud, video) {
     show(!manual);
   };
   window.addEventListener('pointermove', e => {
-    if (e.target.id === 'record-stop' || !active || manual || !panel.hidden || e.pointerType === 'touch') return;
+    if (document.pointerLockElement === video || e.target.id === 'record-stop' || !active || manual || !panel.hidden || e.pointerType === 'touch') return;
     const open = e.clientY <= 48 || hud.matches(':hover');
     if (hud.hidden === open) show(open);
   });
