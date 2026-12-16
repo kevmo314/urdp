@@ -41,7 +41,13 @@ type session struct {
 
 func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 	if dc.Label() == "gamepad" || dc.Label() == "gamepad-buttons" {
-		dc.OnMessage(func(m webrtc.DataChannelMessage) { s.pads.handle(m.Data) })
+		dc.OnMessage(func(m webrtc.DataChannelMessage) {
+			// Acknowledge only the copy actually applied, outside the pad lock.
+			if probe := s.pads.handle(m.Data); probe != 0 && dc.BufferedAmount() < 256 {
+				data, _ := json.Marshal(map[string]uint64{"padAck": probe})
+				_ = dc.SendText(string(data))
+			}
+		})
 		return
 	}
 	if dc.Label() == "usb" {

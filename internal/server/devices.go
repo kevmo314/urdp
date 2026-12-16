@@ -145,6 +145,7 @@ func drain(t *webrtc.TrackRemote) {
 //	{"i":0,"b":[...17 button values...],"a":[lx,ly,rx,ry]}
 //	{"i":0,"gone":true}
 type gamepadMsg struct {
+	Probe   uint64    `json:"probe"`
 	Index   int       `json:"i"`
 	Seq     uint64    `json:"seq"`
 	Edge    uint64    `json:"edge"`
@@ -169,15 +170,15 @@ type gamepads struct {
 
 const maxGamepads = 4
 
-func (g *gamepads) handle(data []byte) {
+func (g *gamepads) handle(data []byte) uint64 {
 	var m gamepadMsg
 	if err := json.Unmarshal(data, &m); err != nil || m.Index < 0 || m.Index >= maxGamepads {
-		return
+		return 0
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed {
-		return
+		return 0
 	}
 	// Never roll back a stick position or skip a button transition.
 	// A gap means the ordered copy is still in flight. Keep counters
@@ -185,7 +186,7 @@ func (g *gamepads) handle(data []byte) {
 	i := m.Index
 	if m.Seq != 0 || g.seq[i] != 0 {
 		if m.Seq <= g.seq[i] || m.Edge < g.edge[i] || m.Edge > g.edge[i]+1 {
-			return
+			return 0
 		}
 		g.seq[i], g.edge[i] = m.Seq, m.Edge
 	}
@@ -198,11 +199,11 @@ func (g *gamepads) handle(data []byte) {
 			pad.Close()
 			delete(g.pads, m.Index)
 		}
-		return
+		return 0
 	}
 	if pad == nil {
 		if g.failed {
-			return
+			return 0
 		}
 		var err error
 		if pad, err = g.open(); err != nil {
@@ -211,7 +212,7 @@ func (g *gamepads) handle(data []byte) {
 				g.notify("gamepad", "The host can't use your gamepad: "+err.Error())
 			}
 			g.failed = true // don't retry (and log) on every update
-			return
+			return 0
 		}
 		g.pads[m.Index] = pad
 	}
@@ -220,7 +221,9 @@ func (g *gamepads) handle(data []byte) {
 	copy(st.Axes[:], m.Axes)
 	if err := pad.Update(st); err != nil {
 		log.Printf("viewer gamepad: %v", err)
+		return 0
 	}
+	return m.Probe
 }
 
 func (g *gamepads) close() {

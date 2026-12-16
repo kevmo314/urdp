@@ -68,3 +68,22 @@ for (time, value) in [(0.0, Float(0)), (0.002, Float(1)), (0.008, Float(0)), (0.
     }
 }
 precondition(edges == [1, 2, 3])
+
+var timing = PadTiming()
+let probe = timing.candidate(at: 10)!
+var sampled = PadSender(index: 0)
+sampled.update(.neutral, now: 10, congested: false, probe: probe) { data, _ in
+    let message = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+    precondition(message["probe"] as? Int == probe)
+    return true
+}
+timing.submitted(event: 9.997, callback: 10, end: 10.001, probe: probe)
+precondition(timing.candidate(at: 10.1) == nil && timing.candidate(at: 10.25) == probe + 1)
+let submitted = timing.report()!
+precondition(abs(submitted["eventAgeMs"]!["p50"]! - 3) < 0.001)
+precondition(abs(submitted["submitMs"]!["max"]! - 1) < 0.001)
+timing.ack(probe, at: 10.056)
+timing.ack(probe, at: 10.070)
+let applied = timing.report()!["appliedRttMs"]!
+precondition(applied["n"] == 1 && abs(applied["p50"]! - 56) < 0.001)
+precondition(timing.report() == nil)

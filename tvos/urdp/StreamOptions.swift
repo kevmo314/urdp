@@ -53,11 +53,11 @@ struct PadSender {
         }
     }
 
-    private var previous: State?
+    private(set) var previous: State?
     private var sequence = 0, edge = 0
     private var sentAt = 0.0, changedAt = 0.0
 
-    mutating func update(_ state: State?, now: Double, congested: Bool,
+    mutating func update(_ state: State?, now: Double, congested: Bool, probe: Int? = nil,
                          send: (Data, Bool) -> Bool) {
         let transition = state?.keys != previous?.keys
         let changed = state != previous
@@ -69,6 +69,7 @@ struct PadSender {
         }
         let next = edge + (transition ? 1 : 0)
         var message: [String: Any] = ["i": index, "seq": sequence + 1, "edge": next]
+        if changed, let probe { message["probe"] = probe }
         if let state {
             message["b"] = state.buttons
             message["a"] = state.axes
@@ -85,4 +86,52 @@ struct PadSender {
 
     let index: Int
     init(index: Int) { self.index = index }
+}
+
+/// Main-queue counters. Measure callback to host update and back on one clock.
+/// Only a sequence number leaves the client. Old servers ignore the probe.
+struct PadTiming {
+    private var sequence = 0
+    private var last = -1.0
+    private var pending = [Int: Double]()
+    private var samples = [String: [Double]]()
+
+    func candidate(at now: Double) -> Int? {
+        now - last >= 0.25 ? sequence + 1 : nil
+    }
+
+    mutating func submitted(event: Double, callback: Double, end: Double, probe: Int?) {
+        // This is the framework timestamp, not the physical button contact.
+        let age = callback - event
+        if event > 0 && age >= 0 && age < 5 {
+            record("eventAgeMs", age)
+        }
+        record("submitMs", end - callback)
+        guard let probe else { return }
+        last = callback
+        sequence = probe
+        pending = pending.filter { callback - $0.value < 5 }
+        pending[probe] = callback
+    }
+
+    mutating func ack(_ id: Int, at now: Double) {
+        guard let start = pending.removeValue(forKey: id), now >= start else { return }
+        record("appliedRttMs", now - start)
+    }
+
+    private mutating func record(_ key: String, _ seconds: Double) {
+        if (samples[key]?.count ?? 0) < 1024 {
+            samples[key, default: []].append(seconds * 1000)
+        }
+    }
+
+    mutating func report() -> [String: [String: Double]]? {
+        guard !samples.isEmpty else { return nil }
+        defer { samples.removeAll() }
+        return samples.mapValues { values in
+            let sorted = values.sorted()
+            return ["n": Double(sorted.count), "p50": sorted[(sorted.count - 1) / 2],
+                    "p95": sorted[(sorted.count * 95 - 1) / 100], "max": sorted.last!]
+        }
+    }
 }

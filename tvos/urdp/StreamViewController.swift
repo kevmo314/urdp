@@ -431,7 +431,7 @@ final class StreamViewController: GCEventViewController {
                     gamepad.valueChangedHandler = { [weak self, weak c] pad, _ in
                         guard let self, let c, !self.closed, !self.suspended,
                               !self.menuOpen, let index = self.padIndex[ObjectIdentifier(c)] else { return }
-                        self.forward(pad, index: index, at: CACurrentMediaTime())
+                        self.forward(pad, index: index, at: CACurrentMediaTime(), event: pad.lastEventTimestamp)
                     }
                 }
             }
@@ -552,7 +552,7 @@ final class StreamViewController: GCEventViewController {
         }
     }
 
-    private func forward(_ g: GCExtendedGamepad, index i: Int, at now: CFTimeInterval) {
+    private func forward(_ g: GCExtendedGamepad, index i: Int, at now: CFTimeInterval, event: Double? = nil) {
         guard controllerOnly || options.forwardPads else { return }
         if menuOpen {
             session?.gamepad(i, .neutral, at: now)
@@ -568,7 +568,7 @@ final class StreamViewController: GCEventViewController {
         ]
         let a: [Float] = [g.leftThumbstick.xAxis.value, -g.leftThumbstick.yAxis.value,
                           g.rightThumbstick.xAxis.value, -g.rightThumbstick.yAxis.value]
-        session?.gamepad(i, PadSender.State(buttons: b, axes: a), at: now)
+        session?.gamepad(i, PadSender.State(buttons: b, axes: a), at: now, event: event)
     }
 
     // Keep periodic snapshots for initial state, loss recovery, the Menu+Options
@@ -855,6 +855,7 @@ final class StreamViewController: GCEventViewController {
             "inserted": s.inserted, "removed": s.removed, "outputHz": output.sampleRate, "ioBufferMs": bufferMS]
         var report: [String: Any] = ["video": video, "audio": audio,
             "ua": "urdp/tvOS", "gamepad": "\(padIndex.count) connected"]
+        if let timing = peer.padTiming.report() { report["padTiming"] = timing }
         if s.rtt.isFinite { report["rtt"] = s.rtt }
         if peer.statsChannel?.bufferedAmount == 0 { peer.send(peer.statsChannel, report) }
         statsLabel.text = String(format: " %@ %d×%d %.0ffps %.1fMbps \n rtt %.0fms  jitbuf %.0fms  dec %.1fms  lost %d ",

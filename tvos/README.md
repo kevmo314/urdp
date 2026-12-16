@@ -44,6 +44,16 @@ The host's cursor isn't part of the video, so the app draws it, using the shapes
 
 Button transitions use a reliable channel alongside frequent gamepad snapshots. The viewer reports playback statistics to the server even when the stats overlay is hidden.
 
+### Gamepad timing
+
+While playing, check the viewer’s `padTiming` in `/api/stats`. Each metric includes a sample count, median, 95th percentile and maximum for the reporting interval.
+
+- `eventAgeMs` estimates the time from the latest Game Controller framework event to the app callback. It excludes any delay before the framework timestamp.
+- `submitMs` measures the callback through submission to WebRTC.
+- `appliedRttMs` measures the callback through the server’s virtual gamepad update and back to the client. It includes submission time and the return trip. It excludes game polling and display time.
+
+The viewer probes up to four changed updates per second. Only acknowledged samples contribute to round-trip statistics. Older servers omit acknowledgments.
+
 ## Testing
 
 Run the controller, SDP and saved preferences checks from `tvos/`.

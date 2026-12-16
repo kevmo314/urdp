@@ -493,7 +493,9 @@ func TestViewerDevices(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("gamepad channel did not open")
 	}
-	dc.SendText(`{"i":0,"b":[1,0,0,0,0,0,0,0.5],"a":[0.25,-1,0,0]}`)
+	ack := make(chan string, 1)
+	dc.OnMessage(func(m webrtc.DataChannelMessage) { ack <- string(m.Data) })
+	dc.SendText(`{"i":0,"probe":44,"b":[1,0,0,0,0,0,0,0.5],"a":[0.25,-1,0,0]}`)
 	select {
 	case st := <-pad.states:
 		if st.Buttons[0] != 1 || st.Buttons[7] != 0.5 || st.Axes[0] != 0.25 || st.Axes[1] != -1 {
@@ -501,6 +503,14 @@ func TestViewerDevices(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("gamepad state not delivered")
+	}
+	select {
+	case got := <-ack:
+		if got != `{"padAck":44}` {
+			t.Errorf("unexpected gamepad ack %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("applied gamepad update not acknowledged")
 	}
 	select {
 	case <-buttonsOpen:

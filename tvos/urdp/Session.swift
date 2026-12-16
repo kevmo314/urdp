@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import QuartzCore
 import LiveKitWebRTC
 
 /// Events a Session reports to its owner, always on the main queue.
@@ -73,9 +74,9 @@ final class Session: NSObject {
         reliable.isOrdered = true
         buttons = pc.dataChannel(forLabel: "gamepad-buttons", configuration: reliable)
         pads = pc.dataChannel(forLabel: "gamepad", configuration: lossy)
-        if source.kind == .controller {
-            buttons?.delegate = self
-        } else {
+        buttons?.delegate = self
+        pads?.delegate = self
+        if source.kind != .controller {
             let recv = LKRTCRtpTransceiverInit()
             recv.direction = .recvOnly
             pc.addTransceiver(of: .video, init: recv)
@@ -131,6 +132,7 @@ final class Session: NSObject {
     }
 
     func close() {
+        pads?.delegate = nil
         buttons?.delegate = nil
         input?.delegate = nil
         move?.delegate = nil
@@ -147,14 +149,22 @@ final class Session: NSObject {
         channel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
     }
 
-    func gamepad(_ index: Int, _ state: PadSender.State?, at now: Double) {
+    var padTiming = PadTiming()
+
+    func gamepad(_ index: Int, _ state: PadSender.State?, at now: Double, event: Double? = nil) {
         guard let pads, let buttons, pads.readyState == .open, buttons.readyState == .open else { return }
         let congested = pads.bufferedAmount >= 256
-        senders[index].update(state, now: now, congested: congested) { data, transition in
+        let changed = senders[index].previous != state
+        let probe = changed && event != nil ? padTiming.candidate(at: now) : nil
+        var submitted = false
+        senders[index].update(state, now: now, congested: congested, probe: probe) { data, transition in
             let packet = LKRTCDataBuffer(data: data, isBinary: false)
             if transition && !buttons.sendData(packet) { return false }
-            if !congested { return pads.sendData(packet) || transition }
-            return transition
+            submitted = (!congested && pads.sendData(packet)) || transition
+            return submitted
+        }
+        if submitted, changed, let event {
+            padTiming.submitted(event: event, callback: now, end: CACurrentMediaTime(), probe: probe)
         }
     }
 
@@ -247,6 +257,14 @@ extension Session: LKRTCDataChannelDelegate {
     }
 
     func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {
+        if dataChannel === pads || dataChannel === buttons {
+            let received = CACurrentMediaTime()
+            if let msg = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any],
+               let id = msg["padAck"] as? Int {
+                DispatchQueue.main.async { self.padTiming.ack(id, at: received) }
+                return
+            }
+        }
         guard dataChannel === input || (source.kind == .controller && dataChannel === buttons),
               let obj = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
         DispatchQueue.main.async { self.delegate?.session(self, didReceiveControl: obj) }

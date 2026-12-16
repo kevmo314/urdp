@@ -73,3 +73,17 @@ func TestGamepadDelayedReliableDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestPadProbe(t *testing.T) {
+	pad := &fakePad{states: make(chan vdev.GamepadState, 4)}
+	g := &gamepads{open: func() (vdev.Gamepad, error) { return pad, nil }}
+	defer g.close()
+	press := []byte(`{"i":0,"seq":1,"edge":1,"probe":12345678901,"b":[1]}`)
+	if g.handle(press) != 12345678901 || len(pad.states) != 1 {
+		t.Fatal("missing applied probe")
+	}
+	if g.handle(press) != 0 || g.handle([]byte(`{"i":0,"seq":3,"edge":3,"probe":2}`)) != 0 ||
+		g.handle([]byte(`{"i":0,"seq":2,"edge":2,"gone":true,"probe":3}`)) != 0 {
+		t.Fatal("acknowledged duplicate, skipped edge or unplug")
+	}
+}
