@@ -13,14 +13,14 @@ static const int pad_keys[] = {
 	BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR,
 };
 
-static int pad_abs(int fd, int code, int min, int max, int fuzz, int flat) {
+static int pad_abs(int fd, int code, int min, int max) {
+	// The client already supplies normalized axes. Leave fuzz and flat
+	// at zero so even single-step stick movements reach the game.
 	struct uinput_abs_setup a;
 	memset(&a, 0, sizeof a);
 	a.code = code;
 	a.absinfo.minimum = min;
 	a.absinfo.maximum = max;
-	a.absinfo.fuzz = fuzz;
-	a.absinfo.flat = flat;
 	if (ioctl(fd, UI_SET_ABSBIT, code) < 0) return -1;
 	return ioctl(fd, UI_ABS_SETUP, &a);
 }
@@ -39,14 +39,14 @@ static int pad_open(int feedback) {
 	if (ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0 || ioctl(fd, UI_SET_EVBIT, EV_ABS) < 0) goto fail;
 	for (unsigned i = 0; i < sizeof pad_keys / sizeof pad_keys[0]; i++)
 		if (ioctl(fd, UI_SET_KEYBIT, pad_keys[i]) < 0) goto fail;
-	if (pad_abs(fd, ABS_X, -32768, 32767, 16, 128) < 0 ||
-	    pad_abs(fd, ABS_Y, -32768, 32767, 16, 128) < 0 ||
-	    pad_abs(fd, ABS_RX, -32768, 32767, 16, 128) < 0 ||
-	    pad_abs(fd, ABS_RY, -32768, 32767, 16, 128) < 0 ||
-	    pad_abs(fd, ABS_Z, 0, 255, 0, 0) < 0 ||
-	    pad_abs(fd, ABS_RZ, 0, 255, 0, 0) < 0 ||
-	    pad_abs(fd, ABS_HAT0X, -1, 1, 0, 0) < 0 ||
-	    pad_abs(fd, ABS_HAT0Y, -1, 1, 0, 0) < 0)
+	if (pad_abs(fd, ABS_X, -32768, 32767) < 0 ||
+	    pad_abs(fd, ABS_Y, -32768, 32767) < 0 ||
+	    pad_abs(fd, ABS_RX, -32768, 32767) < 0 ||
+	    pad_abs(fd, ABS_RY, -32768, 32767) < 0 ||
+	    pad_abs(fd, ABS_Z, 0, 255) < 0 ||
+	    pad_abs(fd, ABS_RZ, 0, 255) < 0 ||
+	    pad_abs(fd, ABS_HAT0X, -1, 1) < 0 ||
+	    pad_abs(fd, ABS_HAT0Y, -1, 1) < 0)
 		goto fail;
 	if (feedback) {
 		s.ff_effects_max = 16;

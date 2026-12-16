@@ -137,6 +137,18 @@ func TestGamepad(t *testing.T) {
 	key := func(code uint16) [2]uint16 { return [2]uint16{evKey, code} }
 	abs := func(code uint16) [2]uint16 { return [2]uint16{evAbs, code} }
 
+	// Exercise the actual kernel filter near the center of each axis.
+	for _, step := range []int32{1, -1, 0} {
+		v := float64(step) / 32768
+		if err := gp.Update(GamepadState{Axes: [4]float64{v, v, v, v}}); err != nil {
+			t.Fatal(err)
+		}
+		want := map[[2]uint16]int32{abs(absX): step, abs(absY): step, abs(absRX): step, abs(absRY): step}
+		if got := r.read(time.Second); !equalEvents(got, want) {
+			t.Fatalf("single-step stick movement %v, want %v", got, want)
+		}
+	}
+
 	var s GamepadState
 	s.Buttons[0] = 1  // A
 	s.Buttons[5] = 1  // RB
