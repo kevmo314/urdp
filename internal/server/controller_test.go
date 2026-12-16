@@ -50,7 +50,7 @@ func (f *companionInjector) Wheel(x, y int) error {
 }
 
 func TestControllerOnly(t *testing.T) {
-	pad := &fakePad{states: make(chan vdev.GamepadState, 4)}
+	pad := &rumblePad{&fakePad{states: make(chan vdev.GamepadState, 4)}, make(chan vdev.Rumble, 2)}
 	inj := &companionInjector{&fakeInjector{}, make(chan string, 12)}
 	s, ts := newTestServer(t, inj.fakeInjector, func(c *Config) {
 		c.NewInjector = func() (input.Injector, error) { return inj, nil }
@@ -76,6 +76,13 @@ func TestControllerOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	feedback := make(chan map[string]any, 2)
+	buttons.OnMessage(func(m webrtc.DataChannelMessage) {
+		var msg map[string]any
+		if json.Unmarshal(m.Data, &msg) == nil {
+			feedback <- msg
+		}
+	})
 	messages := make(chan map[string]any, 16)
 	control.OnMessage(func(m webrtc.DataChannelMessage) {
 		var msg map[string]any
@@ -143,6 +150,8 @@ func TestControllerOnly(t *testing.T) {
 			t.Fatal("gamepad input missing")
 		}
 	}
+	pad.feedback <- vdev.Rumble{Strong: 123, Weak: 456}
+	expectCursor(t, feedback, `{"t":"rumble","i":0,"strong":123,"weak":456}`)
 	expectCursor(t, messages, `{"t":"targets","ids":[]}`)
 	send := func(msg string) {
 		t.Helper()

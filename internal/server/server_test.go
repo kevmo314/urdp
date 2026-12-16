@@ -420,7 +420,7 @@ func (p *fakePad) Close() error                     { close(p.states); return ni
 
 func TestViewerDevices(t *testing.T) {
 	mic := &fakeMic{samples: make(chan int, 1)}
-	pad := &fakePad{states: make(chan vdev.GamepadState, 4)}
+	pad := &rumblePad{&fakePad{states: make(chan vdev.GamepadState, 4)}, make(chan vdev.Rumble, 2)}
 	_, ts := newTestServer(t, &fakeInjector{}, func(c *Config) {
 		c.OpenMicrophone = func() (vdev.Microphone, error) { return mic, nil }
 		c.OpenGamepad = func() (vdev.Gamepad, error) { return pad, nil }
@@ -437,6 +437,23 @@ func TestViewerDevices(t *testing.T) {
 	if _, err := pc.AddTrack(micTrack); err != nil {
 		t.Fatal(err)
 	}
+	control, err := pc.CreateDataChannel("input", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	motors := make(chan vdev.Rumble, 2)
+	control.OnMessage(func(msg webrtc.DataChannelMessage) {
+		var m struct {
+			T            string
+			I            int
+			Strong, Weak uint16
+		}
+		if json.Unmarshal(msg.Data, &m) == nil && m.T == "rumble" && m.I == 2 {
+			motors <- vdev.Rumble{Strong: m.Strong, Weak: m.Weak}
+		}
+	})
+	ready := make(chan struct{})
+	control.OnOpen(func() { close(ready) })
 	dc, _ := pc.CreateDataChannel("gamepad", nil)
 	buttons, err := pc.CreateDataChannel("gamepad-buttons", nil)
 	if err != nil {
@@ -495,7 +512,7 @@ func TestViewerDevices(t *testing.T) {
 	}
 	ack := make(chan string, 1)
 	dc.OnMessage(func(m webrtc.DataChannelMessage) { ack <- string(m.Data) })
-	dc.SendText(`{"i":0,"probe":44,"b":[1,0,0,0,0,0,0,0.5],"a":[0.25,-1,0,0]}`)
+	dc.SendText(`{"i":2,"probe":44,"b":[1,0,0,0,0,0,0,0.5],"a":[0.25,-1,0,0]}`)
 	select {
 	case st := <-pad.states:
 		if st.Buttons[0] != 1 || st.Buttons[7] != 0.5 || st.Axes[0] != 0.25 || st.Axes[1] != -1 {
@@ -517,7 +534,23 @@ func TestViewerDevices(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("reliable gamepad channel did not open")
 	}
-	buttons.SendText(`{"i":0,"seq":1,"edge":1,"gone":true}`)
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("control channel did not open")
+	}
+	for _, want := range []vdev.Rumble{{Strong: 512, Weak: 65535}, {}} {
+		pad.feedback <- want
+		select {
+		case got := <-motors:
+			if got != want {
+				t.Fatalf("rumble %v, want %v", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing rumble")
+		}
+	}
+	buttons.SendText(`{"i":2,"seq":1,"edge":1,"gone":true}`)
 	select {
 	case _, ok := <-pad.states:
 		if ok {

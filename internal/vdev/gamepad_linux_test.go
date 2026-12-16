@@ -191,3 +191,25 @@ func equalEvents(a, b map[[2]uint16]int32) bool {
 	}
 	return true
 }
+
+func TestRumbleMixer(t *testing.T) {
+	start := time.Now()
+	m := rumbleMixer{gain: 65535}
+	m.effects[0] = rumbleEffect{Rumble{50000, 100}, 10 * time.Millisecond, 20 * time.Millisecond, start, 2}
+	m.effects[1] = rumbleEffect{Rumble{30000, 500}, 0, 0, start, 1}
+	for _, c := range []struct {
+		ms   int
+		want Rumble
+	}{
+		{0, Rumble{30000, 500}}, {10, Rumble{65535, 600}}, {30, Rumble{30000, 500}},
+		{40, Rumble{65535, 600}}, {60, Rumble{30000, 500}},
+	} {
+		if got, _ := m.sample(start.Add(time.Duration(c.ms) * time.Millisecond)); got != c.want {
+			t.Fatalf("at %dms got %v want %v", c.ms, got, c.want)
+		}
+	}
+	m.gain = 32768
+	if got, _ := m.sample(start.Add(time.Second)); got != (Rumble{15000, 250}) {
+		t.Fatal(got)
+	}
+}

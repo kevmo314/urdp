@@ -52,6 +52,16 @@ type Gamepad interface {
 	Close() error
 }
 
+// Rumble holds the two motor magnitudes, each from 0 to 65535.
+type Rumble struct{ Strong, Weak uint16 }
+
+// FeedbackGamepad supplies motor updates until Close. A nil channel means
+// the host device only supports input.
+type FeedbackGamepad interface {
+	Gamepad
+	Rumble() <-chan Rumble
+}
+
 // OpenMicrophone creates the virtual microphone.
 func OpenMicrophone() (Microphone, error) { return openMicrophone() }
 

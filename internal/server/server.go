@@ -586,7 +586,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	if inj := s.injector(); inj != nil {
 		sess.disp = &input.Dispatcher{Inj: inj, Bounds: p.src.Bounds, WindowID: p.src.WindowID()}
 	}
-	sess.pads = &gamepads{open: s.cfg.OpenGamepad, notify: sess.notify}
+	sess.pads = &gamepads{open: s.cfg.OpenGamepad, notify: sess.notify, rumble: sess.rumble}
 	pc.OnDataChannel(sess.onDataChannel)
 	pc.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		switch {

@@ -57,6 +57,7 @@ final class StreamViewController: GCEventViewController {
     private var leftHeld = false
 
     // Gamepads, by the index the host sees.
+    private var padHaptics: [Int: PadHaptics] = [:]
     private var padIndex: [ObjectIdentifier: Int] = [:]
     private var menuChordSince: CFTimeInterval?
 
@@ -325,7 +326,13 @@ final class StreamViewController: GCEventViewController {
         session?.send(session?.input, m)
     }
 
+    private func stopHaptics() {
+        padHaptics.values.forEach { $0.close() }
+        padHaptics.removeAll()
+    }
+
     private func releaseAll(keepPads: Bool = false) {
+        stopHaptics()
         repeatKey = nil
         pendingMove = nil
         scrolling = false
@@ -443,6 +450,7 @@ final class StreamViewController: GCEventViewController {
     private func detach(_ c: GCController) {
         detachHandlers(c)
         if let i = padIndex.removeValue(forKey: ObjectIdentifier(c)) {
+            padHaptics.removeValue(forKey: i)?.close()
             session?.gamepad(i, nil, at: CACurrentMediaTime())
         }
     }
@@ -884,6 +892,7 @@ extension StreamViewController: SessionDelegate {
 
     func session(_ s: Session, didChange state: LKRTCPeerConnectionState) {
         guard s === session, !closed else { return }
+        if state != .connected { stopHaptics() }
         switch state {
         case .connected:
             toast(controllerOnly ? "Gamepad Only · " + api.server.name + "\nPress Back to disconnect" : nil)
@@ -908,6 +917,15 @@ extension StreamViewController: SessionDelegate {
     func session(_ s: Session, didReceiveControl m: [String: Any]) {
         guard s === session else { return }
         switch m["t"] as? String {
+        case "rumble":
+            guard !closed, !suspended, !menuOpen, controllerOnly || options.forwardPads,
+                  s.connectionState == .connected, let levels = PadRumble(m) else { return }
+            let i = levels.index
+            if padHaptics[i] == nil, levels.mixed > 0,
+               let pad = GCController.controllers().first(where: { padIndex[ObjectIdentifier($0)] == i }) {
+                padHaptics[i] = PadHaptics(pad)
+            }
+            padHaptics[i]?.apply(levels)
         case "ended":
             let byHost = (m["reason"] as? String) == "host"
             close(message: byHost ? "The host ended this stream." : "\(source.title) was closed")

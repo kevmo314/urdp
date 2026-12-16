@@ -157,6 +157,8 @@ type gamepadMsg struct {
 // gamepads holds one viewer's virtual controllers, keyed by the browser's
 // gamepad index.
 type gamepads struct {
+	rumble func(int, vdev.Rumble)
+	motors [maxGamepads]<-chan vdev.Rumble
 	open   func() (vdev.Gamepad, error)
 	notify func(dev, msg string)
 
@@ -196,6 +198,7 @@ func (g *gamepads) handle(data []byte) uint64 {
 	pad := g.pads[m.Index]
 	if m.Gone {
 		if pad != nil {
+			g.motors[i] = nil
 			pad.Close()
 			delete(g.pads, m.Index)
 		}
@@ -215,6 +218,12 @@ func (g *gamepads) handle(data []byte) uint64 {
 			return 0
 		}
 		g.pads[m.Index] = pad
+		if p, ok := pad.(vdev.FeedbackGamepad); ok && g.rumble != nil {
+			if ch := p.Rumble(); ch != nil {
+				g.motors[i] = ch
+				go g.forwardRumble(i, ch)
+			}
+		}
 	}
 	var st vdev.GamepadState
 	copy(st.Buttons[:], m.Buttons)
@@ -224,6 +233,25 @@ func (g *gamepads) handle(data []byte) uint64 {
 		return 0
 	}
 	return m.Probe
+}
+
+// A slot can be reused immediately after unplug. Discard any queued
+// feedback from the previous device before it reaches the new one.
+func (g *gamepads) forwardRumble(i int, ch <-chan vdev.Rumble) {
+	for r := range ch {
+		g.mu.Lock()
+		valid := !g.closed && g.motors[i] == ch
+		g.mu.Unlock()
+		if !valid {
+			return
+		}
+		g.rumble(i, r)
+	}
+}
+
+func (s *session) rumble(i int, r vdev.Rumble) {
+	b, _ := json.Marshal(map[string]any{"t": "rumble", "i": i, "strong": r.Strong, "weak": r.Weak})
+	s.send(string(b))
 }
 
 func (g *gamepads) close() {

@@ -87,3 +87,11 @@ timing.ack(probe, at: 10.070)
 let applied = timing.report()!["appliedRttMs"]!
 precondition(applied["n"] == 1 && abs(applied["p50"]! - 56) < 0.001)
 precondition(timing.report() == nil)
+
+let rumble = PadRumble(["i": 2, "strong": 65535, "weak": 32768])!
+precondition(rumble.index == 2 && rumble.strong == 1 && abs(rumble.weak - 0.5) < 0.0001)
+precondition(PadRumble(["i": 0, "strong": 0, "weak": 0])?.mixed == 0)
+precondition(PadRumble(["i": 1, "strong": 0, "weak": 65535])?.mixed == 1)
+precondition(PadRumble(["i": 4, "strong": 0, "weak": 1]) == nil)
+precondition(PadRumble(["i": 0, "strong": -1, "weak": 0]) == nil)
+precondition(PadRumble(["i": 0, "strong": 0, "weak": 65536]) == nil)

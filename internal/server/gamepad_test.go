@@ -87,3 +87,11 @@ func TestPadProbe(t *testing.T) {
 		t.Fatal("acknowledged duplicate, skipped edge or unplug")
 	}
 }
+
+type rumblePad struct {
+	*fakePad
+	feedback chan vdev.Rumble
+}
+
+func (p *rumblePad) Rumble() <-chan vdev.Rumble { return p.feedback }
+func (p *rumblePad) Close() error               { close(p.feedback); return p.fakePad.Close() }

@@ -135,3 +135,19 @@ struct PadTiming {
         }
     }
 }
+
+/// Xbox-style low and high frequency motors, normalized for Core Haptics.
+struct PadRumble {
+    let index: Int
+    let strong, weak: Float
+    var mixed: Float { max(strong, weak) }
+
+    init?(_ message: [String: Any]) {
+        guard let index = message["i"] as? Int, (0..<4).contains(index),
+              let low = message["strong"] as? Int, let high = message["weak"] as? Int,
+              let l = UInt16(exactly: low), let h = UInt16(exactly: high) else { return nil }
+        self.index = index
+        strong = Float(l) / 65535
+        weak = Float(h) / 65535
+    }
+}

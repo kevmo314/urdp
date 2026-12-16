@@ -44,6 +44,10 @@ The host's cursor isn't part of the video, so the app draws it, using the shapes
 
 Button transitions use a reliable channel alongside frequent gamepad snapshots. The viewer reports playback statistics to the server even when the stats overlay is hidden.
 
+### Gamepad rumble
+
+Linux hosts with read and write access to `/dev/uinput` send rumble back to the controller that generated the input. This works in both streaming and Gamepad Only sessions. Compatible controllers play separate strong and weak effects on the left and right handles, or a combined effect if only a shared actuator is available. Opening the stream menu, disconnecting or suspending the app stops playback.
+
 ### Gamepad timing
 
 While playing, check the viewer’s `padTiming` in `/api/stats`. Each metric includes a sample count, median, 95th percentile and maximum for the reporting interval.

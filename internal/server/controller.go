@@ -20,7 +20,7 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 		return nil, err
 	}
 	sess := &session{pc: pc}
-	sess.pads = &gamepads{open: s.cfg.OpenGamepad, notify: sess.notify}
+	sess.pads = &gamepads{open: s.cfg.OpenGamepad, notify: sess.notify, rumble: sess.rumble}
 	pointer := &companion{}
 	var once sync.Once
 	cleanup := func() {
@@ -74,7 +74,7 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 			dc.OnClose(func() { go cleanup() })
 			return
 		case "gamepad-buttons":
-			// Use the reliable path for virtual device errors.
+			// Use the reliable path for rumble and virtual device errors.
 			sess.mu.Lock()
 			sess.ctl = dc
 			sess.mu.Unlock()

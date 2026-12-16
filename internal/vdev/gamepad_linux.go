@@ -26,8 +26,8 @@ static int pad_abs(int fd, int code, int min, int max, int fuzz, int flat) {
 }
 
 // Creates an Xbox 360 pad laid out like the xpad driver's.
-static int pad_open(void) {
-	int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+static int pad_open(int feedback) {
+	int fd = open("/dev/uinput", (feedback ? O_RDWR : O_WRONLY) | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) return -errno;
 	struct uinput_setup s;
 	memset(&s, 0, sizeof s);
@@ -48,6 +48,12 @@ static int pad_open(void) {
 	    pad_abs(fd, ABS_HAT0X, -1, 1, 0, 0) < 0 ||
 	    pad_abs(fd, ABS_HAT0Y, -1, 1, 0, 0) < 0)
 		goto fail;
+	if (feedback) {
+		s.ff_effects_max = 16;
+		if (ioctl(fd, UI_SET_EVBIT, EV_FF) < 0 ||
+		    ioctl(fd, UI_SET_FFBIT, FF_RUMBLE) < 0 ||
+		    ioctl(fd, UI_SET_FFBIT, FF_GAIN) < 0) goto fail;
+	}
 	if (ioctl(fd, UI_DEV_SETUP, &s) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) goto fail;
 	return fd;
 fail:;
@@ -71,6 +77,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"sync"
 	"syscall"
@@ -115,14 +122,22 @@ type padValues struct {
 var padAbsCodes = [8]uint16{absX, absY, absRX, absRY, absZ, absRZ, absHat0X, absHat0Y}
 
 type uinputGamepad struct {
-	mu   sync.Mutex
-	fd   int
-	last padValues
-	buf  []byte
+	mu       sync.Mutex
+	fd       int
+	last     padValues
+	buf      []byte
+	feedback chan Rumble
+	stop     chan struct{}
+	done     chan struct{}
 }
 
 func openGamepad() (Gamepad, error) {
-	fd := int(C.pad_open())
+	fd := int(C.pad_open(1))
+	feedback := fd >= 0
+	if !feedback {
+		// Older udev rules may grant write-only access.
+		fd = int(C.pad_open(0))
+	}
 	switch {
 	case fd == -int(syscall.EACCES) || fd == -int(syscall.EPERM):
 		return nil, fmt.Errorf("%w: /dev/uinput is not writable; %s", ErrUnsupported, uinputHelp)
@@ -131,7 +146,15 @@ func openGamepad() (Gamepad, error) {
 	case fd < 0:
 		return nil, fmt.Errorf("uinput: creating gamepad: %w", syscall.Errno(-fd))
 	}
-	return &uinputGamepad{fd: fd}, nil
+	g := &uinputGamepad{fd: fd}
+	if feedback {
+		g.feedback = make(chan Rumble, 8)
+		g.stop, g.done = make(chan struct{}), make(chan struct{})
+		go g.readFeedback()
+	} else {
+		log.Print("gamepad: force feedback unavailable, using input only (check read/write access to /dev/uinput)")
+	}
+	return g, nil
 }
 
 func stickValue(v float64) int32 {
@@ -220,6 +243,10 @@ func (g *uinputGamepad) Close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.fd >= 0 {
+		if g.stop != nil {
+			close(g.stop)
+			<-g.done
+		}
 		C.pad_close(C.int(g.fd))
 		g.fd = -1
 	}
