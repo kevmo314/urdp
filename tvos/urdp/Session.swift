@@ -48,8 +48,12 @@ final class Session: NSObject {
 
     @MainActor func connect() async throws {
         if source.kind != .controller {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            try? AVAudioSession.sharedInstance().setActive(true)
+            let audio = AVAudioSession.sharedInstance()
+            try? audio.setCategory(.playback, mode: .moviePlayback)
+            // Match the stream where the current output route permits it.
+            try? audio.setPreferredSampleRate(48_000)
+            try? audio.setPreferredIOBufferDuration(0.010)
+            try? audio.setActive(true)
         }
 
         let cfg = LKRTCConfiguration()
@@ -161,6 +165,7 @@ final class Session: NSObject {
     struct Stats {
         var fec = 0, rtx = 0, nacks = 0, plis = 0, dropped = 0
         var audioDelay = 0.0, audioEmitted = 0.0, concealed = 0
+        var inserted = 0, removed = 0
         var codec = "", width = 0, height = 0
         var decoderImplementation: String?
         var powerEfficientDecoder: Bool?
@@ -201,6 +206,8 @@ final class Session: NSObject {
             if st.type == "inbound-rtp", v["kind"] as? String == "audio" {
                 s.audioDelay = (v["jitterBufferDelay"] as? NSNumber)?.doubleValue ?? 0
                 s.audioEmitted = (v["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue ?? 0
+                s.inserted = (v["insertedSamplesForDeceleration"] as? NSNumber)?.intValue ?? 0
+                s.removed = (v["removedSamplesForAcceleration"] as? NSNumber)?.intValue ?? 0
                 s.concealed = (v["concealedSamples"] as? NSNumber)?.intValue ?? 0
             }
             if st.type == "candidate-pair", v["nominated"] as? Bool == true, v["state"] as? String == "succeeded",

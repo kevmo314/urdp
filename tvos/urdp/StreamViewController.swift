@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import SwiftUI
 import GameController
@@ -848,12 +849,18 @@ final class StreamViewController: GCEventViewController {
         video["bufferPath"] = videoView.bufferPath
         video["playback"] = options.adaptive ? "adaptive" : "live"
         video["playoutDelayNegotiated"] = peer.playoutDelayNegotiated
-        var report: [String: Any] = ["video": video, "audio": ["jitbuf": audioJB, "concealed": s.concealed],
+        let output = AVAudioSession.sharedInstance()
+        let bufferMS = output.ioBufferDuration * 1000
+        let audio: [String: Any] = ["jitbuf": audioJB, "concealed": s.concealed,
+            "inserted": s.inserted, "removed": s.removed, "outputHz": output.sampleRate, "ioBufferMs": bufferMS]
+        var report: [String: Any] = ["video": video, "audio": audio,
             "ua": "urdp/tvOS", "gamepad": "\(padIndex.count) connected"]
         if s.rtt.isFinite { report["rtt"] = s.rtt }
         if peer.statsChannel?.bufferedAmount == 0 { peer.send(peer.statsChannel, report) }
         statsLabel.text = String(format: " %@ %d×%d %.0ffps %.1fMbps \n rtt %.0fms  jitbuf %.0fms  dec %.1fms  lost %d ",
                                  s.codec, s.width, s.height, fps, mbps, s.rtt, jb, dec, s.lost)
+        statsLabel.text?.append(String(format: "\n Audio %.0fHz  I/O %.1fms  jitbuf %.1fms  concealed %d ",
+                                       output.sampleRate, bufferMS, audioJB, s.concealed))
         let decoder = s.decoderImplementation ?? "unknown"
         let efficient = s.powerEfficientDecoder.map { $0 ? "yes" : "no" } ?? "unknown"
         statsLabel.text?.append("\n Decoder \(decoder)  power efficient \(efficient)  \(videoView.bufferPath) ")
