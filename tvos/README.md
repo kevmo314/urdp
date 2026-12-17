@@ -34,6 +34,8 @@ Controller changes are forwarded on arrival. Display ticks also refresh held sta
 | Bluetooth keyboard | forwarded by physical key position when available |
 | Mouse / keyboard via another device | open `/controller` in its browser, select the TV stream and activate the pad |
 
+While forwarding gamepads, URDP asks tvOS to send Select (View or Options) directly to the game. To use the system capture gesture on that button, open the stream menu with Back on the Siri Remote first. URDP restores the previous gesture setting while the menu is open. A dedicated Share button keeps its usual behavior.
+
 A mouse paired directly to Apple TV may not deliver events to tvOS apps. Input only lets you pair it with another device instead.
 
 The host's cursor isn't part of the video, so the app draws it, using the shapes the host sends.

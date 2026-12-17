@@ -59,6 +59,7 @@ final class StreamViewController: GCEventViewController {
     // Gamepads, by the index the host sees.
     private var padHaptics: [Int: PadHaptics] = [:]
     private var padIndex: [ObjectIdentifier: Int] = [:]
+    private var selectGestures: [ObjectIdentifier: GCControllerElement.SystemGestureState] = [:]
     private var menuChordSince: CFTimeInterval?
 
     // Keyboard auto-repeat (GameController reports only down and up).
@@ -135,12 +136,14 @@ final class StreamViewController: GCEventViewController {
         })
         observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.suspended = true
+            self?.updateSelectGestures()
             self?.releaseAll()
             self?.pendingClipboard = nil
             self?.clipboard = ""
         })
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.suspended = false
+            self?.updateSelectGestures()
         })
         GCController.controllers().forEach(attach)
         if let k = GCKeyboard.coalesced { attach(k) }
@@ -427,12 +430,32 @@ final class StreamViewController: GCEventViewController {
 
     // MARK: devices
 
+    // tvOS can interpret a long Options/View press as a recording request.
+    // Only claim the forwarded button. Leave a dedicated Share button alone.
+    private func updateSelectGestures() {
+        for c in GCController.controllers() where padIndex[ObjectIdentifier(c)] != nil {
+            updateSelectGesture(c)
+        }
+    }
+
+    private func updateSelectGesture(_ c: GCController, detaching: Bool = false) {
+        let id = ObjectIdentifier(c)
+        if !detaching, !closed, !suspended, !menuOpen, controllerOnly || options.forwardPads {
+            guard selectGestures[id] == nil, let button = c.extendedGamepad?.buttonOptions else { return }
+            selectGestures[id] = button.preferredSystemGestureState
+            button.preferredSystemGestureState = .disabled
+        } else if let previous = selectGestures.removeValue(forKey: id) {
+            c.extendedGamepad?.buttonOptions?.preferredSystemGestureState = previous
+        }
+    }
+
     private func attach(_ c: GCController) {
         if let gamepad = c.extendedGamepad {
             if padIndex[ObjectIdentifier(c)] == nil {
                 let used = Set(padIndex.values)
                 if let free = (0..<4).first(where: { !used.contains($0) }) {
                     padIndex[ObjectIdentifier(c)] = free
+                    updateSelectGesture(c)
                     // Read changes on the same queue as tick and the WebRTC senders.
                     // A press and release can both occur between display refreshes.
                     gamepad.valueChangedHandler = { [weak self, weak c] pad, _ in
@@ -456,6 +479,7 @@ final class StreamViewController: GCEventViewController {
     }
 
     private func detachHandlers(_ c: GCController) {
+        updateSelectGesture(c, detaching: true)
         if let pad = c.extendedGamepad {
             pad.valueChangedHandler = nil
             return
@@ -610,6 +634,7 @@ final class StreamViewController: GCEventViewController {
     private func showMenu() {
         guard !closed, !menuOpen, presentedViewController == nil else { return }
         menuOpen = true
+        updateSelectGestures()
         releaseAll(keepPads: true)
         controllerUserInteractionEnabled = true
         let sheet = UIAlertController(title: source.title, message: api.server.name, preferredStyle: .actionSheet)
@@ -631,6 +656,7 @@ final class StreamViewController: GCEventViewController {
 
     private func menuClosed() {
         menuOpen = false
+        updateSelectGestures()
         controllerUserInteractionEnabled = false
         lastTouch = nil
     }
@@ -647,11 +673,10 @@ final class StreamViewController: GCEventViewController {
         let settings = StreamSettings(server: api.server, info: info) { [weak self] selected in
             guard let self else { return }
             self.presentedViewController?.dismiss(animated: true) {
+                let changed = self.options != selected
+                self.options = selected
                 self.menuClosed()
-                if self.options != selected {
-                    self.options = selected
-                    self.reconnect()
-                }
+                if changed { self.reconnect() }
             }
         }
         let host = UIHostingController(rootView: NavigationStack { settings }.onExitCommand { [weak self] in
