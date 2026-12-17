@@ -73,7 +73,7 @@ Debug builds accept `-urdpServer http://host:8000 [-urdpSource display1] [-urdpP
 
 ## Release
 
-The [tvOS TestFlight workflow](../.github/workflows/testflight.yml) runs on pushes to `main` that change the app, tests, build scripts, project or workflow. You can also run it from Actions on `main`. It runs the Swift checks, signs with the dedicated urdp distribution identity and uploads to App Store Connect using the `urdp tvOS TestFlight CI` profile.
+The [tvOS TestFlight workflow](../.github/workflows/testflight.yml) runs on pushes to `main` that change the app, tests, build scripts, project or workflow. You can also run it from Actions on `main`. It runs the Swift checks, signs with the dedicated urdp distribution identity and uploads to App Store Connect using the `urdp tvOS TestFlight CI` profile. It runs on the `xcode-27` runner because App Store Connect requires the tvOS 27 SDK from April 2027 (ITMS-90994); build manual releases with Xcode 27 or later too.
 
 The [testflight environment](https://github.com/kevmo314/urdp/settings/environments) is restricted to `main`. Set the `ASC_API_KEY_ID` environment variable to the App Store Connect team key ID and the `ASC_API_PRIVATE_KEY` secret to its original multiline PEM from the `.p8` file. The key needs profile read and build upload access. Set `ASC_API_ISSUER_ID` to override the team's default issuer if needed. After adding credentials, rerun the workflow on `main`.
 

@@ -21,13 +21,24 @@ concurrency:
 jobs:
   testflight:
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-latest
+    # App Store Connect requires the tvOS 27 SDK (Xcode 27) from April 2027
+    # (ITMS-90994); macos-latest only carries Xcode 26.
+    runs-on: xcode-27
     environment: testflight
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Check tvOS SDK
+        run: |
+          xcodebuild -version
+          sdk=$(xcrun --sdk appletvos --show-sdk-version)
+          echo "tvOS SDK $sdk"
+          if (( ${sdk%%.*} < 27 )); then
+            echo "::error::tvOS SDK $sdk is older than 27; App Store Connect requires the tvOS 27 SDK (ITMS-90994)."
+            exit 1
+          fi
       - name: Install release tools
         run: |
           brew install xcodegen
