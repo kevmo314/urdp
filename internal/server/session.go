@@ -29,6 +29,9 @@ type session struct {
 	p  *pipeline
 	pc *webrtc.PeerConnection
 
+	restartToken string // see viewerAnswer
+	restartMu    sync.Mutex
+
 	mu   sync.Mutex
 	disp *input.Dispatcher
 	ctl  *webrtc.DataChannel
