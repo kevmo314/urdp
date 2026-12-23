@@ -1,5 +1,6 @@
 // Only accept a host reply for a request made by the focused viewer.
-export function setupClipboard(channel, notify, send = m => channel().send(JSON.stringify(m))) {
+// epoch changes when the click that chose where to paste may have been lost.
+export function setupClipboard(channel, notify, send = m => channel().send(JSON.stringify(m)), epoch = () => 0) {
   const apple = /Mac|iPhone|iPad/.test(navigator.platform);
   let sequence = 0, pending, meta;
   function transfer(t, c = '') {
@@ -49,10 +50,11 @@ export function setupClipboard(channel, notify, send = m => channel().send(JSON.
   async function paste() {
     try {
       if (!navigator.clipboard?.readText) throw Error('Paste requires HTTPS');
-      const ch = channel();
+      const ch = channel(), started = epoch();
       const text = await navigator.clipboard.readText();
       if (!text) throw Error('No text to paste');
       if (!document.hasFocus() || ch !== channel()) return;
+      if (started !== epoch()) throw Error('Connection interrupted. Paste again.');
       await transfer('paste', text);
     } catch (err) { notify(err.message); }
   }

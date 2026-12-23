@@ -615,7 +615,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		case webrtc.PeerConnectionStateDisconnected:
 			// The viewer can't lift a key now, and may come back to this
 			// same session.
-			sess.release()
+			sess.stream.restarted()
 			sess.pads.center()
 			s.pauseCompanions(sess, true)
 		}

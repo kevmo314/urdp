@@ -105,7 +105,7 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 			}
 		})
 		dc.OnMessage(func(m webrtc.DataChannelMessage) {
-			var event input.Event
+			var event reliableInput
 			if err := json.Unmarshal(m.Data, &event); err != nil {
 				log.Printf("input: %v", err)
 				return
@@ -137,7 +137,7 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 				s.applyLocked(event)
 			}
 		})
-		dc.OnClose(s.release)
+		dc.OnClose(s.stream.restarted)
 	}
 }
 
@@ -210,13 +210,7 @@ func (s *session) applyLocked(event input.Event) {
 	}
 }
 
-// release lifts any keys or buttons this viewer still holds.
-func (s *session) release() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.releaseLocked()
-}
-
+// releaseLocked lifts any keys or buttons this viewer still holds.
 func (s *session) releaseLocked() {
 	if s.disp != nil {
 		s.disp.Release()
