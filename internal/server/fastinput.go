@@ -3,43 +3,36 @@ package server
 import (
 	"encoding/json"
 	"errors"
-	"math"
+	"sync"
 
 	"github.com/kevmo314/urdp/internal/input"
 )
 
-// fastInputLabel names the unordered, no-retransmit channel that carries keys,
-// buttons and wheel events. A viewer resends every event the host hasn't
-// acknowledged, so a lost packet costs a few milliseconds instead of an SCTP
-// retransmission timeout, and never holds back what follows it.
+// fastInputLabel names the unordered, no-retransmit channel that carries the
+// viewer's input. A viewer resends every event the host hasn't acknowledged,
+// so a lost packet costs a few milliseconds instead of an SCTP retransmission
+// timeout.
 const fastInputLabel = "input-fast"
 
 // fastInputReady is sent on the reliable channel once both are open. Viewers
 // use only the reliable channel until then, which is also how they behave
-// with a host that predates the fast one.
+// with a host that predates the fast one. They answer with "input-start" on
+// the reliable channel, after the last input they sent there.
 const fastInputReady = `{"t":"input-ready"}`
 
 const (
-	maxFastPacket      = 4096 // viewers stay under one datagram
-	maxWaitingReliable = 64
+	maxFastPacket = 4096 // viewers stay under one datagram
+	// maxFastAhead bounds the events held while an earlier one is missing.
+	// Viewers have at most eight packets in flight.
+	maxFastAhead = 1024
+	maxPastes    = 8
+	maxInputStep = 64
 )
 
-// orderedEvent is an input event plus its place among the messages on the
-// other channel. Both are optional: viewers that only use the reliable
-// channel send neither.
-type orderedEvent struct {
-	input.Event
-	// N on a reliable message is its ordinal. On a fast event it's the
-	// reliable message that must be applied first.
-	N uint64 `json:"n"`
-	// F on a reliable message is the fast event that must be applied first.
-	F uint64 `json:"f"`
-}
-
 type fastPacket struct {
-	ID     uint64         `json:"p"` // echoed in the ack, to measure round trips
-	First  uint64         `json:"s"` // sequence number of Events[0], from 1
-	Events []orderedEvent `json:"e"`
+	ID     uint64        `json:"p"` // echoed in the ack, to measure round trips
+	First  uint64        `json:"s"` // sequence number of Events[0], from 1
+	Events []input.Event `json:"e"`
 }
 
 type fastAck struct {
@@ -47,83 +40,129 @@ type fastAck struct {
 	Seq uint64 `json:"ack"`
 }
 
-// inputOrder merges the fast and reliable channels back into the order the
-// viewer sent them in, applying each event exactly once. Callers serialize.
-type inputOrder struct {
-	apply   func(input.Event)
-	release func() // lifts everything held
-
-	seq     uint64 // last fast event applied
-	rel     uint64 // last numbered reliable message applied
-	blocked *fastPacket
-	waiting []orderedEvent
+// inputStream puts a viewer's input back in order. Everything that depends on
+// order is an event in this one sequence, and an event is applied only after
+// all those before it. None are ever skipped: a viewer that can't make
+// progress reconnects, and closing the stream drops what wasn't applied.
+//
+// Pasted text is too big for a packet. It comes on the reliable channel, and
+// the paste event waits for it.
+type inputStream struct {
+	seq     uint64 // last event applied
+	started bool   // earlier input on the reliable channel was applied
+	closed  bool
+	pending map[uint64]input.Event
+	pastes  map[uint32]string
 }
 
-// fast applies the new events in a packet and returns the acknowledgement.
-func (o *inputOrder) fast(data []byte) (fastAck, error) {
+// receive stores a packet's events until step can apply them.
+func (s *inputStream) receive(data []byte) (id uint64, err error) {
 	var p fastPacket
 	if len(data) > maxFastPacket {
-		return fastAck{}, errors.New("fast input packet too large")
+		return 0, errors.New("fast input packet too large")
 	}
 	if err := json.Unmarshal(data, &p); err != nil {
-		return fastAck{}, err
+		return 0, err
 	}
 	if p.First == 0 || len(p.Events) == 0 {
-		return fastAck{}, errors.New("malformed fast input packet")
+		return 0, errors.New("malformed fast input packet")
 	}
-	// Packets start at the oldest unacknowledged event, so a gap means the
-	// viewer gave up on some. A key release may have been among them.
-	if o.seq != math.MaxUint64 && p.First > o.seq+1 {
-		o.release()
-		o.seq = p.First - 1
+	if s.pending == nil {
+		s.pending = make(map[uint64]input.Event)
 	}
-	o.packet(&p)
-	o.drain()
-	return fastAck{ID: p.ID, Seq: o.seq}, nil
-}
-
-func (o *inputOrder) packet(p *fastPacket) {
 	for i, e := range p.Events {
-		seq := p.First + uint64(i)
-		if seq <= o.seq {
-			continue
+		if seq := p.First + uint64(i); !s.closed && seq > s.seq && seq-s.seq <= maxFastAhead {
+			s.pending[seq] = e
 		}
-		if e.N > o.rel {
-			o.blocked = p // retried as soon as the reliable message arrives
-			return
-		}
-		o.seq = seq
-		o.apply(e.Event)
+	}
+	return p.ID, nil
+}
+
+// paste stores the text for a paste event.
+func (s *inputStream) paste(e input.Event) {
+	if s.pastes == nil {
+		s.pastes = make(map[uint32]string)
+	}
+	if !s.closed && len(s.pastes) < maxPastes {
+		s.pastes[e.ID] = e.Code
 	}
 }
 
-// reliable applies a message from the reliable channel once the fast events
-// sent before it have been.
-func (o *inputOrder) reliable(e orderedEvent) {
-	o.waiting = append(o.waiting, e)
-	if len(o.waiting) > maxWaitingReliable {
-		o.waiting[0].F = 0 // don't buffer without bound
+func (s *inputStream) next() (input.Event, bool) {
+	e, ok := s.pending[s.seq+1]
+	if !ok || !s.started {
+		return e, false
 	}
-	o.drain()
+	if e.Type == "paste" {
+		if e.Code, ok = s.pastes[e.ID]; !ok {
+			return e, false
+		}
+		delete(s.pastes, e.ID)
+	}
+	s.seq++
+	delete(s.pending, s.seq)
+	return e, true
 }
 
-func (o *inputOrder) drain() {
-	for len(o.waiting) > 0 && o.waiting[0].F <= o.seq {
-		e := o.waiting[0]
-		o.waiting = o.waiting[1:]
-		o.apply(e.Event)
-		o.rel = max(o.rel, e.N)
-		if p := o.blocked; p != nil {
-			o.blocked = nil
-			o.packet(p)
+// step applies the events that are due, up to a limit, and reports whether
+// to call it again.
+func (s *inputStream) step(apply func(input.Event)) bool {
+	for range maxInputStep {
+		e, ok := s.next()
+		if !ok {
+			return false
+		}
+		apply(e)
+		switch e.Type {
+		case "copy", "paste", "caret", "resize": // these wait on other apps
+			return true
 		}
 	}
+	return true
 }
 
-// closeFast lifts what the fast channel may have left held and stops
-// reliable messages from waiting for events that can't arrive anymore.
-func (o *inputOrder) closeFast() {
-	o.release()
-	o.seq, o.blocked = math.MaxUint64, nil
-	o.drain()
+func (s *inputStream) close() {
+	s.closed, s.pending, s.pastes = true, nil, nil
+}
+
+// pump applies the events that are due. It lets go of mu between slow ones,
+// since cursor updates for all viewers can be waiting on it.
+func (s *inputStream) pump(mu sync.Locker, apply func(input.Event)) {
+	for more := true; more; {
+		mu.Lock()
+		more = s.step(apply)
+		mu.Unlock()
+	}
+}
+
+// handle processes a packet and returns the acknowledgement.
+func (s *inputStream) handle(mu sync.Locker, data []byte, apply func(input.Event)) (string, error) {
+	mu.Lock()
+	id, err := s.receive(data)
+	mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	s.pump(mu, apply)
+	mu.Lock()
+	defer mu.Unlock()
+	b, err := json.Marshal(fastAck{ID: id, Seq: s.seq})
+	return string(b), err
+}
+
+// control handles the reliable channel's part of the stream. It reports
+// whether the message was one.
+func (s *inputStream) control(mu sync.Locker, e input.Event, apply func(input.Event)) bool {
+	if e.Type != "input-start" && e.Type != "paste-text" {
+		return false
+	}
+	mu.Lock()
+	if e.Type == "input-start" {
+		s.started = true
+	} else {
+		s.paste(e)
+	}
+	mu.Unlock()
+	s.pump(mu, apply)
+	return true
 }

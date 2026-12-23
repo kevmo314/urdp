@@ -22,16 +22,14 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 	sess := &session{pc: pc}
 	sess.pads = &gamepads{open: s.cfg.OpenGamepad, notify: sess.notify, rumble: sess.rumble}
 	pointer := &companion{}
-	pointer.order = &inputOrder{
-		apply:   func(e input.Event) { s.applyCompanion(pointer, e) },
-		release: pointer.release,
-	}
+	apply := func(e input.Event) { s.applyCompanion(pointer, e) }
 	var once sync.Once
 	cleanup := func() {
 		once.Do(func() {
 			s.cursorMu.Lock()
 			pointer.release()
 			pointer.closed = true
+			pointer.stream.close()
 			delete(s.companions, pointer)
 			s.cursorMu.Unlock()
 			sess.pads.close()
@@ -66,14 +64,17 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 				pointer.announceFast()
 			})
 			dc.OnMessage(func(m webrtc.DataChannelMessage) {
-				var e orderedEvent
+				var e input.Event
 				if len(m.Data) > 1024 || json.Unmarshal(m.Data, &e) != nil {
+					return
+				}
+				if pointer.stream.control(&s.cursorMu, e, apply) {
 					return
 				}
 				s.cursorMu.Lock()
 				defer s.cursorMu.Unlock()
 				if !pointer.closed && pointer.dc == dc {
-					pointer.order.reliable(e)
+					apply(e)
 				}
 			})
 			dc.OnClose(func() { go cleanup() })
@@ -88,14 +89,9 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 				}
 			})
 			dc.OnMessage(func(m webrtc.DataChannelMessage) {
-				s.cursorMu.Lock()
-				defer s.cursorMu.Unlock()
-				if pointer.closed || pointer.fast != dc {
-					return
-				}
-				if ack, err := pointer.order.fast(m.Data); err == nil {
-					data, _ := json.Marshal(ack)
-					_ = dc.SendText(string(data))
+				// A closed stream applies nothing.
+				if ack, err := pointer.stream.handle(&s.cursorMu, m.Data, apply); err == nil {
+					_ = dc.SendText(ack)
 				}
 			})
 			dc.OnClose(func() { go cleanup() })
@@ -130,8 +126,8 @@ type companion struct {
 	target *pipeline
 	disp   *input.Dispatcher
 
-	fast  *webrtc.DataChannel
-	order *inputOrder
+	fast   *webrtc.DataChannel
+	stream inputStream
 }
 
 func (c *companion) announceFast() {

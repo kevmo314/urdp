@@ -219,11 +219,13 @@ func TestStreamAndInput(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("fast input not offered")
 	}
-	for range 2 {
+	dc.SendText(`{"t":"input-start"}`)
+	for i := range 2 {
 		fast.SendText(`{"p":7,"s":1,"e":[{"t":"kd","c":"KeyC"}]}`)
 		select {
 		case ack := <-acks:
-			if ack != `{"p":7,"ack":1}` {
+			// The first can overtake input-start.
+			if ack != `{"p":7,"ack":1}` && (i > 0 || ack != `{"p":7,"ack":0}`) {
 				t.Errorf("ack %s", ack)
 			}
 		case <-time.After(5 * time.Second):

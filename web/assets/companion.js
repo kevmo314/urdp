@@ -93,8 +93,8 @@ export function setupCompanion() {
     e.preventDefault();
     send({ t: 'ku', c: e.code });
   };
-  // Coalesce motion while the reliable channel is backed up. Buttons carry their position
-  // so a delayed move cannot overtake a click or a release.
+  // Coalesce motion while the reliable channel is backed up. Buttons carry
+  // their position so a delayed move cannot overtake a click or a release.
   function flush() {
     if (!pending || channel?.bufferedAmount >= 256) return;
     pending = false;

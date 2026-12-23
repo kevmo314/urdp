@@ -60,7 +60,10 @@ async function negotiate(pc) {
   padError = undefined;
   ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
   statsChannel = pc.createDataChannel('stats', { ordered: false, maxRetransmits: 0, priority: 'very-low' });
-  const channels = inputChannels(pc);
+  const channels = inputChannels(pc, () => {
+    // Closing the connection also ends the stream. Only recover the live one.
+    setTimeout(() => { if (pc === window.urdpPC && input === channels.input) reconnect(); }, 500);
+  });
   ({ input, sender: inputSender } = channels);
   input.onopen = () => scheduleResize(true);
   move = pc.createDataChannel('move', { ordered: false, maxRetransmits: 0, priority: 'medium' });
@@ -357,7 +360,7 @@ function notify(msg) {
   toast(msg);
   setTimeout(() => { if (statusEl.textContent === msg) toast(''); }, 4000);
 }
-const clipboard = setupClipboard(() => input, notify, m => inputSender.stamp(m));
+const clipboard = setupClipboard(() => input, notify, m => inputSender.send(m));
 const recorder = setupRecorder(video, notify);
 function flushMeta() {
   const c = clipboard.flushMeta();

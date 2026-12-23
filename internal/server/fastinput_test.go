@@ -1,49 +1,48 @@
 package server
 
 import (
-	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/pion/webrtc/v4"
 
 	"github.com/kevmo314/urdp/internal/input"
 )
 
-type orderHarness struct {
-	*inputOrder
+type streamHarness struct {
+	inputStream
+	mu  sync.Mutex
 	log []string
 }
 
-func newOrderHarness() *orderHarness {
-	h := &orderHarness{}
-	h.inputOrder = &inputOrder{
-		apply:   func(e input.Event) { h.log = append(h.log, e.Type+e.Code) },
-		release: func() { h.log = append(h.log, "release") },
-	}
-	return h
-}
+func (h *streamHarness) apply(e input.Event) { h.log = append(h.log, e.Type+e.Code) }
 
-func (h *orderHarness) packet(t *testing.T, msg string) uint64 {
+func (h *streamHarness) packet(t *testing.T, msg string) string {
 	t.Helper()
-	ack, err := h.fast([]byte(msg))
+	ack, err := h.handle(&h.mu, []byte(msg), h.apply)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ack.Seq
+	return ack
 }
 
-func (h *orderHarness) expect(t *testing.T, want ...string) {
+func (h *streamHarness) expect(t *testing.T, want ...string) {
 	t.Helper()
 	if !slices.Equal(h.log, want) {
 		t.Fatalf("applied %q, want %q", h.log, want)
 	}
 }
 
+func (h *streamHarness) reliable(e input.Event) bool { return h.control(&h.mu, e, h.apply) }
+
 func TestFastInputLossReorderDuplicate(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
-	h := newOrderHarness()
+	h := &streamHarness{inputStream: inputStream{started: true}}
 	const events = 500
 	var want []string
 	acked, sent := uint64(0), uint64(0)
@@ -56,11 +55,13 @@ func TestFastInputLossReorderDuplicate(t *testing.T) {
 			sent++
 			want = append(want, fmt.Sprintf("kd%d", sent))
 		}
+		// Any run of unacknowledged events, not only from the oldest.
+		first := acked + 1 + uint64(rng.IntN(int(sent-acked)))
 		var list []string
-		for i := acked + 1; i <= sent; i++ {
+		for i := first; i <= sent; i++ {
 			list = append(list, fmt.Sprintf(`{"t":"kd","c":"%d"}`, i))
 		}
-		flight = append(flight, fmt.Sprintf(`{"p":%d,"s":%d,"e":[%s]}`, step, acked+1, strings.Join(list, ",")))
+		flight = append(flight, fmt.Sprintf(`{"p":%d,"s":%d,"e":[%s]}`, step, first, strings.Join(list, ",")))
 		for len(flight) > 5 {
 			i := rng.IntN(len(flight))
 			msg := flight[i]
@@ -70,64 +71,116 @@ func TestFastInputLossReorderDuplicate(t *testing.T) {
 			if rng.IntN(3) == 0 {
 				continue // lost
 			}
-			if ack := h.packet(t, msg); rng.IntN(3) != 0 {
-				acked = max(acked, ack)
+			if h.packet(t, msg); rng.IntN(3) != 0 {
+				acked = h.seq
 			}
 		}
 	}
 	h.expect(t, want...)
+	if len(h.pending) != 0 {
+		t.Errorf("%d events left over", len(h.pending))
+	}
 }
 
-func TestInputOrderAcrossChannels(t *testing.T) {
-	h := newOrderHarness()
-	rel := func(msg string) {
-		t.Helper()
-		var e orderedEvent
-		if err := json.Unmarshal([]byte(msg), &e); err != nil {
-			t.Fatal(err)
-		}
-		h.reliable(e)
+func TestInputStreamOrder(t *testing.T) {
+	h := &streamHarness{}
+	// Input sent before the viewer switched channels is still on its way.
+	if ack := h.packet(t, `{"p":1,"s":1,"e":[{"t":"ku","c":"A"}]}`); ack != `{"p":1,"ack":0}` {
+		t.Fatal(ack)
 	}
-	// Ctrl down is still in flight when the paste arrives, and the key after
-	// the paste overtakes both.
-	rel(`{"t":"paste","n":1,"f":1}`)
-	rel(`{"t":"caret","f":3}`)
+	if h.reliable(input.Event{Type: "kd"}) {
+		t.Fatal("swallowed an event")
+	}
 	h.expect(t)
-	if ack := h.packet(t, `{"p":2,"s":1,"e":[{"t":"kd","c":"Ctrl"},{"t":"kd","c":"V","n":1},{"t":"ku","c":"V"}]}`); ack != 3 {
-		t.Fatalf("ack %d", ack)
-	}
-	h.expect(t, "kdCtrl", "paste", "kdV", "kuV", "caret")
+	h.reliable(input.Event{Type: "input-start"})
+	h.expect(t, "kuA")
 
-	// The other way around: the fast event waits for the reliable message,
-	// without being acknowledged, then doesn't need another copy.
+	// Text overtakes the click it must follow, which was lost.
 	h.log = nil
-	if ack := h.packet(t, `{"p":3,"s":4,"e":[{"t":"ku","c":"Ctrl"},{"t":"text","c":"x","n":2}]}`); ack != 4 {
-		t.Fatalf("ack %d", ack)
+	h.reliable(input.Event{Type: "paste-text", ID: 1, Code: "secret"})
+	h.packet(t, `{"p":2,"s":3,"e":[{"t":"paste","id":1},{"t":"kd","c":"Tab"}]}`)
+	h.expect(t)
+	h.packet(t, `{"p":3,"s":2,"e":[{"t":"d"},{"t":"paste","id":1}]}`)
+	h.expect(t, "d", "pastesecret", "kdTab")
+
+	// The paste event overtakes its text. What follows waits as well.
+	h.log = nil
+	if ack := h.packet(t, `{"p":4,"s":5,"e":[{"t":"caret"},{"t":"paste","id":2},{"t":"d"}]}`); ack != `{"p":4,"ack":5}` {
+		t.Fatal(ack)
 	}
-	h.expect(t, "kuCtrl")
-	rel(`{"t":"copy","n":2}`)
-	h.expect(t, "kuCtrl", "copy", "textx")
-	// Viewers without the fast channel number nothing.
-	rel(`{"t":"kd","c":"A"}`)
-	h.expect(t, "kuCtrl", "copy", "textx", "kdA")
+	h.expect(t, "caret")
+	h.reliable(input.Event{Type: "paste-text", ID: 2, Code: "x"})
+	h.expect(t, "caret", "pastex", "d")
 }
 
-func TestFastInputGapAndClose(t *testing.T) {
-	h := newOrderHarness()
-	h.packet(t, `{"p":1,"s":1,"e":[{"t":"kd","c":"A"}]}`)
-	// The viewer overflowed and dropped events 2 to 9.
-	if ack := h.packet(t, `{"p":2,"s":10,"e":[{"t":"kd","c":"B"}]}`); ack != 10 {
-		t.Fatalf("ack %d", ack)
-	}
-	h.packet(t, `{"p":1,"s":2,"e":[{"t":"ku","c":"A"}]}`) // a late copy
-	h.expect(t, "kdA", "release", "kdB")
-	h.reliable(orderedEvent{Event: input.Event{Type: "paste"}, F: 11})
-	h.closeFast()
-	h.expect(t, "kdA", "release", "kdB", "release", "paste")
+// A paste must not run if the click that chose its target never arrived.
+func TestInputStreamClose(t *testing.T) {
+	h := &streamHarness{inputStream: inputStream{started: true}}
+	h.reliable(input.Event{Type: "paste-text", ID: 1, Code: "secret"})
+	h.packet(t, `{"p":1,"s":2,"e":[{"t":"paste","id":1}]}`)
+	h.close()
+	h.packet(t, `{"p":2,"s":1,"e":[{"t":"d"},{"t":"paste","id":1}]}`)
+	h.reliable(input.Event{Type: "paste-text", ID: 1, Code: "secret"})
+	h.expect(t)
+}
 
+func TestInputStreamBounds(t *testing.T) {
+	h := &streamHarness{inputStream: inputStream{started: true}}
+	for i := range 50 {
+		h.packet(t, fmt.Sprintf(`{"p":1,"s":%d,"e":[{"t":"kd"},{"t":"kd"}]}`, 2+i*1000))
+		h.reliable(input.Event{Type: "paste-text", ID: uint32(i)})
+	}
+	if len(h.pending) > maxFastAhead || len(h.pastes) > maxPastes {
+		t.Errorf("holding %d events, %d pastes", len(h.pending), len(h.pastes))
+	}
 	for _, bad := range []string{`{`, `{}`, `{"s":0,"e":[{"t":"kd"}]}`, `{"s":1,"e":[]}`, `"` + strings.Repeat("x", maxFastPacket) + `"`} {
-		if _, err := h.fast([]byte(bad)); err == nil {
+		if _, err := h.handle(&h.mu, []byte(bad), h.apply); err == nil {
 			t.Errorf("accepted %.20q", bad)
 		}
+	}
+}
+
+// A packet full of slow requests must not keep cursor updates for other
+// viewers waiting until it's done.
+func TestSlowInputYields(t *testing.T) {
+	h := &streamHarness{inputStream: inputStream{started: true}}
+	const n, each = 40, 20 * time.Millisecond
+	started := make(chan struct{})
+	var once sync.Once
+	applied := 0
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		msg := `{"p":1,"s":1,"e":[` + strings.TrimSuffix(strings.Repeat(`{"t":"copy"},`, n), ",") + `]}`
+		_, _ = h.handle(&h.mu, []byte(msg), func(input.Event) {
+			once.Do(func() { close(started) })
+			time.Sleep(each)
+			applied++
+		})
+	}()
+	<-started
+	h.mu.Lock()
+	if applied > n/2 {
+		t.Errorf("waited for %d of %d requests", applied, n)
+	}
+	h.close() // as when the session ends
+	at := applied
+	h.mu.Unlock()
+	<-done
+	if applied != at {
+		t.Error("applied input after closing")
+	}
+}
+
+func TestAnnounceFastOnce(t *testing.T) {
+	s := &session{}
+	s.announceFast() // neither channel yet
+	if s.announced {
+		t.Error("announced without channels")
+	}
+	s.ctl, s.fast = &webrtc.DataChannel{}, &webrtc.DataChannel{}
+	s.announceFast()
+	if s.announced {
+		t.Error("announced before the channels opened")
 	}
 }

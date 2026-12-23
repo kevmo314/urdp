@@ -191,6 +191,7 @@ func TestControllerOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectCursor(t, messages, fastInputReady)
+	send(`{"t":"input-start"}`)
 	if err := fast.SendText(`{"p":1,"s":1,"e":[{"t":"target","c":""},{"t":"kd","c":"ControlLeft"},{"t":"reset"}]}`); err != nil {
 		t.Fatal(err)
 	}

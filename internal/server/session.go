@@ -15,9 +15,9 @@ import (
 
 // session is one viewer. Input arrives on two data channels: "move"
 // (unordered, no retransmits, so a lost pointer position is simply
-// superseded by the next) and "input" (reliable, for clipboard and control
-// messages). Buttons and keys use "input-fast" (see inputOrder), or "input"
-// with viewers that don't have it.
+// superseded by the next) and "input" (reliable, for replies and pasted
+// text). Other input uses "input-fast" (see inputStream), or "input" with
+// viewers that don't have it.
 type session struct {
 	reportMu sync.Mutex
 	report   json.RawMessage
@@ -36,8 +36,8 @@ type session struct {
 	ctl  *webrtc.DataChannel
 	pads *gamepads
 
-	order *inputOrder // guarded by mu, as is fast
-	fast  *webrtc.DataChannel
+	stream inputStream // guarded by mu, as is fast
+	fast   *webrtc.DataChannel
 	// announced is set once the viewer was told about fast. Both channels'
 	// open callbacks can find both open.
 	announced bool
@@ -97,30 +97,26 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 		return
 	}
 	dc.OnMessage(func(m webrtc.DataChannelMessage) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		var event orderedEvent
+		var event input.Event
 		if err := json.Unmarshal(m.Data, &event); err != nil {
 			log.Printf("input: %v", err)
 			return
 		}
-		if dc == s.ctl {
-			s.orderLocked().reliable(event)
+		control := dc.Label() == "input"
+		if control && s.stream.control(&s.mu, event, s.applyControlLocked) {
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if control {
+			s.applyControlLocked(event)
 		} else {
-			s.applyLocked(event.Event)
+			s.applyLocked(event)
 		}
 	})
 	if dc.Label() != "input" {
 		dc.OnClose(s.release)
 	}
-}
-
-// orderLocked returns the merged input stream of the input channels.
-func (s *session) orderLocked() *inputOrder {
-	if s.order == nil {
-		s.order = &inputOrder{apply: s.applyControlLocked, release: s.releaseLocked}
-	}
-	return s.order
 }
 
 func (s *session) onFastInput(dc *webrtc.DataChannel) {
@@ -132,20 +128,18 @@ func (s *session) onFastInput(dc *webrtc.DataChannel) {
 	s.fast = dc
 	dc.OnOpen(s.announceFast)
 	dc.OnMessage(func(m webrtc.DataChannelMessage) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		ack, err := s.orderLocked().fast(m.Data)
+		ack, err := s.stream.handle(&s.mu, m.Data, s.applyControlLocked)
 		if err != nil {
 			log.Printf("input: %v", err)
 			return
 		}
-		b, _ := json.Marshal(ack)
-		_ = dc.SendText(string(b))
+		_ = dc.SendText(ack)
 	})
 	dc.OnClose(func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.orderLocked().closeFast()
+		s.stream.close()
+		s.releaseLocked()
 	})
 }
 
@@ -163,8 +157,8 @@ func (s *session) announceFast() {
 	}
 }
 
-// applyControlLocked handles a message from the viewer's control channels,
-// including the ones that need a reply.
+// applyControlLocked handles input from the viewer's control channels,
+// including requests that need a reply.
 func (s *session) applyControlLocked(event input.Event) {
 	switch event.Type {
 	case "copy", "paste":

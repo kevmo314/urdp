@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { InputSender } from '../web/assets/input.js';
+import { setupClipboard } from '../web/assets/clipboard.js';
 
-// A fake clock and two channels. Packets sit in fast.sent until taken.
-function setup() {
+function setup({ ready = true } = {}) {
   let now = 1000, timers = [];
   const clock = {
     now: () => now,
@@ -24,22 +24,68 @@ function setup() {
     send(m) { this.sent.push(JSON.parse(m)); },
   });
   const reliable = channel(), fast = channel();
-  const sender = new InputSender(reliable, fast, clock);
-  const ack = (p, ack) => fast.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ p, ack }) }));
-  return { sender, reliable, fast, ack, advance, timers: () => timers.length };
+  const h = { reliable, fast, advance, failed: 0, timers: () => timers.length };
+  h.sender = new InputSender(reliable, fast, () => h.failed++, clock);
+  h.ack = (p, ack) => fast.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ p, ack }) }));
+  if (ready) { h.sender.ready(); reliable.sent = []; }
+  return h;
+}
+
+// A host that receives packets in the order sent, minus those lost.
+function host(h, lost = () => false) {
+  const pending = new Map(), applied = [];
+  let read = 0;
+  return {
+    applied,
+    pump() {
+      for (; read < h.fast.sent.length; read++) {
+        const { p, s, e } = h.fast.sent[read];
+        if (lost()) continue;
+        e.forEach((x, i) => { if (s + i > applied.length) pending.set(s + i, x); });
+        while (pending.has(applied.length + 1)) applied.push(pending.get(applied.length + 1));
+        if (!lost()) h.ack(p, applied.length);
+      }
+    },
+  };
 }
 
 test('an old host gets every event on the reliable channel', () => {
-  const { sender, reliable, fast } = setup();
-  sender.send({ t: 'kd', c: 'KeyA' });
-  sender.send({ t: 'resize', width: 640, height: 480 });
-  assert.deepEqual(reliable.sent, [{ t: 'kd', c: 'KeyA', n: 1 }, { t: 'resize', width: 640, height: 480 }]);
-  assert.deepEqual(fast.sent, []);
+  const h = setup({ ready: false });
+  h.sender.send({ t: 'kd', c: 'KeyA' });
+  h.sender.send({ t: 'paste', id: 1, c: 'x' });
+  h.fast.readyState = 'closed'; // the old controller endpoint refuses it
+  h.fast.dispatchEvent(new Event('close'));
+  h.sender.send({ t: 'ku', c: 'KeyA' });
+  assert.deepEqual(h.reliable.sent, [{ t: 'kd', c: 'KeyA' }, { t: 'paste', id: 1, c: 'x' }, { t: 'ku', c: 'KeyA' }]);
+  assert.deepEqual(h.fast.sent, []);
+  assert.equal(h.failed, 0);
+});
+
+test('the stream starts after input sent reliably, whichever of open and ready is last', () => {
+  const h = setup({ ready: false });
+  h.fast.readyState = 'connecting';
+  h.sender.ready();
+  h.sender.send({ t: 'kd', c: 'KeyA' });
+  h.fast.readyState = 'open';
+  h.fast.dispatchEvent(new Event('open'));
+  h.sender.ready();
+  h.sender.send({ t: 'ku', c: 'KeyA' });
+  assert.deepEqual(h.reliable.sent, [{ t: 'kd', c: 'KeyA' }, { t: 'input-start' }]);
+  assert.deepEqual(h.fast.sent, [{ p: 1, s: 1, e: [{ t: 'ku', c: 'KeyA' }] }]);
+});
+
+test('input before the channels open is not sent and does not hold up later input', () => {
+  const h = setup({ ready: false });
+  h.reliable.readyState = 'connecting';
+  h.sender.send({ t: 'kd', c: 'KeyA' });
+  h.reliable.readyState = 'open';
+  h.sender.ready();
+  h.sender.send({ t: 'kd', c: 'KeyB' });
+  assert.deepEqual(h.fast.sent, [{ p: 1, s: 1, e: [{ t: 'kd', c: 'KeyB' }] }]);
 });
 
 test('events repeat until acknowledged', () => {
   const { sender, fast, ack, advance, timers } = setup();
-  sender.ready();
   sender.send({ t: 'kd', c: 'KeyA' });
   sender.send({ t: 'ku', c: 'KeyA' });
   const events = [{ t: 'kd', c: 'KeyA' }, { t: 'ku', c: 'KeyA' }];
@@ -56,88 +102,97 @@ test('events repeat until acknowledged', () => {
   assert.equal(timers(), 0);
 });
 
-test('resends slow down when nothing is acknowledged or the channel is backed up', () => {
-  const { sender, fast, advance } = setup();
-  sender.ready();
-  sender.send({ t: 'kd', c: 'KeyA' });
-  advance(1000);
-  const n = fast.sent.length;
-  advance(1000);
-  assert.equal(fast.sent.length, n + 10);
-  fast.bufferedAmount = 1e5;
-  advance(1000);
-  assert.equal(fast.sent.length, n + 10);
-  fast.bufferedAmount = 0;
-  advance(100);
-  assert.equal(fast.sent.length, n + 11);
+test('clicks, caret probes, resizes and pastes share one order', () => {
+  const { sender, reliable, fast } = setup();
+  const events = [{ t: 'd', b: 0 }, { t: 'u', b: 0 }, { t: 'caret', c: '1' }, { t: 'resize', width: 640, height: 480 }];
+  for (const e of events) sender.send(e);
+  sender.send({ t: 'paste', id: 7, c: 'text' });
+  sender.send({ t: 'kd', c: 'Tab' });
+  assert.deepEqual(reliable.sent, [{ t: 'paste-text', id: 7, c: 'text' }]);
+  assert.deepEqual(fast.sent.at(-1).e, [...events, { t: 'paste', id: 7 }, { t: 'kd', c: 'Tab' }]);
 });
 
-test('order is kept across channels', () => {
-  const { sender, reliable, fast, ack } = setup();
-  sender.send({ t: 'kd', c: 'KeyA' });
-  sender.ready();
-  sender.send({ t: 'ku', c: 'KeyA' }); // follows reliable message 1
-  assert.deepEqual(fast.sent.at(-1).e, [{ t: 'ku', c: 'KeyA', n: 1 }]);
-  assert.deepEqual(sender.stamp({ t: 'paste', id: 1 }), { t: 'paste', id: 1, n: 2, f: 1 });
-  sender.send({ t: 'd', b: 0 });
-  sender.send({ t: 'u', b: 0 });
-  assert.deepEqual(fast.sent.at(-1).e.slice(1), [{ t: 'd', b: 0, n: 2 }, { t: 'u', b: 0 }]);
-  sender.send({ t: 'caret', c: '1' });
-  assert.deepEqual(reliable.sent.at(-1), { t: 'caret', c: '1', f: 3 });
-  ack(3, 3);
-  assert.deepEqual(sender.stamp({ t: 'copy', id: 2 }), { t: 'copy', id: 2, n: 3 });
+test('a rejected paste sends nothing and later input continues', async t => {
+  const h = setup();
+  const messages = [], buttons = { copy: {}, paste: {} };
+  const globals = {
+    document: { getElementById: id => buttons[id], hasFocus: () => true }, window: {},
+    navigator: { platform: 'Linux', clipboard: { readText: async () => 'x'.repeat(32769) } },
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]);
+  }
+  setupClipboard(() => h.reliable, m => messages.push(m), m => h.sender.send(m));
+  await buttons.paste.onclick();
+  assert.match(messages[0], /too large/);
+  const server = host(h);
+  h.sender.send({ t: 'kd', c: 'KeyA' });
+  server.pump();
+  assert.deepEqual(h.reliable.sent, []);
+  assert.deepEqual(server.applied, [{ t: 'kd', c: 'KeyA' }]);
+});
+
+test('bulk typing is paced, not dropped', () => {
+  for (const loss of [0, 0.2]) {
+    const h = setup();
+    let x = 1; // deterministic loss
+    const server = host(h, () => (x = x * 16807 % 2147483647) / 2147483647 < loss);
+    const want = [];
+    for (let i = 0; i < 5000; i++) want.push({ t: 'text', c: String(i) });
+    for (const e of want) h.sender.send(e);
+    assert(h.fast.sent.every(p => JSON.stringify(p).length < 1200));
+    const events = new Set(h.fast.sent.flatMap(p => p.e.map((_, i) => p.s + i)));
+    assert(events.size < 1024, `${events.size} in flight`);
+    let ms = 0;
+    for (; server.applied.length < want.length && ms < 60000; ms += 5) { server.pump(); h.advance(5); }
+    assert.deepEqual(server.applied, want);
+    assert.equal(h.failed, 0);
+  }
 });
 
 test('wheel events share packets without losing distance', () => {
-  const { sender, fast, advance, ack } = setup();
-  sender.ready();
+  const { sender, fast, advance } = setup();
   for (let i = 0; i < 100; i++) { sender.send({ t: 'w', dx: 1, dy: 2 }); advance(1); }
   advance(50);
-  const { p, s, e } = fast.sent.at(-1);
+  const { s, e } = fast.sent.at(-1);
   assert.equal(s, 1);
   assert(e.length < 15, `${e.length} events`);
   assert.equal(e.reduce((sum, w) => sum + w.dy, 0), 200);
-  ack(p, e.length);
   // A click after unsent motion goes out at once, with the motion first.
   sender.send({ t: 'w', dx: 0, dy: 1 });
   sender.send({ t: 'w', dx: 0, dy: 1 });
   sender.send({ t: 'd', b: 0 });
-  assert.deepEqual(fast.sent.at(-1).e.map(x => x.t).at(-1), 'd');
+  assert.equal(fast.sent.at(-1).e.at(-1).t, 'd');
 });
 
-test('packets are bounded and later events follow once acknowledged', () => {
-  const { sender, fast, ack, advance } = setup();
-  sender.ready();
-  for (let i = 0; i < 100; i++) sender.send({ t: 'kd', c: 'KeyA' });
-  assert(fast.sent.every(p => JSON.stringify(p).length < 1200));
-  let applied = 0;
-  while (applied < 100) {
-    const { p, s, e } = fast.sent.at(-1);
-    assert.equal(s, applied + 1);
-    applied = s + e.length - 1;
-    ack(p, applied);
-    advance(8);
-  }
+test('resends slow down on a dead path, then the stream fails once', () => {
+  const h = setup();
+  h.sender.send({ t: 'kd', c: 'KeyA' });
+  h.advance(1000);
+  const n = h.fast.sent.length;
+  h.advance(1000);
+  assert.equal(h.fast.sent.length, n + 10);
+  h.fast.bufferedAmount = 1e5;
+  h.advance(1000);
+  assert.equal(h.fast.sent.length, n + 10);
+  assert.equal(h.failed, 0);
+  h.advance(12000);
+  assert.equal(h.failed, 1);
+  h.sender.send({ t: 'kd', c: 'KeyB' }); // nothing out of order afterwards
+  h.fast.dispatchEvent(new Event('close'));
+  assert.deepEqual([h.failed, h.reliable.sent.length, h.timers()], [1, 0, 0]);
 });
 
-test('overflow leaves a gap in the sequence instead of an endless backlog', () => {
-  const { sender, fast, advance } = setup();
-  sender.ready();
-  sender.stamp({ t: 'copy' });
-  for (let i = 0; i < 257; i++) sender.send({ t: 'kd', c: 'KeyA' });
-  assert.deepEqual(fast.sent.at(-1), { p: 257, s: 257, e: [{ t: 'kd', c: 'KeyA', n: 1 }] });
-  advance(100);
-  assert.equal(fast.sent.at(-1).s, 257);
-});
-
-test('losing the channel falls back to the reliable one', () => {
-  const { sender, reliable, fast, advance } = setup();
-  sender.ready();
-  sender.send({ t: 'kd', c: 'KeyA' });
-  fast.readyState = 'closed';
-  fast.dispatchEvent(new Event('close'));
-  sender.send({ t: 'kd', c: 'KeyB' });
-  assert.deepEqual(reliable.sent, [{ t: 'kd', c: 'KeyB', n: 1 }]);
-  advance(1000);
-  assert.equal(fast.sent.length, 1);
+test('waking from sleep is not a stall, losing the channel is', () => {
+  const h = setup();
+  h.sender.send({ t: 'kd', c: 'KeyA' });
+  h.advance(5);
+  h.sender.progress -= 3600000;
+  h.advance(200);
+  assert.equal(h.failed, 0);
+  h.ack(1, 1);
+  h.fast.dispatchEvent(new Event('close'));
+  assert.equal(h.failed, 1);
 });

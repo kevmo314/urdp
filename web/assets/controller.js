@@ -56,7 +56,7 @@ async function connect() {
   status.textContent = 'Connecting…';
   const pc = peer = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
   const { buttons, motion } = gamepadChannels(pc);
-  const { input, sender } = inputChannels(pc);
+  const { input, sender } = inputChannels(pc, () => reconnect('Input channel closed.'));
   companion(input, sender);
   input.onclose = () => reconnect('Input channel closed.');
   const pads = new GamepadForwarder();
