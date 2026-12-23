@@ -108,8 +108,8 @@ static void venc_close(venc *e) {
 }
 
 // Encodes the wrapped picture; the output is in e->out / e->out_len.
-static int venc_encode(venc *e, int64_t pts, int force_kf, vpx_enc_frame_flags_t flags) {
-	if (force_kf) flags = VPX_EFLAG_FORCE_KF;
+static int venc_encode(venc *e, int64_t pts, int force_kf) {
+	vpx_enc_frame_flags_t flags = force_kf ? VPX_EFLAG_FORCE_KF : 0;
 	if (vpx_codec_encode(&e->ctx, &e->img, pts, 1, flags, VPX_DL_REALTIME) != VPX_CODEC_OK) return -1;
 	e->out_len = 0;
 	e->key = 0;
@@ -127,19 +127,6 @@ static int venc_encode(venc *e, int64_t pts, int force_kf, vpx_enc_frame_flags_t
 		if (pkt->data.frame.flags & VPX_FRAME_IS_KEY) e->key = 1;
 	}
 	return 0;
-}
-
-// Flags for references limited to the slots in use, storing the result in
-// the slots in update (bit 0 last, 1 golden, 2 altref).
-static vpx_enc_frame_flags_t venc_ref_flags(int use, int update) {
-	vpx_enc_frame_flags_t f = 0;
-	if (!(use & 1)) f |= VP8_EFLAG_NO_REF_LAST;
-	if (!(use & 2)) f |= VP8_EFLAG_NO_REF_GF;
-	if (!(use & 4)) f |= VP8_EFLAG_NO_REF_ARF;
-	if (!(update & 1)) f |= VP8_EFLAG_NO_UPD_LAST;
-	if (!(update & 2)) f |= VP8_EFLAG_NO_UPD_GF;
-	if (!(update & 4)) f |= VP8_EFLAG_NO_UPD_ARF;
-	return f;
 }
 
 static int venc_set_bitrate(venc *e, int kbps) {
@@ -210,19 +197,6 @@ func (e *vpxEncoder) SetBitrate(kbps int) error {
 
 // Encode returns one VP8/VP9 frame, valid until the next call.
 func (e *vpxEncoder) Encode(f *capture.Frame, _ int64, keyframe bool) ([]byte, bool, error) {
-	return e.encode(f, keyframe, 0)
-}
-
-// SupportsReferences: only VP9. Its error-resilient frames depend on nothing
-// but their reference pictures, while VP8 carries more state between frames.
-func (e *vpxEncoder) SupportsReferences() bool { return e.codec == VP9 }
-
-// EncodeReferences implements ReferenceEncoder.
-func (e *vpxEncoder) EncodeReferences(f *capture.Frame, _ int64, keyframe bool, r References) ([]byte, bool, error) {
-	return e.encode(f, keyframe, C.venc_ref_flags(C.int(r.Use), C.int(r.Update)))
-}
-
-func (e *vpxEncoder) encode(f *capture.Frame, keyframe bool, flags C.vpx_enc_frame_flags_t) ([]byte, bool, error) {
 	if f.Width < e.w || f.Height < e.h {
 		return nil, false, errors.New("encoder: frame smaller than encoder")
 	}
@@ -231,7 +205,7 @@ func (e *vpxEncoder) encode(f *capture.Frame, keyframe bool, flags C.vpx_enc_fra
 	if e.frames == 0 || e.frames-e.lastKF >= e.keyint {
 		keyframe = true
 	}
-	if C.venc_encode(e.e, C.int64_t(e.frames), cbool(keyframe), flags) < 0 {
+	if C.venc_encode(e.e, C.int64_t(e.frames), cbool(keyframe)) < 0 {
 		return nil, false, fmt.Errorf("encoder: libvpx encode: %s", C.GoString(C.venc_error(e.e)))
 	}
 	e.frames++

@@ -27,14 +27,10 @@ type deliveryMonitor struct {
 	mu                                 sync.Mutex
 	video                              uint32
 	sample                             deliverySample
-	loss                               lossWindow
 	start, firstArrival, latestArrival time.Time
 	baseSend, baseArrival              time.Time
 	low                                time.Duration
 	packets, lost, bytes               int
-	link                               linkQuality
-	queueAt                            time.Time // when link.queue was reported
-	run                                int       // packets lost in a row so far
 }
 
 func (b *repairBWE) WriteRTCP(pkts []rtcp.Packet, a interceptor.Attributes) error {
@@ -48,13 +44,6 @@ func (d *deliveryMonitor) snapshot() deliverySample {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.sample
-}
-
-// lastLoss is when feedback last showed congestion loss.
-func (d *deliveryMonitor) lastLoss() time.Time {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.loss.seen
 }
 
 // TWCC can skip packets when an entire feedback message is lost. Count
@@ -71,15 +60,6 @@ func coveredByFeedback(seq uint16, pkts []rtcp.Packet) bool {
 func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.loss.observe(report, pkts, d.video)
-	if r := report.RTT; r > 0 {
-		// Feedback is batched, so samples err high: rise slowly.
-		if d.link.rtt == 0 || r < d.link.rtt {
-			d.link.rtt = r
-		}
-		d.link.rtt += (r - d.link.rtt) / 16
-	}
-	d.expireQueue(report.Arrival)
 	for _, p := range report.PacketReports {
 		if !p.IsTWCC || p.SSRC != d.video {
 			continue
@@ -87,7 +67,6 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 		if !p.Arrived {
 			if !d.start.IsZero() && coveredByFeedback(p.TWCCSequenceNumber, pkts) {
 				d.lost++
-				d.countLoss(1)
 			}
 			continue
 		}
@@ -108,8 +87,6 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 			d.baseSend, d.baseArrival = p.Departure, p.Arrival
 			transit = 0
 		}
-		d.link.queue, d.queueAt = transit, report.Arrival
-		d.countLoss(0)
 		if d.packets == 0 || transit < d.low {
 			d.low = transit
 		}
@@ -132,34 +109,6 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 		}
 		d.packets++
 		d.bytes += p.Size
-	}
-}
-
-// countLoss averages loss over a few hundred packets, not over time, so an
-// idle screen doesn't forget what the link is like. Losses while a queue
-// stands are overflow: answering them with repair packets causes more.
-func (d *deliveryMonitor) countLoss(lost float64) {
-	l := &d.link
-	l.measured = true
-	if l.queue > standingQueue {
-		d.run = 0
-		return
-	}
-	l.loss += (lost - l.loss) / 300
-	if lost > 0 {
-		d.run++
-	} else if d.run > 0 {
-		l.burst = max(1, l.burst)
-		l.burst += (float64(d.run) - l.burst) / 8
-		d.run = 0
-	}
-}
-
-// expireQueue forgets a queue that feedback stopped describing, as when the
-// screen goes still: it has drained since.
-func (d *deliveryMonitor) expireQueue(now time.Time) {
-	if now.Sub(d.queueAt) > time.Second {
-		d.link.queue = 0
 	}
 }
 

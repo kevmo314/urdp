@@ -475,9 +475,7 @@ type x11Source struct {
 }
 
 func openX11(win uint64, crop image.Rectangle) (Source, error) {
-	if !xlib.Init() {
-		return nil, errNoDisplay
-	}
+	xlib.Init()
 	g := C.grabber_open(C.ulong(win))
 	if g == nil {
 		return nil, errors.New("x11: cannot open display or MIT-SHM unavailable (is DISPLAY set?)")
@@ -490,8 +488,6 @@ func openX11(win uint64, crop image.Rectangle) (Source, error) {
 	}
 	return s, nil
 }
-
-var errNoDisplay = errors.New("x11: cannot open display (is DISPLAY set?)")
 
 // The root window already spans every monitor.
 func openDesktop() (Source, error)         { return openX11(0, image.Rectangle{}) }
@@ -510,12 +506,10 @@ func openDisplay(i int) (Source, error) {
 }
 
 func listDisplays() ([]Display, error) {
-	if !xlib.Init() {
-		return nil, errNoDisplay
-	}
+	xlib.Init()
 	d := C.XOpenDisplay(nil)
 	if d == nil {
-		return nil, errNoDisplay
+		return nil, errors.New("x11: cannot open display")
 	}
 	defer C.XCloseDisplay(d)
 	var n C.int
@@ -539,12 +533,10 @@ func listDisplays() ([]Display, error) {
 }
 
 func windowIcon(id uint64, size int) (image.Image, error) {
-	if !xlib.Init() {
-		return nil, errNoDisplay
-	}
+	xlib.Init()
 	d := C.XOpenDisplay(nil)
 	if d == nil {
-		return nil, errNoDisplay
+		return nil, errors.New("x11: cannot open display")
 	}
 	defer C.XCloseDisplay(d)
 	var w, h C.int
@@ -721,12 +713,10 @@ func (s *x11Source) Close() error {
 }
 
 func listWindows() ([]Window, error) {
-	if !xlib.Init() {
-		return nil, errNoDisplay
-	}
+	xlib.Init()
 	d := C.list_dpy()
 	if d == nil {
-		return nil, errNoDisplay
+		return nil, errors.New("x11: cannot open display")
 	}
 	defer C.XCloseDisplay(d)
 	var ids *C.Window

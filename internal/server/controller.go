@@ -22,16 +22,12 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 	sess := &session{pc: pc}
 	sess.pads = &gamepads{open: s.cfg.OpenGamepad, notify: sess.notify, rumble: sess.rumble}
 	pointer := &companion{}
-	pointer.stream = &inputStream{
-		mu:      &s.cursorMu,
-		apply:   func(e input.Event) { s.applyCompanion(pointer, e) },
-		release: pointer.release,
-	}
 	var once sync.Once
 	cleanup := func() {
 		once.Do(func() {
-			pointer.stream.end()
 			s.cursorMu.Lock()
+			pointer.release()
+			pointer.closed = true
 			delete(s.companions, pointer)
 			s.cursorMu.Unlock()
 			sess.pads.close()
@@ -51,38 +47,31 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		switch dc.Label() {
 		case "input":
-			// Input can arrive before OnOpen runs, so register now.
-			if !pointer.stream.addReliable(dc) || !s.addCompanion(pointer, dc) {
-				_ = dc.Close()
-				return
-			}
 			dc.OnOpen(func() {
 				s.cursorMu.Lock()
+				defer s.cursorMu.Unlock()
+				if pointer.closed || pointer.dc != nil {
+					return
+				}
+				if s.companions == nil {
+					s.companions = make(map[*companion]bool)
+				}
+				pointer.dc = dc
+				s.companions[pointer] = true
 				s.updateCompanions()
-				s.cursorMu.Unlock()
-				pointer.stream.opened()
 			})
 			dc.OnMessage(func(m webrtc.DataChannelMessage) {
-				var e reliableInput
+				var e input.Event
 				if len(m.Data) > 1024 || json.Unmarshal(m.Data, &e) != nil {
 					return
 				}
-				pointer.stream.onReliable(e)
-			})
-			dc.OnClose(func() { go cleanup() })
-			return
-		case fastInputLabel:
-			if !pointer.stream.addFast(dc) {
-				_ = dc.Close()
-				return
-			}
-			dc.OnOpen(pointer.stream.opened)
-			dc.OnMessage(func(m webrtc.DataChannelMessage) { _ = pointer.stream.onFast(m.Data) })
-			dc.OnClose(func() {
-				if pointer.stream.fastClosed() {
-					go cleanup()
+				s.cursorMu.Lock()
+				defer s.cursorMu.Unlock()
+				if !pointer.closed && pointer.dc == dc {
+					s.applyCompanion(pointer, e)
 				}
 			})
+			dc.OnClose(func() { go cleanup() })
 			return
 		case "gamepad-buttons":
 			// Use the reliable path for rumble and virtual device errors.
@@ -110,24 +99,9 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 // target changes, input and releases with viewer arrival and departure.
 type companion struct {
 	dc     *webrtc.DataChannel
+	closed bool
 	target *pipeline
 	disp   *input.Dispatcher
-	stream *inputStream // locks cursorMu
-}
-
-// addCompanion registers c, unless its session has already been cleaned up.
-func (s *Server) addCompanion(c *companion, dc *webrtc.DataChannel) bool {
-	s.cursorMu.Lock()
-	defer s.cursorMu.Unlock()
-	if c.stream.ended {
-		return false
-	}
-	c.dc = dc
-	if s.companions == nil {
-		s.companions = make(map[*companion]bool)
-	}
-	s.companions[c] = true
-	return true
 }
 
 func (c *companion) release() {
@@ -139,7 +113,7 @@ func (c *companion) release() {
 
 func (c *companion) send(msg any) {
 	data, err := json.Marshal(msg)
-	if err == nil && c.dc != nil {
+	if err == nil {
 		_ = c.dc.SendText(string(data))
 	}
 }

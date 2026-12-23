@@ -1,6 +1,7 @@
 package server
 
 import (
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,22 +22,20 @@ const (
 	// covers. Smaller groups repair sooner within large keyframes; flexfec-03
 	// masks allow up to 110.
 	maxFECGroup = 48
-	// Repair packets per media packet: at most fecMax (see fecLayout), or
-	// fecCongested while the link is overloaded. Any frame may have fecSmall,
-	// up to one for each media packet.
-	fecMax       = 0.50
-	fecSmall     = 8
-	fecCongested = 0.10
+	// Repair overhead adapts to the viewer's reported loss: fecBase with no
+	// loss, rising by fecLossGain per unit of loss, capped at fecMax.
+	fecBase     = 0.10
+	fecLossGain = 2.0
+	fecMax      = 0.50
 )
 
 // Pion binds one writer per media track, but GCC routes packets by SSRC.
 // Register negotiated repair SSRCs on the same writer as the primary.
 type repairBWE struct {
 	cc.BandwidthEstimator
-	delivery *deliveryMonitor
+	delivery deliveryMonitor
 	rtx, fec repairStats
 	router   *feedbackRouter
-	pacer    *videoPacer
 }
 
 type repairStats struct {
@@ -78,15 +77,12 @@ func (b *repairBWE) setApplicationLimited(limited bool) {
 	}
 }
 
-func (b *repairBWE) monitor() *deliveryMonitor { return b.delivery }
-
 func (b *repairBWE) GetStats() map[string]any {
 	stats := b.BandwidthEstimator.GetStats()
 	s := b.delivery.snapshot()
 	if !s.at.IsZero() {
 		stats["mediaDeliveryBps"] = s.bps
 		stats["mediaLoss"] = s.loss
-		stats["linkLoss"] = b.delivery.linkQuality().loss
 		stats["minQueueMs"] = s.queue.Milliseconds()
 	}
 	stats["rtxNegotiated"], stats["rtxPacketsSent"] = b.rtx.negotiated.Load(), b.rtx.sent.Load()
@@ -94,27 +90,25 @@ func (b *repairBWE) GetStats() map[string]any {
 	return stats
 }
 
-// frameFEC generates FlexFEC-03 repair packets (XOR, via pion's
-// encoder) for each viewer's video stream. Unlike pion's stock
+// frameFEC generates FlexFEC-03 repair packets (interleaved XOR, via
+// pion's encoder) for each viewer's video stream. Unlike pion's stock
 // interceptor, which waits for a fixed packet count and so may hold a
 // frame's repair packets until the next frame (indefinitely on an idle
 // screen), groups end at every frame boundary.
-type frameFECFactory struct{ delivery *deliveryMonitor }
+type frameFECFactory struct{}
 
-func (f frameFECFactory) NewInterceptor(string) (interceptor.Interceptor, error) {
-	return &frameFEC{delivery: f.delivery, loss: map[uint32]*lossEstimate{}}, nil
+func (frameFECFactory) NewInterceptor(string) (interceptor.Interceptor, error) {
+	return &frameFEC{loss: map[uint32]*lossEstimate{}}, nil
 }
 
 type frameFEC struct {
 	interceptor.NoOp
-	twcc     twcc.HeaderExtensionInterceptor
-	delivery *deliveryMonitor
-	mu       sync.Mutex
-	loss     map[uint32]*lossEstimate // by media SSRC
+	twcc twcc.HeaderExtensionInterceptor
+	mu   sync.Mutex
+	loss map[uint32]*lossEstimate // by media SSRC
 }
 
-// lossEstimate smooths the fraction lost from RTCP receiver reports, for
-// viewers without transport-cc.
+// lossEstimate smooths the fraction lost from RTCP receiver reports.
 type lossEstimate struct {
 	mu   sync.Mutex
 	loss float64
@@ -130,6 +124,15 @@ func (l *lossEstimate) get() float64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.loss
+}
+
+// fecCount returns how many repair packets protect n media packets at the
+// given loss rate: at least one.
+func fecCount(n int, loss float64) uint32 {
+	rate := min(fecBase+fecLossGain*loss, fecMax)
+	// The epsilon keeps float error (20*0.3 = 6.0000000000000001) from
+	// rounding up a whole extra packet.
+	return uint32(max(1, int(math.Ceil(float64(n)*rate-1e-9))))
 }
 
 func (f *frameFEC) BindRTCPReader(reader interceptor.RTCPReader) interceptor.RTCPReader {
@@ -177,7 +180,7 @@ func (f *frameFEC) BindLocalStream(info *interceptor.StreamInfo, writer intercep
 		nextSeq uint16
 		started bool
 	)
-	protected := interceptor.RTPWriterFunc(func(h *rtp.Header, payload []byte, a interceptor.Attributes) (int, error) {
+	protect := interceptor.RTPWriterFunc(func(h *rtp.Header, payload []byte, a interceptor.Attributes) (int, error) {
 		n, err := writer.Write(h, payload, a)
 		if h.SSRC != media {
 			return n, err
@@ -192,15 +195,12 @@ func (f *frameFEC) BindLocalStream(info *interceptor.StreamInfo, writer intercep
 			}
 			group = group[:0] // a gap: start over
 		}
-		if len(group) > 0 && group[0].Timestamp != h.Timestamp {
-			group = group[:0] // the last frame was abandoned partway
-		}
 		started = true
 		group = append(group, rtp.Packet{Header: h.Clone(), Payload: append([]byte(nil), payload...)})
 		nextSeq = h.SequenceNumber + 1
 		var repair []rtp.Packet
 		if h.Marker || len(group) == maxFECGroup {
-			repair = protect(enc, group, f.delivery, loss.get())
+			repair = enc.EncodeFec(group, fecCount(len(group), loss.get()))
 			group = group[:0]
 		}
 		mu.Unlock()
@@ -211,7 +211,7 @@ func (f *frameFEC) BindLocalStream(info *interceptor.StreamInfo, writer intercep
 		}
 		return n, err
 	})
-	return f.twcc.BindLocalStream(info, protected)
+	return f.twcc.BindLocalStream(info, protect)
 }
 
 func (f *frameFEC) UnbindLocalStream(info *interceptor.StreamInfo) {

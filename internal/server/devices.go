@@ -152,7 +152,6 @@ type gamepadMsg struct {
 	Buttons []float64 `json:"b"`
 	Axes    []float64 `json:"a"`
 	Gone    bool      `json:"gone"`
-	Restart uint32    `json:"restart"` // see gamepads.restarted
 }
 
 // gamepads holds one viewer's virtual controllers, keyed by the browser's
@@ -169,8 +168,6 @@ type gamepads struct {
 	edge   [maxGamepads]uint64
 	closed bool
 	failed bool
-
-	restart uint32 // the viewer's last ICE restart, by attempt number
 }
 
 const maxGamepads = 4
@@ -205,9 +202,6 @@ func (g *gamepads) handle(data []byte) uint64 {
 			pad.Close()
 			delete(g.pads, m.Index)
 		}
-		return 0
-	}
-	if m.Restart < g.restart {
 		return 0
 	}
 	if pad == nil {
@@ -258,29 +252,6 @@ func (g *gamepads) forwardRumble(i int, ch <-chan vdev.Rumble) {
 func (s *session) rumble(i int, r vdev.Rumble) {
 	b, _ := json.Marshal(map[string]any{"t": "rumble", "i": i, "strong": r.Strong, "weak": r.Weak})
 	s.send(string(b))
-}
-
-// center lets go of everything while the viewer is unreachable. Its next
-// update, at most 50ms after it returns, restores what is still held.
-func (g *gamepads) center() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.centerLocked()
-}
-
-// restarted also ignores states the viewer sent before this restart. Viewers
-// that don't number their restarts pass 0.
-func (g *gamepads) restarted(attempt uint32) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.restart = max(g.restart, attempt)
-	g.centerLocked()
-}
-
-func (g *gamepads) centerLocked() {
-	for _, p := range g.pads {
-		_ = p.Update(vdev.GamepadState{})
-	}
 }
 
 func (g *gamepads) close() {

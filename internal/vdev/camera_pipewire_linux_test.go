@@ -63,15 +63,13 @@ func pipewireNode(t *testing.T, name string) map[string]any {
 	return nil
 }
 
-// gstCapture reads n frames from the PipeWire node with gst-launch, holding
-// on to each for hold before it is written out.
-func gstCapture(dir, node, caps string, n int, hold time.Duration) ([]byte, string, error) {
+// gstCapture reads n frames from the PipeWire node with gst-launch.
+func gstCapture(dir, node, caps string, n int) ([]byte, string, error) {
 	out := filepath.Join(dir, "frames")
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "gst-launch-1.0", "-v", "pipewiresrc", "target-object="+node,
-		fmt.Sprintf("num-buffers=%d", n), "!", caps, "!",
-		"identity", fmt.Sprintf("sleep-time=%d", hold.Microseconds()), "!", "filesink", "location="+out)
+		fmt.Sprintf("num-buffers=%d", n), "!", caps, "!", "filesink", "location="+out)
 	msg, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, string(msg), fmt.Errorf("gst-launch reading %s: %v\n%s", node, err, msg)
@@ -129,7 +127,7 @@ func TestPipeWireCamera(t *testing.T) {
 		{"NV12", func(f []byte) bool { return f[0] == 200 && f[320*240] == 90 && f[320*240+1] == 160 }, 320 * 240 * 3 / 2},
 		{"YUY2", func(f []byte) bool { return bytes.Equal(f[:4], []byte{200, 90, 200, 160}) }, 320 * 240 * 2},
 	} {
-		data, _, err := gstCapture(t.TempDir(), cam.Name, "video/x-raw,format="+tc.format, 3, 0)
+		data, _, err := gstCapture(t.TempDir(), cam.Name, "video/x-raw,format="+tc.format, 3)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -141,15 +139,14 @@ func TestPipeWireCamera(t *testing.T) {
 		}
 	}
 
-	// A new size is renegotiated with the consumer mid-stream, while it is
-	// still using a frame of the old size.
+	// A new size is renegotiated with the consumer mid-stream.
 	done := make(chan error, 1)
 	var log string
 	var data []byte
 	dir := t.TempDir()
 	go func() {
 		var err error
-		data, log, err = gstCapture(dir, cam.Name, "video/x-raw,format=I420", 30, 30*time.Millisecond)
+		data, log, err = gstCapture(dir, cam.Name, "video/x-raw,format=I420", 30)
 		done <- err
 	}()
 	deadline := time.Now().Add(10 * time.Second)

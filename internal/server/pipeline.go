@@ -21,7 +21,6 @@ import (
 // every viewer through a shared track.
 type pipeline struct {
 	id    string
-	key   string // in Server.pipelines
 	src   capture.Source
 	codec encoder.Codec
 	track *webrtc.TrackLocalStaticRTP
@@ -37,24 +36,14 @@ type pipeline struct {
 
 	viewersMu sync.Mutex
 	viewers   map[*session]*viewerRate
-
-	// link, if set, carries this pipeline's only viewer instead of track.
-	link *frameLink
 }
-
-// tailProbes are how long after the last frame of a burst to probe for its
-// loss: once promptly, and again in case the first probe was lost too.
-var tailProbes = []time.Duration{20 * time.Millisecond, 100 * time.Millisecond}
 
 // minBitrate is the floor congestion control may push the encoder to.
 const minBitrate = 500_000
 
 type viewerRate struct {
-	bwe  cc.BandwidthEstimator
-	rc   *rateControl
-	path pathCongestion
-
-	budget int // for video, out of rc.cap; 0 before the first
+	bwe cc.BandwidthEstimator
+	rc  *rateControl
 }
 
 func (p *pipeline) addViewer(s *session, bwe cc.BandwidthEstimator) {
@@ -78,7 +67,6 @@ func (p *pipeline) viewerStats() []map[string]any {
 		st := v.bwe.GetStats()
 		st["targetBitrate"] = v.bwe.GetTargetBitrate()
 		st["cap"] = v.rc.cap
-		st["pathCongested"] = v.path.active(time.Now())
 		s.reportMu.Lock()
 		if s.report != nil {
 			st["viewer"] = s.report
@@ -94,67 +82,34 @@ func (p *pipeline) viewerStats() []map[string]any {
 func (p *pipeline) targetKbps(sentBps int) int {
 	p.viewersMu.Lock()
 	defer p.viewersMu.Unlock()
-	limit := p.opts.BitrateKbps * 1000
-	target := limit
+	target := p.opts.BitrateKbps * 1000
 	for _, v := range p.viewers {
 		st := v.bwe.GetStats()
 		loss, _ := st["averageLoss"].(float64)
-		// Video that fills its budget fills the cap: repair takes the rest.
-		sent := sentBps
-		if v.budget > 0 {
-			sent = int(float64(sentBps) * float64(v.rc.cap) / float64(v.budget))
-		}
 		if b, ok := v.bwe.(interface{ setApplicationLimited(bool) }); ok {
-			b.setApplicationLimited(float64(sent) < appLimitedShare*float64(v.rc.cap))
+			b.setApplicationLimited(float64(sentBps) < appLimitedShare*float64(v.rc.cap))
 		}
 		// Only excess loss should prevent recovery on a lossy link.
 		if st["lossReady"] == true {
 			inherent, _ := st["inherentLoss"].(float64)
 			loss = max(0, loss-inherent)
 		}
-		var delivery, sample deliverySample
-		if b, ok := v.bwe.(interface{ monitor() *deliveryMonitor }); ok {
-			delivery = b.monitor().snapshot()
-			v.path.mark(b.monitor().lastLoss())
+		var sample deliverySample
+		if b, ok := v.bwe.(*repairBWE); ok && st["cc"] != "loss-v2" {
+			sample = b.delivery.snapshot()
 		}
-		if st["cc"] != "loss-v2" { // which weighs delivery itself
-			sample = delivery
-		}
-		now, overuse := time.Now(), st["usage"] == "overuse"
-		c := v.rc.withDelivery(now, sample, v.bwe.GetTargetBitrate(), sent, overuse, loss)
-		v.path.observe(delivery, overuse, v.rc.cap < limit*9/10)
-		if b, ok := v.bwe.(*repairBWE); ok {
-			c = b.delivery.budget(c, limit, overuse, v.path.active(now))
-			// An encoder that can't get down to the cap would otherwise fill
-			// the pacer's queue, which congestion control doesn't see.
-			b.setPace(max(v.rc.cap, sentBps))
-		}
-		v.budget = c
-		target = min(target, c)
+		target = min(target, v.rc.withDelivery(time.Now(), sample, v.bwe.GetTargetBitrate(), sentBps, st["usage"] == "overuse", loss))
 	}
 	return target / 1000
-}
-
-// congested reports whether any viewer's path has no room for bursts.
-func (p *pipeline) congested(now time.Time) bool {
-	p.viewersMu.Lock()
-	defer p.viewersMu.Unlock()
-	for _, v := range p.viewers {
-		if v.path.active(now) {
-			return true
-		}
-	}
-	return false
 }
 
 type pipelineStats struct {
 	Width, Height int
 	CaptureMs     float64
-	EncodeMs      float64 // excludes SendMs, even where a sliced encoder overlaps them
+	EncodeMs      float64
 	SendMs        float64
 	Bytes         int
 	BitrateKbps   int
-	BufferMs      int `json:",omitempty"` // rate buffer, of encoders that can resize it
 	// Per second, over the last second: what happened to each capture.
 	Rates frameCounts
 }
@@ -168,11 +123,6 @@ type frameCounts struct {
 }
 
 func newPipeline(id string, c encoder.Codec, src capture.Source, opts encoder.Options) (*pipeline, error) {
-	return newLinkPipeline(id, c, src, opts, nil)
-}
-
-// newLinkPipeline sends to link's viewer alone, if link is set.
-func newLinkPipeline(id string, c encoder.Codec, src capture.Source, opts encoder.Options, link *frameLink) (*pipeline, error) {
 	v := lookupCodec(c)
 	track, err := webrtc.NewTrackLocalStaticRTP(
 		webrtc.RTPCodecCapability{MimeType: v.mime, ClockRate: 90000, SDPFmtpLine: v.fmtp},
@@ -183,7 +133,7 @@ func newLinkPipeline(id string, c encoder.Codec, src capture.Source, opts encode
 	p := &pipeline{
 		id: id, codec: c, src: src, track: track, opts: opts,
 		done: make(chan struct{}), stop: make(chan struct{}),
-		viewers: map[*session]*viewerRate{}, link: link,
+		viewers: map[*session]*viewerRate{},
 	}
 	go p.run()
 	return p, nil
@@ -212,19 +162,6 @@ func (p *pipeline) run() {
 	kbps := p.opts.BitrateKbps
 	lastRate := start
 	var rateError bool
-	var bufferMs, badBufferMs int // the running encoder's, 0 if unknown; a size it refused
-	setBuffer := func(ms int) {
-		b, ok := enc.(encoder.BufferSizer)
-		if !ok || ms == bufferMs || ms == badBufferMs {
-			return
-		}
-		if err := b.SetBufferMs(ms); err != nil {
-			log.Printf("source %s: rate buffer: %v", p.id, err)
-			badBufferMs = ms
-			return
-		}
-		bufferMs, badBufferMs = ms, 0
-	}
 	sentBytes := 0 // since lastRate
 
 	// Packetize here rather than via TrackLocalStaticSample so each frame
@@ -273,10 +210,7 @@ func (p *pipeline) run() {
 		}
 	}
 	var counts, rates frameCounts
-	var lastStamp, lastSent, deadline time.Time // lastStamp includes frames that failed partway
-	var sentAt time.Time                        // when the last frame left; lastSent is its capture time
-	var sentTS uint32
-	probes := len(tailProbes) // sent since sentAt
+	var lastStamp, deadline time.Time
 	countStart := time.Now()
 	tally := func() {
 		if elapsed := time.Since(countStart); elapsed >= time.Second {
@@ -315,10 +249,6 @@ func (p *pipeline) run() {
 			applyCapture()
 			pendingFormat = false
 		}
-		if p.link != nil && !p.link.ready() {
-			timer.Reset(2 * time.Millisecond)
-			continue
-		}
 		captureStart := time.Now()
 		f, changed, err := p.src.Capture(interval)
 		t0 := time.Now()
@@ -335,18 +265,8 @@ func (p *pipeline) run() {
 		}
 		// Nothing new on screen: send nothing rather than re-encode an
 		// identical picture, unless a viewer needs a keyframe.
-		if !changed && (f.Pending || (enc != nil && !p.keyframe.Load() && (p.link == nil || !p.link.recovering()))) {
+		if !changed && (f.Pending || (enc != nil && !p.keyframe.Load())) {
 			counts.Unchanged++
-			// A receiver only notices loss when a later packet arrives, so
-			// follow the last frame with empty packets: if it was lost, it is
-			// requested again instead of staying missing until the next change.
-			if p.link == nil && probes < len(tailProbes) && time.Since(sentAt) >= tailProbes[probes] {
-				probes++
-				for _, pkt := range packetizer.GeneratePadding(1) {
-					pkt.Timestamp, pkt.Header.PaddingSize = sentTS, 1
-					_ = p.track.WriteRTP(pkt)
-				}
-			}
 			timer.Reset(0)
 			continue
 		}
@@ -410,12 +330,6 @@ func (p *pipeline) run() {
 				continue
 			}
 			lastOpenErr = ""
-			bufferMs, badBufferMs = 0, 0
-			if _, ok := enc.(encoder.BufferSizer); ok {
-				bufferMs = encoder.DefaultBufferMs
-			}
-			// Before the first keyframe, the biggest burst of all.
-			setBuffer(bufferSize(p.congested(t1), p.opts.FPS))
 			pendingFormat = true
 			p.keyframe.Store(true)
 		}
@@ -428,9 +342,7 @@ func (p *pipeline) run() {
 			sent := int(float64(sentBytes*8) / elapsed.Seconds())
 			lastRate, sentBytes = t1, 0
 			// Only reconfigure on meaningful changes; it isn't free.
-			k := p.targetKbps(sent)
-			setBuffer(bufferSize(p.congested(t1), p.opts.FPS))
-			if k < kbps*9/10 || k > kbps*11/10 {
+			if k := p.targetKbps(sent); k < kbps*9/10 || k > kbps*11/10 {
 				if err := enc.SetBitrate(k); err == nil {
 					kbps = k
 					rateError = false
@@ -443,12 +355,12 @@ func (p *pipeline) run() {
 
 		// Stamp the frame with when it was on screen when the source says
 		// (the grab can lag that by up to an interval of pacing), kept
-		// increasing by enough that no two frames share an RTP timestamp.
+		// increasing.
 		stamp := t0
 		if !f.Time.IsZero() && f.Time.Before(t0) && t0.Sub(f.Time) < time.Second {
 			stamp = f.Time
 		}
-		if stamp.Sub(lastStamp) < time.Millisecond {
+		if !stamp.After(lastStamp) {
 			stamp = lastStamp.Add(time.Millisecond)
 		}
 		ts := tsBase + uint32(stamp.Sub(start)*90000/time.Second)
@@ -465,9 +377,7 @@ func (p *pipeline) run() {
 			sending += time.Since(started)
 		}
 		pts, key := t0.Sub(start).Milliseconds(), p.keyframe.Swap(false)
-		if p.link != nil {
-			err = p.encodeLink(enc, f, pts, key, stamp, &size, &sending)
-		} else if slices, ok := enc.(interface {
+		if slices, ok := enc.(interface {
 			EncodeSlices(*capture.Frame, int64, bool, func([]byte, bool)) (bool, error)
 		}); ok {
 			_, err = slices.EncodeSlices(f, pts, key, emit)
@@ -481,11 +391,6 @@ func (p *pipeline) run() {
 		if err != nil {
 			log.Printf("source %s: encode: %v", p.id, err)
 			counts.EncodeErrors++
-			if size > 0 {
-				// Part of the frame went out: its timestamp is taken, even if
-				// the retry captures the same picture.
-				lastStamp = stamp
-			}
 			if errors.Is(err, encoder.ErrReopen) {
 				enc.Close()
 				enc = nil
@@ -499,13 +404,12 @@ func (p *pipeline) run() {
 		}
 		counts.Sent++
 		sentBytes += size
-		if !lastSent.IsZero() && counts.Sent > 1 {
-			d := float64(stamp.Sub(lastSent).Microseconds()) / 1000
+		if !lastStamp.IsZero() && counts.Sent > 1 {
+			d := float64(stamp.Sub(lastStamp).Microseconds()) / 1000
 			counts.sum += d
 			counts.sq += d * d
 		}
-		lastStamp, lastSent = stamp, stamp
-		sentAt, sentTS, probes = time.Now(), ts, 0
+		lastStamp = stamp
 
 		ew, eh := enc.Size()
 		p.statsMu.Lock()
@@ -516,39 +420,9 @@ func (p *pipeline) run() {
 			EncodeMs:    float64(encodeTime.Microseconds()) / 1000,
 			Bytes:       size,
 			BitrateKbps: kbps,
-			BufferMs:    bufferMs,
 		}
 		p.statsMu.Unlock()
 	}
-}
-
-// encodeLink encodes one frame for the pipeline's frame link and sends it.
-func (p *pipeline) encodeLink(enc encoder.Encoder, f *capture.Frame, pts int64, key bool, stamp time.Time, size *int, sending *time.Duration) error {
-	re, ok := enc.(encoder.ReferenceEncoder)
-	ok = ok && re.SupportsReferences()
-	refs, key := p.link.plan(ok, key)
-	var data []byte
-	var isKey bool
-	var err error
-	if ok {
-		data, isKey, err = re.EncodeReferences(f, pts, key, refs)
-	} else {
-		data, isKey, err = enc.Encode(f, pts, key)
-	}
-	if err != nil || len(data) == 0 {
-		if key {
-			p.keyframe.Store(true)
-		}
-		return err
-	}
-	started := time.Now()
-	if err := p.link.send(data, isKey, stamp); errors.Is(err, errLinkClosed) {
-		return nil // the viewer left; its session cleans up
-	} else if err != nil {
-		return err
-	}
-	*size, *sending = len(data), time.Since(started)
-	return nil
 }
 
 // acceptsGPU reports whether enc encodes capture.Frame.GPU handles directly.

@@ -5,12 +5,12 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -57,12 +56,6 @@ type Config struct {
 	// NAT1To1IPs advertises these IPs as host candidates, for hosts
 	// behind 1:1 NAT (e.g. WSL2, containers).
 	NAT1To1IPs []string
-	// DSCP marks stream packets with this class on hosts that support it;
-	// 0 leaves them unmarked. See DefaultDSCP.
-	DSCP int
-	// linkChannel tunes the peer connection to carry video in a data
-	// channel.
-	linkChannel bool
 	// USB attaches viewers' WebUSB devices to this host (-usb); nil
 	// disables USB passthrough.
 	USB usbip.Attacher
@@ -169,7 +162,6 @@ func New(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("GET /api/windows", s.handleWindows)
 	s.mux.HandleFunc("GET /api/windows/{id}/icon", s.handleIcon)
 	s.mux.HandleFunc("POST /api/offer", s.handleOffer)
-	s.mux.HandleFunc("POST /api/restart", s.handleRestart)
 	s.mux.HandleFunc("GET /api/stats", s.handleStats)
 	s.mux.HandleFunc("GET /api/streams", s.handleStreams)
 	s.mux.HandleFunc("DELETE /api/streams/{id}", s.handleEndStream)
@@ -272,18 +264,16 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	}
 	ir.Add(videoFeedbackFactory{feedback})
 	router := &feedbackRouter{}
-	pacer := newVideoPacer(maxBps)
-	delivery := &deliveryMonitor{}
-	delivery.link.capBps = maxBps
 	gccFactory, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
 		if useV2 {
 			estimator, err := newLossV2(maxBps)
 			if err != nil {
 				return nil, err
 			}
-			return &repairBWE{BandwidthEstimator: estimator, router: router, delivery: delivery, pacer: pacer}, nil
+			return &repairBWE{BandwidthEstimator: estimator, router: router}, nil
 		}
-		// Not GCC's own pacer, which would also delay retransmissions.
+		// No pacer: smoothing packets out would add queueing delay to
+		// every frame, the opposite of what we want on a LAN.
 		estimator, err := gcc.NewSendSideBWE(
 			gcc.SendSideBWEInitialBitrate(maxBps),
 			gcc.SendSideBWEMinBitrate(minBitrate),
@@ -293,7 +283,7 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 		if err != nil {
 			return nil, err
 		}
-		return &repairBWE{BandwidthEstimator: estimator, router: router, delivery: delivery, pacer: pacer}, nil
+		return &repairBWE{BandwidthEstimator: estimator, router: router}, nil
 	})
 	if err != nil {
 		return nil, nil, err
@@ -310,7 +300,7 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, nil, err
 	}
-	ir.Add(frameFECFactory{delivery})
+	ir.Add(frameFECFactory{})
 
 	// The useful subset of RegisterDefaultInterceptors: retransmissions,
 	// sender/receiver reports, and TWCC feedback for what the viewer sends
@@ -323,11 +313,6 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	}
 	if err := webrtc.ConfigureTWCCSender(m, ir); err != nil {
 		return nil, nil, err
-	}
-	// Without congestion control nothing would keep the pace up with the
-	// encoder, and a data channel carries no RTP video.
-	if !cfg.linkChannel && os.Getenv("URDP_NO_CC") == "" {
-		ir.Add(pacer)
 	}
 	ir.Add(playoutDelayFactory{})
 
@@ -347,15 +332,6 @@ func peerSettings(cfg Config) webrtc.SettingEngine {
 	se.SetICETimeouts(3*time.Second, 6*time.Second, time.Second)
 	if len(cfg.NAT1To1IPs) > 0 {
 		se.SetNAT1To1IPs(cfg.NAT1To1IPs, webrtc.ICECandidateTypeHost)
-	}
-	if canMark {
-		// Without it pion uses its own network, with default sockets.
-		if n, err := newMarkedNet(cfg.DSCP); err == nil {
-			se.SetNet(n)
-		}
-	}
-	if cfg.linkChannel {
-		se.SetSCTPMinCwnd(linkMinCwnd)
 	}
 	return se
 }
@@ -443,17 +419,11 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 
 // acquire returns the running pipeline for source id in codec c, starting
 // one if needed. Viewers of the same source share it when they use the same
-// codec. A frame link has a pipeline to itself, since what it encodes
-// depends on what its one viewer received.
-func (s *Server) acquire(id string, c encoder.Codec, link *frameLink) (*pipeline, error) {
+// codec.
+func (s *Server) acquire(id string, c encoder.Codec) (*pipeline, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := id + "@" + string(c)
-	opts := s.cfg.Encoder
-	if link != nil {
-		key += "#" + rand.Text()
-		opts.KeyintSeconds = 3600 // the link asks when it needs one
-	}
 	if p, ok := s.pipelines[key]; ok {
 		select {
 		case <-p.done:
@@ -468,12 +438,12 @@ func (s *Server) acquire(id string, c encoder.Codec, link *frameLink) (*pipeline
 	if err != nil {
 		return nil, err
 	}
-	p, err := newLinkPipeline(id, c, src, opts, link)
+	p, err := newPipeline(id, c, src, s.cfg.Encoder)
 	if err != nil {
 		src.Close()
 		return nil, err
 	}
-	p.refs, p.key = 1, key
+	p.refs = 1
 	s.pipelines[key] = p
 	return p, nil
 }
@@ -482,8 +452,8 @@ func (s *Server) release(p *pipeline) {
 	s.mu.Lock()
 	p.refs--
 	last := p.refs == 0
-	if last && s.pipelines[p.key] == p {
-		delete(s.pipelines, p.key)
+	if key := p.id + "@" + string(p.codec); last && s.pipelines[key] == p {
+		delete(s.pipelines, key)
 	}
 	s.mu.Unlock()
 	if last {
@@ -522,12 +492,19 @@ func (s *Server) audio() *audioTracks {
 const connectTimeout = 15 * time.Second
 
 func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
+	// Requiring JSON forces a CORS preflight for cross-origin callers,
+	// which we never approve.
+	if ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";"); ct != "application/json" {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
 	var offer webrtc.SessionDescription
-	if !readOffer(w, r, &offer) {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&offer); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	q := r.URL.Query()
-	var answer any
+	var answer *webrtc.SessionDescription
 	var err error
 	if q.Get("mode") == "controller" {
 		sdp, parseErr := offer.Unmarshal()
@@ -537,16 +514,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		}
 		answer, err = s.controller(offer)
 	} else {
-		var decodes []string
-		switch q.Get("transport") {
-		case "":
-		case transportChannel:
-			decodes = strings.Split(q.Get("decodes"), ",")
-		default:
-			http.Error(w, "unknown transport", http.StatusBadRequest)
-			return
-		}
-		answer, err = s.negotiate(strings.Trim(q.Get("source"), "/"), offer, q.Get("codec"), q.Get("cc") == "loss-v2", decodes)
+		answer, err = s.negotiate(strings.Trim(q.Get("source"), "/"), offer, q.Get("codec"), q.Get("cc") == "loss-v2")
 	}
 	if errors.Is(err, capture.ErrNotFound) {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -560,47 +528,23 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 }
 
 // negotiate builds a peer connection for source id and returns the
-// complete answer (non-trickle: candidates are embedded in the SDP). If
-// decodes is set, video goes through a frame link instead of a WebRTC
-// track, in one of the codecs it names.
-func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string, useV2 bool, decodes []string) (*viewerAnswer, error) {
-	cfg := s.cfg
-	var link *frameLink
-	var linkInfo *linkAnswer
-	var c encoder.Codec
-	if decodes == nil {
-		c = s.chooseCodec(offer.SDP, codec)
-	} else {
-		var err error
-		if c, err = s.linkCodec(codec, decodes); err != nil {
-			return nil, err
-		}
-		if link, err = newFrameLink(cfg.Encoder.BitrateKbps * 1000); err != nil {
-			return nil, err
-		}
-		linkInfo = &linkAnswer{Codec: string(c)}
-		cfg.linkChannel = true
-	}
-	p, err := s.acquire(id, c, link)
+// complete answer (non-trickle: candidates are embedded in the SDP).
+func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string, useV2 bool) (*webrtc.SessionDescription, error) {
+	p, err := s.acquire(id, s.chooseCodec(offer.SDP, codec))
 	if err != nil {
 		return nil, fmt.Errorf("open source %q: %w", id, err)
 	}
-	api, bwe, err := newAPI(cfg, useV2)
+	api, bwe, err := newAPI(s.cfg, useV2)
 	if err != nil {
 		s.release(p)
 		return nil, err
 	}
 	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: s.cfg.ICEServers})
 	if err != nil {
-		// Pion doesn't close the interceptors it built.
-		if b, ok := bwe().(*repairBWE); ok && b.pacer.i != nil {
-			_ = b.pacer.i.Close()
-		}
 		s.release(p)
 		return nil, err
 	}
-	sess := &session{p: p, pc: pc, usb: s.cfg.USB, server: s, restartToken: rand.Text()}
-	sess.stream = sess.newInputStream()
+	sess := &session{p: p, pc: pc, usb: s.cfg.USB, server: s}
 	m := s.trackStream(sess)
 	closed := make(chan struct{})
 	var closeOnce sync.Once
@@ -608,26 +552,20 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		closeOnce.Do(func() {
 			close(closed)
 			defer s.untrackStream(m)
-			sess.stream.end() // first: the cursor lock can be held for long
 			s.removeCursorSession(sess)
 			sess.pads.close()
 			p.removeViewer(sess)
-			if link != nil {
-				link.close() // unblocks the pipeline
-			}
 			s.release(p)
 			_ = pc.Close()
 		})
 	}
-	fail := func(err error) (*viewerAnswer, error) { cleanup(); return nil, err }
+	fail := func(err error) (*webrtc.SessionDescription, error) { cleanup(); return nil, err }
 
-	if link == nil {
-		sender, err := pc.AddTrack(p.track)
-		if err != nil {
-			return fail(err)
-		}
-		go readRTCP(sender, p)
+	sender, err := pc.AddTrack(p.track)
+	if err != nil {
+		return fail(err)
 	}
+	go readRTCP(sender, p)
 	if at := s.audio(); at != nil {
 		// RED where the browser offers it: lost audio packets are rebuilt
 		// from the redundancy in the next ones instead of concealed.
@@ -642,24 +580,14 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		go readRTCP(as, nil)
 	}
 
-	if link != nil {
-		p.addViewer(sess, linkEstimator{link.bwe, link})
-	} else if e := bwe(); e != nil && os.Getenv("URDP_NO_CC") == "" {
+	if e := bwe(); e != nil && os.Getenv("URDP_NO_CC") == "" {
 		p.addViewer(sess, e)
 	}
 	if inj := s.injector(); inj != nil {
 		sess.disp = &input.Dispatcher{Inj: inj, Bounds: p.src.Bounds, WindowID: p.src.WindowID()}
 	}
 	sess.pads = &gamepads{open: s.cfg.OpenGamepad, notify: sess.notify, rumble: sess.rumble}
-	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
-		if dc.Label() == videoChannelLabel {
-			if link != nil {
-				link.attachChannel(dc)
-			}
-			return
-		}
-		sess.onDataChannel(dc)
-	})
+	pc.OnDataChannel(sess.onDataChannel)
 	pc.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		switch {
 		case t.Kind() == webrtc.RTPCodecTypeAudio:
@@ -670,30 +598,24 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			go drain(t)
 		}
 	})
-	var connected atomic.Bool
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		log.Printf("peer %p source %q: %s", pc, id, st)
-		switch st {
-		case webrtc.PeerConnectionStateConnected:
-			connected.Store(true)
-		case webrtc.PeerConnectionStateDisconnected:
-			// The viewer can't lift a key now, and may come back to this
-			// same session.
-			sess.stream.restarted()
-			sess.pads.center()
-			s.pathChanged(sess)
+		// Stop directing input to an invisible desktop during ICE recovery.
+		if st == webrtc.PeerConnectionStateDisconnected || st == webrtc.PeerConnectionStateConnected {
+			s.cursorMu.Lock()
+			if paused := st == webrtc.PeerConnectionStateDisconnected; sess.cursorPaused != paused {
+				sess.cursorPaused = paused
+				s.updateCompanions()
+			}
+			s.cursorMu.Unlock()
 		}
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
 			// Only now can this viewer receive anything; an IDR sent
 			// earlier was dropped, and a static screen sends nothing else.
-			// A frame link doesn't start encoding until it's open.
-			if link == nil {
-				p.keyframe.Store(true)
-			}
-			s.pathChanged(sess)
+			p.keyframe.Store(true)
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
-			sess.stream.end()
+			sess.release()
 			sess.closeUSB()
 			cleanup()
 		}
@@ -701,17 +623,9 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	go func() {
 		connectBy := time.NewTimer(connectTimeout)
 		defer connectBy.Stop()
-		var linkDone chan struct{}
-		if link != nil {
-			linkDone = link.done
-		}
 		for {
 			select {
 			case <-closed:
-				return
-			case <-linkDone:
-				// Nothing to watch without video; the viewer reconnects.
-				cleanup()
 				return
 			case <-m.stop:
 				// Older clients already stop reconnecting on an ended message.
@@ -731,8 +645,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 				return
 			case <-connectBy.C:
 				// Don't hold a pipeline open for offers that never connect.
-				// One that has may be between networks; ICE times it out.
-				if !connected.Load() || (link != nil && !link.isConnected()) {
+				if pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
 					cleanup()
 					return
 				}
@@ -744,12 +657,8 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	if err != nil {
 		return fail(err)
 	}
-	return &viewerAnswer{SessionDescription: *answer, Restart: sess.restartToken, Link: linkInfo}, nil
+	return answer, nil
 }
-
-// gatherTimeout leaves a viewer that restarts ICE time to connect before the
-// session ends.
-const gatherTimeout = 3 * time.Second
 
 func answerOffer(pc *webrtc.PeerConnection, offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {
 	if err := pc.SetRemoteDescription(offer); err != nil {
@@ -765,14 +674,10 @@ func answerOffer(pc *webrtc.PeerConnection, offer webrtc.SessionDescription) (*w
 	}
 	select {
 	case <-gathered:
-	case <-time.After(gatherTimeout):
-		// A STUN server isn't answering. The other candidates may do.
+	case <-time.After(5 * time.Second):
+		return nil, errors.New("ICE gathering timed out")
 	}
-	local := pc.LocalDescription()
-	if local == nil || !strings.Contains(local.SDP, "\na=candidate:") {
-		return nil, errors.New("no ICE candidates")
-	}
-	return local, nil
+	return pc.LocalDescription(), nil
 }
 
 // readRTCP drains RTCP (required for interceptors to run) and turns

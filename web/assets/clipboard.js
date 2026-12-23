@@ -1,6 +1,5 @@
 // Only accept a host reply for a request made by the focused viewer.
-// epoch changes when the click that chose where to paste may have been lost.
-export function setupClipboard(channel, notify, send = m => channel().send(JSON.stringify(m)), epoch = () => 0) {
+export function setupClipboard(channel, notify) {
   const apple = /Mac|iPhone|iPad/.test(navigator.platform);
   let sequence = 0, pending, meta;
   function transfer(t, c = '') {
@@ -9,12 +8,12 @@ export function setupClipboard(channel, notify, send = m => channel().send(JSON.
       if (ch?.readyState !== 'open') throw Error('Not connected');
       if (pending) throw Error('Clipboard is busy');
       const id = ++sequence;
-      const msg = { t, id, c };
+      const msg = JSON.stringify({ t, id, c });
       const bytes = new TextEncoder();
-      if (bytes.encode(c).length > 32768 || bytes.encode(JSON.stringify(msg)).length > 64000) {
+      if (bytes.encode(c).length > 32768 || bytes.encode(msg).length > 64000) {
         throw Error('Clipboard text too large (32 KiB maximum)');
       }
-      send(msg);
+      ch.send(msg);
       const timer = setTimeout(() => cancel('Clipboard timed out'), 5000);
       pending = { id, ch, resolve, reject, timer };
     });
@@ -50,11 +49,10 @@ export function setupClipboard(channel, notify, send = m => channel().send(JSON.
   async function paste() {
     try {
       if (!navigator.clipboard?.readText) throw Error('Paste requires HTTPS');
-      const ch = channel(), started = epoch();
+      const ch = channel();
       const text = await navigator.clipboard.readText();
       if (!text) throw Error('No text to paste');
       if (!document.hasFocus() || ch !== channel()) return;
-      if (started !== epoch()) throw Error('Connection interrupted. Paste again.');
       await transfer('paste', text);
     } catch (err) { notify(err.message); }
   }

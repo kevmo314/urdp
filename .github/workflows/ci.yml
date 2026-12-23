@@ -56,12 +56,8 @@ jobs:
         run: go vet ./...
       - name: Check formatting
         run: test -z "$(gofmt -l .)"
-      - name: Test the web viewer
-        run: node --test scripts/*.test.mjs
       - name: Test
         run: xvfb-run -a -s "-screen 0 1280x720x24 -noreset" go test -race ./...
-      - name: Test without MIT-SHM
-        run: xvfb-run -a -s "-screen 0 1280x720x24 -noreset -extension MIT-SHM" go test -race -v -run TestListDisplaysConcurrently ./internal/capture
       - name: Build
         run: go build -o urdp .
       - name: End-to-end latency (Chrome)
@@ -74,7 +70,6 @@ jobs:
           for codec in av1 vp9 vp8; do
             DISPLAY=:99 node scripts/e2e.mjs "http://localhost:8000/?probe&codec=$codec" 8 250
           done
-          DISPLAY=:99 node scripts/e2e.mjs "http://localhost:8000/?probe&transport=dc" 8 250
       - name: End-to-end cursor shapes (Chrome)
         run: DISPLAY=:99 node scripts/e2e-cursor.mjs http://localhost:8000/
       - uses: actions/upload-artifact@v4

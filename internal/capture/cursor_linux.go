@@ -39,9 +39,7 @@ import (
 
 // WatchCursor watches XFixes shape notifications without polling pointer position.
 func WatchCursor(ctx context.Context, fn func(Cursor)) error {
-	if !xlib.Init() {
-		return errors.New("cursor: cannot open X display")
-	}
+	xlib.Init()
 	d := C.XOpenDisplay(nil)
 	if d == nil {
 		return errors.New("cursor: cannot open X display")
