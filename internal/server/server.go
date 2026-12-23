@@ -269,13 +269,15 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	}
 	ir.Add(videoFeedbackFactory{feedback})
 	router := &feedbackRouter{}
+	delivery := &deliveryMonitor{}
+	delivery.link.capBps = maxBps
 	gccFactory, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
 		if useV2 {
 			estimator, err := newLossV2(maxBps)
 			if err != nil {
 				return nil, err
 			}
-			return &repairBWE{BandwidthEstimator: estimator, router: router}, nil
+			return &repairBWE{BandwidthEstimator: estimator, router: router, delivery: delivery}, nil
 		}
 		// No pacer: smoothing packets out would add queueing delay to
 		// every frame, the opposite of what we want on a LAN.
@@ -288,7 +290,7 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 		if err != nil {
 			return nil, err
 		}
-		return &repairBWE{BandwidthEstimator: estimator, router: router}, nil
+		return &repairBWE{BandwidthEstimator: estimator, router: router, delivery: delivery}, nil
 	})
 	if err != nil {
 		return nil, nil, err
@@ -305,7 +307,7 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, nil, err
 	}
-	ir.Add(frameFECFactory{})
+	ir.Add(frameFECFactory{delivery})
 
 	// The useful subset of RegisterDefaultInterceptors: retransmissions,
 	// sender/receiver reports, and TWCC feedback for what the viewer sends

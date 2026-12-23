@@ -32,6 +32,8 @@ type deliveryMonitor struct {
 	baseSend, baseArrival              time.Time
 	low                                time.Duration
 	packets, lost, bytes               int
+	link                               linkQuality
+	run                                int // packets lost in a row so far
 }
 
 func (b *repairBWE) WriteRTCP(pkts []rtcp.Packet, a interceptor.Attributes) error {
@@ -69,6 +71,13 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.loss.observe(report, pkts, d.video)
+	if r := report.RTT; r > 0 {
+		// Feedback is batched, so samples err high: rise slowly.
+		if d.link.rtt == 0 || r < d.link.rtt {
+			d.link.rtt = r
+		}
+		d.link.rtt += (r - d.link.rtt) / 16
+	}
 	for _, p := range report.PacketReports {
 		if !p.IsTWCC || p.SSRC != d.video {
 			continue
@@ -76,6 +85,7 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 		if !p.Arrived {
 			if !d.start.IsZero() && coveredByFeedback(p.TWCCSequenceNumber, pkts) {
 				d.lost++
+				d.countLoss(1)
 			}
 			continue
 		}
@@ -96,6 +106,8 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 			d.baseSend, d.baseArrival = p.Departure, p.Arrival
 			transit = 0
 		}
+		d.link.queue = transit
+		d.countLoss(0)
 		if d.packets == 0 || transit < d.low {
 			d.low = transit
 		}
@@ -118,6 +130,25 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 		}
 		d.packets++
 		d.bytes += p.Size
+	}
+}
+
+// countLoss averages loss over a few hundred packets, not over time, so an
+// idle screen doesn't forget what the link is like. Losses while a queue
+// stands are overflow: answering them with repair packets causes more.
+func (d *deliveryMonitor) countLoss(lost float64) {
+	l := &d.link
+	l.measured = true
+	if l.queue > standingQueue {
+		d.run = 0
+		return
+	}
+	l.loss += (lost - l.loss) / 300
+	if lost > 0 {
+		d.run++
+	} else if d.run > 0 {
+		l.burst += (float64(d.run) - max(1, l.burst)) / 8
+		l.burst, d.run = max(1, l.burst), 0
 	}
 }
 
