@@ -655,6 +655,104 @@ func TestLinkSharedBudget(t *testing.T) {
 	}
 }
 
+// missingReport lists packets missing from frames, one entry each.
+func missingReport(received uint32, entries ...missing) []byte {
+	b := report(received, 0, 0)
+	b[28] = byte(len(entries))
+	for _, m := range entries {
+		b = append(binary.LittleEndian.AppendUint32(b, m.frame), byte(len(m.indexes)))
+		for _, i := range m.indexes {
+			b = binary.LittleEndian.AppendUint16(b, i)
+		}
+	}
+	return b
+}
+
+// Recovering from a frame the viewer has needs no keyframe, so it needn't
+// wait for the keyframe limit, not even on a still screen.
+func TestLinkRecoveryDuringKeyframeLimit(t *testing.T) {
+	for _, canRefer := range []bool{true, false} {
+		l, _ := newFrameLink(20_000_000)
+		now := time.Unix(1_700_000_000, 0)
+		l.now = func() time.Time { return now }
+		l.attach(simConn{send: func([]byte) {}})
+		for range 2 {
+			_, key := l.plan(canRefer, false)
+			if err := l.send(make([]byte, 5000), key, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		now = now.Add(20 * time.Millisecond)
+		if err := l.receive(report(1, 0, 0)); err != nil { // decoded the keyframe
+			t.Fatal(err)
+		}
+		l.needRecovery = true
+		if got := l.recovering(); got != canRefer {
+			t.Errorf("references %v: recovering %v within the limit", canRefer, got)
+		}
+		if _, key := l.plan(canRefer, false); key || l.planned != canRefer {
+			t.Errorf("references %v: keyframe %v, recovery %v", canRefer, key, l.planned)
+		}
+		now = now.Add(time.Second)
+		if !l.recovering() {
+			t.Errorf("references %v: not recovering after the limit", canRefer)
+		}
+	}
+}
+
+// Listing a frame twice mustn't get around the limit on its repairs.
+func TestLinkRepeatedMissingFrame(t *testing.T) {
+	l, _ := newFrameLink(20_000_000)
+	now := time.Unix(1_700_000_000, 0)
+	l.now = func() time.Time { return now }
+	l.attach(simConn{send: func([]byte) {}})
+	sendFrames(t, l, 100_000)
+	now = now.Add(time.Second)
+	var a, b []uint16
+	for i := range uint16(maxFrameRepairs) {
+		a, b = append(a, i), append(b, i+maxFrameRepairs)
+	}
+	if err := l.receive(missingReport(0, missing{1, a}, missing{1, b})); err != nil {
+		t.Fatal(err)
+	}
+	if l.stats.Retransmitted != 0 || !l.needRecovery {
+		t.Errorf("repeated %d packets, recovery %v", l.stats.Retransmitted, l.needRecovery)
+	}
+}
+
+// The keyframe limit outlasts the frame history at high frame rates.
+func TestLinkKeyframeLimitOutlastsHistory(t *testing.T) {
+	l, _ := newFrameLink(20_000_000)
+	now := time.Unix(1_700_000_000, 0)
+	l.now = func() time.Time { return now }
+	l.attach(simConn{send: func([]byte) {}})
+	l.rtt = 400 * time.Millisecond
+	for range frameHistory + 2 {
+		sendFrames(t, l, 100)
+		now = now.Add(time.Second / 240)
+	}
+	if !l.keyframeInFlight(now) {
+		t.Error("the limit ended with the history")
+	}
+}
+
+// After a pause the path may be another one, with a longer round trip.
+func TestLinkMinRTTAfterPause(t *testing.T) {
+	l, _ := newFrameLink(20_000_000)
+	now := time.Unix(1_700_000_000, 0)
+	for range 100 {
+		l.observeRTT(now, 5*time.Millisecond)
+		now = now.Add(100 * time.Millisecond)
+	}
+	if l.observeRTT(now, 300*time.Millisecond); l.pathRTT() != 5*time.Millisecond {
+		t.Error("one slow sample raised it to", l.pathRTT())
+	}
+	now = now.Add(11 * time.Second)
+	if l.observeRTT(now, 300*time.Millisecond); l.pathRTT() != 300*time.Millisecond {
+		t.Error("kept the old path's", l.pathRTT())
+	}
+}
+
 func sendFrames(t *testing.T, l *frameLink, sizes ...int) {
 	t.Helper()
 	for _, n := range sizes {
