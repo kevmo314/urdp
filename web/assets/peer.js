@@ -1,5 +1,7 @@
-export function gatheringComplete(pc) {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+// again: call before setting an ICE restart offer, while the state may still
+// say the previous gathering is complete.
+export function gatheringComplete(pc, again = false) {
+  if (!again && pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve) => {
     // Host candidates arrive almost immediately; don't wait on slow STUN.
     const t = setTimeout(resolve, 1000);
