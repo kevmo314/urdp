@@ -233,7 +233,7 @@ precondition(inputs.ack(["p": out[0].id + 1, "g": 1001, "ack": 1], at: 4002.1) =
 // Malformed acknowledgements change nothing, and generations can't overflow.
 inputs = InputQueue()
 precondition(key(1) == 1 && flush(1).count == 1)
-for bad: [String: Any] in [["p": 1], ["p": 1, "ack": -1], ["p": 1, "ack": 0, "g": Int.max], ["p": 1, "ack": 0, "g": -1], ["p": 1, "ack": 1, "g": "x"]] {
+for bad: [String: Any] in [["p": 1], ["p": 1, "ack": -1], ["p": 1, "ack": 0, "g": Int.max], ["p": 1, "ack": 0, "g": -1], ["p": 1, "ack": 1, "g": "x"], ["p": 2, "ack": 0, "g": 1]] {
     precondition(inputs.ack(bad, at: 1.1) == .nothing)
 }
 precondition(inputs.pending && inputs.generation == 0)

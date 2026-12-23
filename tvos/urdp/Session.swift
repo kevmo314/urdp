@@ -165,9 +165,17 @@ final class Session: NSObject {
     /// paste event waits for it on the host.
     func send(_ channel: LKRTCDataChannel?, _ message: [String: Any]) {
         guard let channel, channel.readyState == .open else { return }
-        if channel === input && !suspensions.isEmpty { return }
-        guard channel === input, inputState != .reliable else {
+        if channel === input {
+            if suspensions.isEmpty { sendInput(message) }
+        } else {
             _ = write(channel, message)
+        }
+    }
+
+    private func sendInput(_ message: [String: Any]) {
+        guard let input, input.readyState == .open else { return }
+        guard inputState != .reliable else {
+            _ = write(input, message)
             return
         }
         guard inputState == .fast else { return }
@@ -177,7 +185,7 @@ final class Session: NSObject {
             var text = message
             text["t"] = "paste-text"
             text["g"] = inputQueue.generation
-            guard write(channel, text) else { return failInput() }
+            guard write(input, text) else { return failInput() }
             event["c"] = nil
         }
         let now = CACurrentMediaTime()
@@ -185,12 +193,13 @@ final class Session: NSObject {
         scheduleFlush(at: due, now: now)
     }
 
-    /// Sends nothing while the app isn't active or the host can't hear us, and
-    /// drops what's still queued, so that it doesn't run later at a different
-    /// screen. Packets that WebRTC already has can still arrive.
+    /// Drops what's still queued, so that it doesn't run later at a different
+    /// screen, and all input until it's resumed. Packets that WebRTC already
+    /// has can still arrive. While the app is inactive, a reset still goes out
+    /// so that the host lets go of held keys. Nothing does while disconnected.
     func suspendInput(_ reason: Suspension) {
-        restartInput()
         suspensions.insert(reason)
+        restartInput()
     }
 
     /// The host may have let go of everything meanwhile, so start again.
@@ -199,12 +208,11 @@ final class Session: NSObject {
     }
 
     private func restartInput() {
-        guard suspensions.isEmpty else { return }
         if inputState == .fast {
             cancelFlush()
             inputQueue.restart()
         }
-        send(input, ["t": "reset"])
+        if !suspensions.contains(.disconnected) { sendInput(["t": "reset"]) }
     }
 
     private func write(_ channel: LKRTCDataChannel, _ message: [String: Any]) -> Bool {
@@ -248,12 +256,20 @@ final class Session: NSObject {
     private func flushInput() {
         cancelFlush()
         guard inputState == .fast, inputQueue.pending else { return }
-        guard let fast, fast.readyState == .open else { return failInput() }
+        // While suspended there's only a reset to deliver. Resuming sends another
+        // and notices if the channel is gone, so don't reconnect meanwhile.
+        guard let fast, fast.readyState == .open else {
+            if suspensions.isEmpty { failInput() }
+            return
+        }
         let now = CACurrentMediaTime()
         let congested = fast.bufferedAmount >= UInt64(2 * InputQueue.maxPacket)
         guard let next = inputQueue.flush(at: now, congested: congested, send: {
             fast.sendData(LKRTCDataBuffer(data: $0, isBinary: false))
-        }) else { return failInput() }
+        }) else {
+            if suspensions.isEmpty { failInput() }
+            return
+        }
         scheduleFlush(at: max(next, now + 0.001), now: now)
     }
 
