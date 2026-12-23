@@ -531,6 +531,130 @@ func TestLinkSettleOrder(t *testing.T) {
 	}
 }
 
+// Whatever a viewer reports, it can't cause keyframe after keyframe, but a
+// lost one must still be replaced.
+func TestLinkKeyframeLimit(t *testing.T) {
+	missing := func(frame uint32, indexes ...uint16) []byte {
+		b := report(0, 0, 0)
+		b[28] = 1
+		b = binary.LittleEndian.AppendUint32(b, frame)
+		b = append(b, byte(len(indexes)))
+		for _, i := range indexes {
+			b = binary.LittleEndian.AppendUint16(b, i)
+		}
+		return b
+	}
+	many := make([]uint16, 40)
+	for i := range many {
+		many[i] = uint16(i)
+	}
+	for name, ask := range map[string]func(l *frameLink) []byte{
+		"asked for":    func(*frameLink) []byte { b := report(0, 0, 0); b[1] = 1; return b },
+		"many missing": func(l *frameLink) []byte { return missing(l.next-1, many...) },
+		"too old":      func(l *frameLink) []byte { return missing(1) },
+	} {
+		for _, canRefer := range []bool{false, true} {
+			l, _ := newFrameLink(20_000_000)
+			now := time.Unix(1_700_000_000, 0)
+			l.now = func() time.Time { return now }
+			l.attach(simConn{send: func([]byte) {}})
+			for range 600 { // 10 s
+				_, key := l.plan(canRefer, false)
+				if err := l.send(make([]byte, 60_000), key, now); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Second / 60)
+				if err := l.receive(ask(l)); err != nil {
+					t.Fatal(name, err)
+				}
+			}
+			if n := l.stats.Keyframes; n < 2 || n > 51 {
+				t.Errorf("%s, references %v: %d keyframes in 10 s", name, canRefer, n)
+			}
+		}
+	}
+}
+
+// An encoder may answer a keyframe request with an ordinary frame.
+func TestLinkKeyframeNotHonored(t *testing.T) {
+	l, _ := newFrameLink(5_000_000)
+	sent := 0
+	l.attach(simConn{send: func([]byte) { sent++ }})
+	for range 3 {
+		if _, key := l.plan(false, false); !key {
+			t.Fatal("stopped asking")
+		}
+		if err := l.send(make([]byte, 100), false, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if sent != 0 || l.next != 1 || !l.recovering() {
+			t.Fatal("sent a frame nobody can decode, or gave up on the keyframe", sent, l.next)
+		}
+	}
+	l.plan(false, false)
+	if err := l.send(make([]byte, 100), true, time.Now()); err != nil || sent == 0 || l.recovering() {
+		t.Error("not satisfied by a keyframe", err, sent)
+	}
+}
+
+// The queue is limited in time too: on a slow path a rate estimate that is
+// far too high mustn't allow seconds of it.
+func TestLinkQueueDelay(t *testing.T) {
+	l, _ := newFrameLink(20_000_000)
+	now := time.Unix(1_700_000_000, 0)
+	l.now = func() time.Time { return now }
+	l.attach(simConn{send: func([]byte) {}})
+	sendFrames(t, l, 5000)
+	now = now.Add(20 * time.Millisecond)
+	if err := l.receive(report(0, 0, 0, make([]uint16, l.seq)...)); err != nil {
+		t.Fatal(err)
+	}
+	for range 30 {
+		if !l.ready() {
+			break
+		}
+		sendFrames(t, l, 5000)
+		now = now.Add(16 * time.Millisecond)
+		l.lastFB = now
+	}
+	if waited := now.Sub(l.packets[l.acked].at); waited < maxQueueDelay || waited > maxQueueDelay+60*time.Millisecond {
+		t.Errorf("stopped capturing after %v", waited)
+	}
+}
+
+// Frames and repairs sent at the same time share one budget.
+func TestLinkSharedBudget(t *testing.T) {
+	l, _ := newFrameLink(20_000_000)
+	var backlog, most atomic.Int64
+	l.attach(simConn{func(b []byte) {
+		time.Sleep(10 * time.Microsecond)
+		n := backlog.Add(int64(len(b)))
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+	}, &backlog})
+	sendFrames(t, l, 30_000, 30_000, 30_000, 30_000)
+	time.Sleep(100 * time.Millisecond)
+	backlog.Store(maxBacklog - 40_000)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 40 {
+			b := report(0, uint32(i), 0)
+			b[28] = 4
+			for id := range uint32(4) {
+				b = append(binary.LittleEndian.AppendUint32(b, id+1), 0)
+			}
+			_ = l.receive(b)
+			l.tick()
+		}
+	}()
+	sendFrames(t, l, 200_000)
+	<-done
+	if n := most.Load(); n > maxBacklog {
+		t.Errorf("%d bytes queued", n)
+	}
+}
+
 func sendFrames(t *testing.T, l *frameLink, sizes ...int) {
 	t.Helper()
 	for _, n := range sizes {
@@ -558,8 +682,7 @@ func TestLinkBackpressure(t *testing.T) {
 		t.Error("gave a frame up without holding capture and recovering")
 	}
 	backlog.Store(0)
-	l.lastFB = time.Now()
-	if !l.ready() {
+	if err := l.receive(report(0, 0, l.seq-10, make([]uint16, 10)...)); err != nil || !l.ready() {
 		t.Error("didn't resume")
 	}
 	// A viewer whose decoder is behind holds capture, but not for good.
@@ -581,6 +704,7 @@ func TestLinkUsesDecodedFramesOnly(t *testing.T) {
 	l, _ := newFrameLink(5_000_000)
 	l.attach(simConn{send: func([]byte) {}})
 	sendFrames(t, l, 100, 100)
+	l.now = func() time.Time { return time.Now().Add(time.Second) } // past the keyframe limit
 	b := make([]byte, feedbackHeader)
 	b[0] = msgFeedback
 	b[4] = 2

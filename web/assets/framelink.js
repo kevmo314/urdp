@@ -5,7 +5,8 @@
 const HEADER = 28, MAX_SHARDS = 16384, MAX_PAYLOAD = 1200, HISTORY = 128;
 // Feedback fits one packet: what's missing first, then arrival times.
 const FEEDBACK_HEADER = 32, MAX_FEEDBACK = 1100, MAX_MISSING = 400;
-// Incomplete frames may hold this much before starting over.
+// Frames waiting to be decoded may take this much memory, parity included,
+// before starting over.
 const MAX_HELD = 64 << 20;
 export const FRAME = 1, FEEDBACK = 2;
 
@@ -106,10 +107,10 @@ export class FrameReceiver {
       if (!n || !blocks || blocks > n || n + k * blocks > MAX_SHARDS || !length || length > n * MAX_PAYLOAD) return [];
       f = {
         id, key: !!(buf[1] & 1), ts: v.getUint32(8, true), n, k, blocks, length, first: now, count: 0,
-        size: 0, shards: new Array(n + k * blocks), refs: [20, 22].map((o) => v.getUint16(o, true)).filter(Boolean).map((d) => id - d),
+        size: 0, held: (n + k * blocks) * (HEADER + MAX_PAYLOAD), shards: new Array(n + k * blocks), refs: [20, 22].map((o) => v.getUint16(o, true)).filter(Boolean).map((d) => id - d),
       };
-      let held = length;
-      for (const other of this.frames.values()) held += other.length;
+      let held = f.held;
+      for (const other of this.frames.values()) held += other.held;
       if (held > MAX_HELD) {
         this.frames.clear();
         this.decoderReset();
@@ -118,7 +119,7 @@ export class FrameReceiver {
       this.frames.set(id, f);
     }
     const i = v.getUint16(12, true);
-    if (i >= f.shards.length || f.shards[i] || f.data) return [];
+    if (buf.length > HEADER + MAX_PAYLOAD || i >= f.shards.length || f.shards[i] || f.data) return [];
     f.shards[i] = buf.subarray(HEADER);
     // Every packet but the last data one is full size.
     if (i !== f.n - 1 || f.n === 1) f.size = f.shards[i].length;
@@ -158,6 +159,7 @@ export class FrameReceiver {
     f.data = new Uint8Array(length);
     for (let i = 0; i < n; i++) f.data.set(shards[i].subarray(0, Math.min(size, length - i * size)), i * size);
     f.shards.length = 0;
+    f.held = length;
   }
 
   decodable() {
@@ -206,6 +208,10 @@ export class FrameReceiver {
   missing() {
     const out = [];
     let room = MAX_MISSING;
+    // Too far behind to repair, and whatever was sent since may depend on it.
+    // The host has dropped it too, so this asks for a frame that doesn't.
+    const next = Math.max(this.newest + 1, this.recovery);
+    if (next < this.highest - HISTORY) { out.push({ id: next, indexes: [] }); room -= 5; }
     for (let id = this.oldest(); id <= this.highest && out.length < 8 && room >= 7; id++) {
       const f = this.frames.get(id);
       if (f?.data) continue;

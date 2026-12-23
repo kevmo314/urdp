@@ -5,6 +5,7 @@ const CODECS = { VP8: 'vp8', VP9: 'vp09.00.51.08', H264: 'avc1.42e034', AV1: 'av
 const rx = new FrameReceiver();
 let decoder, codec, output, send, lastFeedback = 0, timer, closed = false;
 let early = []; // packets that arrived before the codec was known
+let failures = []; // when the decoder failed in the last minute
 const pending = new Map(); // chunk timestamp → when it was complete
 const stats = { decoded: 0, decodeMs: 0, waitMs: 0, errors: 0, dropped: 0, width: 0, height: 0 };
 
@@ -52,7 +53,9 @@ function configure() {
     },
     error() {
       stats.errors++;
-      if (stats.errors > 20) return fail('The video decoder keeps failing.', true);
+      const now = performance.now();
+      failures = failures.filter((t) => now - t < 60000);
+      if (failures.push(now) > 20) return fail('The video decoder keeps failing.', true);
       pending.clear();
       rx.decoderReset();
       configure();

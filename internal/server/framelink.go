@@ -60,7 +60,14 @@ type frameLink struct {
 	queue            int       // frames waiting in the viewer's decoder
 
 	needRecovery, needKey bool
-	recovery              uint32 // latest frame sent to recover, or keyframe
+	wantKey               bool // the frame last planned must be a keyframe
+	// The encoder refers to a frame that was never sent: only a keyframe
+	// will do, at once.
+	mustKey            bool
+	unsent             int // bytes reserved in the queue but not in Backlog yet
+	minRTT, nextMinRTT time.Duration
+	minSince           time.Time
+	recovery           uint32 // latest frame sent to recover, or keyframe
 
 	stats linkStats
 }
@@ -118,8 +125,19 @@ const (
 	maxDecodeQueue = 3
 	// How far the viewer's clock may be from where it should be.
 	maxClockSkew = time.Second
-	// Incomplete frames in one feedback message.
-	maxMissing = 8
+	// Capture waits while the oldest unacknowledged packet has been queued
+	// this long. Unlike a limit in bytes it holds when the rate estimate is
+	// far too high.
+	maxQueueDelay = 150 * time.Millisecond
+	// Incomplete frames in one feedback message, and packets listed for each.
+	maxMissing        = 8
+	maxMissingIndexes = 64
+	// Packets to repeat per frame before a new frame is cheaper, and for all
+	// frames in answer to one feedback message.
+	maxFrameRepairs = 32
+	maxRepairs      = 64
+	// Keyframes a viewer can cause are at least this far apart.
+	minKeyInterval = 200 * time.Millisecond
 
 	msgFrame    = 1
 	msgFeedback = 2
@@ -200,6 +218,16 @@ func (l *frameLink) ready() bool {
 	if float64(l.conn.Backlog()) > min(budget, maxBacklog) {
 		return false
 	}
+	complete := l.received == l.next-1
+	if p := &l.packets[l.acked%packetHistory]; !complete && l.acked < l.seq && p.seq == l.acked && now.Sub(l.lastSend) < 2*time.Second {
+		queued := p.at
+		if l.waiting.After(queued) {
+			queued = l.waiting
+		}
+		if now.Sub(queued) > l.pathRTT()+maxQueueDelay {
+			return false
+		}
+	}
 	// The viewer repeats a report like this, so an old one no longer holds.
 	if l.queue > maxDecodeQueue && now.Sub(l.lastFB) < 250*time.Millisecond {
 		return false
@@ -210,7 +238,7 @@ func (l *frameLink) ready() bool {
 		since = l.waiting
 	}
 	// The latest frame is complete, or everything arrived: nothing to wait for.
-	return l.received == l.next-1 || l.acked == l.seq || now.Sub(since) < 2*l.rtt+300*time.Millisecond ||
+	return complete || l.acked == l.seq || now.Sub(since) < 2*l.rtt+300*time.Millisecond ||
 		now.Sub(l.lastSend) > 2*time.Second
 }
 
@@ -218,22 +246,29 @@ func (l *frameLink) ready() bool {
 func (l *frameLink) recovering() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.needRecovery || l.needKey
+	return l.mustKey || (l.needRecovery || l.needKey) && !l.keyframeInFlight(l.now())
 }
 
 // plan chooses the next frame's references; key asks for a keyframe.
 func (l *frameLink) plan(canRefer, key bool) (encoder.References, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// Whatever the viewer reports, one keyframe gets time to arrive before
+	// it can cause another.
+	hold := l.keyframeInFlight(l.now())
 	l.planned = l.needRecovery
-	key = key || l.needKey || l.next == 1 || (l.needRecovery && !canRefer)
+	if l.planned && hold && (!canRefer || !l.refs.canRecover()) {
+		l.planned = false
+	}
+	key = key || l.mustKey || l.next == 1 || (l.needKey && !hold) || (l.planned && !canRefer)
+	defer func() { l.wantKey = key }()
 	if !key {
 		if !canRefer {
 			l.pending, l.bases = encoder.References{Use: 1, Update: 1}, []uint32{l.next - 1}
 			return l.pending, false
 		}
 		var ok bool
-		l.pending, l.bases, ok = l.refs.plan(l.needRecovery)
+		l.pending, l.bases, ok = l.refs.plan(l.planned)
 		key = !ok
 	}
 	if key {
@@ -250,6 +285,12 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 	if l.closed || !l.connected {
 		return errLinkClosed
 	}
+	if l.wantKey && !isKey {
+		// The encoder didn't comply. The viewer couldn't decode this, so
+		// ask again.
+		l.mustKey = true
+		return nil
+	}
 	id, bases, recovery := l.next, l.bases, l.recovery
 	if isKey {
 		bases = nil
@@ -260,7 +301,7 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 	shards, parity, err := frameShards(id, isKey, bases, recovery, uint32(at.UnixMilli()), data, l.loss)
 	if err != nil {
 		// The encoder already predicts from a frame nobody will get.
-		l.needKey = true
+		l.mustKey = true
 		return err
 	}
 	l.next++
@@ -282,7 +323,7 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 			f.abandoned = old < id
 		}
 	}
-	l.needKey = l.needKey && !isKey
+	l.needKey, l.mustKey = l.needKey && !isKey, false
 	l.stats.Frames++
 	l.stats.Parity += parity
 	l.frames[id] = &sentFrame{sent: l.now(), shards: shards, resent: make([]time.Time, len(shards)), arrived: make([]bool, len(shards))}
@@ -295,7 +336,7 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 	defer func() { l.sending = false }()
 	giveUp := l.now().Add(sendTimeout)
 	for i := range shards {
-		for conn.Backlog() > maxBacklog {
+		for !l.reserve(len(shards[i])) {
 			if l.now().After(giveUp) {
 				l.needRecovery = true
 				return nil
@@ -314,6 +355,7 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 			l.close()
 		}
 		l.mu.Lock()
+		l.unsent -= len(pkt)
 		if err != nil {
 			return err
 		}
@@ -323,10 +365,25 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 
 var errLinkClosed = errors.New("frame link closed")
 
-// transmit sends repairs. l.mu is not held.
+// reserve claims room for n more bytes in the queue, so frames, repairs and
+// probes together stay within maxBacklog. l.mu is held; the caller takes n
+// off l.unsent once sent.
+func (l *frameLink) reserve(n int) bool {
+	if l.conn.Backlog()+l.unsent+n > maxBacklog {
+		return false
+	}
+	l.unsent += n
+	return true
+}
+
+// transmit sends reserved repairs and probes. l.mu is not held.
 func (l *frameLink) transmit(pkts [][]byte) error {
 	for _, p := range pkts {
-		if err := l.conn.Send(p); err != nil {
+		err := l.conn.Send(p)
+		l.mu.Lock()
+		l.unsent -= len(p)
+		l.mu.Unlock()
+		if err != nil {
 			l.close()
 			return err
 		}
@@ -437,12 +494,12 @@ func (l *frameLink) tick() {
 	last := l.frames[l.next-1]
 	wait := (l.rtt*3/2 + 30*time.Millisecond) << min(l.probes, 5)
 	var pkts [][]byte
-	if last != nil && l.received < l.next-1 && l.conn.Backlog() < maxBacklog && now.Sub(l.lastSend) > min(wait, 2*time.Second) {
+	if last != nil && l.received < l.next-1 && now.Sub(l.lastSend) > min(wait, 2*time.Second) {
 		l.probes++
 		l.stats.Probes++
 		// The final packets alone let the viewer report what's missing.
 		for i := len(last.shards) - 1; i >= 0 && len(pkts) < 2; i-- {
-			if !last.arrived[i] || i == len(last.shards)-1 {
+			if (!last.arrived[i] || i == len(last.shards)-1) && l.reserve(len(last.shards[i])) {
 				last.resent[i] = now
 				pkts = append(pkts, l.stamp(l.next-1, i))
 			}
@@ -503,7 +560,7 @@ func parseFeedback(b []byte) (feedback, error) {
 	}
 	b = b[2*n:]
 	for range m {
-		if len(b) < 5 || len(b) < 5+2*int(b[4]) {
+		if len(b) < 5 || b[4] > maxMissingIndexes || len(b) < 5+2*int(b[4]) {
 			return f, errFeedback
 		}
 		miss := missing{frame: le.Uint32(b)}
@@ -551,7 +608,7 @@ func (l *frameLink) receive(b []byte) error {
 // satisfy a request made before it arrived. l.mu is held.
 func (l *frameLink) keyframeInFlight(now time.Time) bool {
 	f := l.frames[l.refs.keyframe]
-	return f != nil && now.Sub(f.sent) < l.rtt*3/2+50*time.Millisecond
+	return f != nil && now.Sub(f.sent) < max(l.rtt*3/2+50*time.Millisecond, minKeyInterval)
 }
 
 // settle feeds packet arrivals and losses to the estimator. l.mu is held.
@@ -626,7 +683,9 @@ func (l *frameLink) settle(now time.Time, f feedback) {
 	if any && highest >= l.acked {
 		if p := &l.packets[highest%packetHistory]; latest {
 			if sample := now.Sub(p.at) - f.hold; sample > 0 {
-				l.rtt = (7*l.rtt + min(sample, 5*time.Second)) / 8
+				sample = min(sample, 5*time.Second)
+				l.rtt = (7*l.rtt + sample) / 8
+				l.observeRTT(now, sample)
 			}
 		}
 		l.acked = highest + 1
@@ -648,6 +707,26 @@ func (l *frameLink) settle(now time.Time, f feedback) {
 	}
 }
 
+// observeRTT tracks the lowest round trip of the last 5 to 10 seconds, which
+// is the path's own delay without the queue. l.mu is held.
+func (l *frameLink) observeRTT(now time.Time, sample time.Duration) {
+	if l.minRTT == 0 {
+		l.minRTT, l.nextMinRTT, l.minSince = sample, sample, now
+	} else if now.Sub(l.minSince) > 5*time.Second {
+		l.minRTT, l.nextMinRTT, l.minSince = l.nextMinRTT, sample, now
+	}
+	l.minRTT, l.nextMinRTT = min(l.minRTT, sample), min(l.nextMinRTT, sample)
+}
+
+// pathRTT is the round trip without queueing, or a guess before the first
+// sample. l.mu is held.
+func (l *frameLink) pathRTT() time.Duration {
+	if l.minRTT == 0 {
+		return 300 * time.Millisecond
+	}
+	return l.minRTT
+}
+
 // arrivalOrder lists the packets that arrived, first to last: the delay model
 // needs them that way, and an unordered channel can deliver them otherwise.
 func arrivalOrder(ages []int32) []int {
@@ -665,14 +744,16 @@ func arrivalOrder(ages []int32) []int {
 // does without it. l.mu is held.
 func (l *frameLink) repair(now time.Time, f feedback) [][]byte {
 	var pkts [][]byte
-	room := maxBacklog - l.conn.Backlog()
 	for _, m := range f.missing {
 		fr := l.frames[m.frame]
 		if m.frame >= l.next || m.frame <= l.received {
 			continue
 		}
 		if fr == nil {
-			l.needRecovery = true
+			// Too old to repair, unless a newer frame already does without it.
+			if m.frame >= l.recovery || l.frames[l.recovery] == nil {
+				l.needRecovery = true
+			}
 			continue
 		}
 		// Later frames that don't need this one are already on their way.
@@ -682,25 +763,23 @@ func (l *frameLink) repair(now time.Time, f feedback) [][]byte {
 		var want []int
 		if len(m.indexes) == 0 {
 			// Nothing arrived: the data packets are enough.
-			for i := range len(fr.shards) {
-				if i < int(binary.LittleEndian.Uint16(fr.shards[0][14:])) {
-					want = append(want, i)
-				}
+			for i := range min(int(binary.LittleEndian.Uint16(fr.shards[0][14:])), maxFrameRepairs+1) {
+				want = append(want, i)
 			}
 		}
 		for _, i := range m.indexes {
-			if int(i) < len(fr.shards) {
+			if int(i) < len(fr.shards) && !slices.Contains(want, int(i)) {
 				want = append(want, int(i))
 			}
 		}
 		first := fr.deadline.IsZero()
 		fresh := false
-		if len(want) <= 32 {
+		if len(want) <= maxFrameRepairs {
 			for _, i := range want {
 				if now.Sub(fr.resent[i]) < l.rtt+10*time.Millisecond || now.Sub(fr.sent) < l.rtt/2 {
 					continue
 				}
-				if room -= len(fr.shards[i]); room < 0 {
+				if len(pkts) == maxRepairs || !l.reserve(len(fr.shards[i])) {
 					break // the viewer asks again
 				}
 				fresh = true
@@ -796,6 +875,9 @@ func (r *refTracker) decoded(newest uint32, earlier uint64) {
 		r.keeper = other
 	}
 }
+
+// canRecover reports whether the viewer decoded a frame still in a slot.
+func (r *refTracker) canRecover() bool { return r.have[0] || r.have[1] || r.have[2] }
 
 // plan returns the slots for the next frame and the ids it may predict
 // from. ok is false when only a keyframe will do.

@@ -14,7 +14,7 @@ test('explains why a page cannot leave WebRTC', () => {
   assert.match(unsupported('tcp', full), /Unknown/);
 });
 
-function packet({ seq, id, key = false, refs = [], index = 0, n = 1, k = 0, payload = [id], length = n * payload.length, recovery = id }) {
+function packet({ seq, id, key = false, refs = [], index = 0, n = 1, k = 0, payload = [id], blocks = 1, length = n * payload.length, recovery = id }) {
   const b = new Uint8Array(28 + payload.length), v = new DataView(b.buffer);
   b[0] = FRAME;
   b[1] = key ? 1 : 0;
@@ -26,7 +26,7 @@ function packet({ seq, id, key = false, refs = [], index = 0, n = 1, k = 0, payl
   v.setUint16(26, id - recovery, true);
   refs.forEach((r, i) => v.setUint16(20 + 2 * i, id - r, true));
   b[24] = k;
-  b[25] = 1;
+  b[25] = blocks;
   b.set(payload, 28);
   return b;
 }
@@ -133,4 +133,24 @@ test('holds a bounded amount of data, then asks for a keyframe', () => {
   for (let id = 2; id < 40; id++) rx.receive(packet({ seq: seq++, id, n, refs: [id - 1], recovery: 1, payload: new Uint8Array(size) }), 0);
   assert.ok([...rx.frames.values()].reduce((s, f) => s + f.length, 0) <= 64 << 20);
   assert.equal(rx.needKey, true);
+});
+
+test('asks for a way on when a lost frame is too old to repair', () => {
+  const rx = new FrameReceiver();
+  let seq = 0;
+  rx.receive(packet({ seq: seq++, id: 1, key: true }), 0);
+  for (let id = 3; id < 200; id++) assert.equal(rx.receive(packet({ seq: seq++, id, refs: [id - 1], recovery: 1 }), 0).length, 0);
+  assert.equal(rx.missing()[0]?.id, 2);
+  assert.deepEqual(ids(rx.receive(packet({ seq: seq++, id: 200, refs: [1] }), 0)), [200]);
+  assert.deepEqual(rx.missing(), []);
+});
+
+test('counts parity toward the memory limit', () => {
+  const rx = new FrameReceiver();
+  let seq = 0;
+  rx.receive(packet({ seq: seq++, id: 1, key: true }), 0);
+  for (let id = 2; id < 40; id++) {
+    rx.receive(packet({ seq: seq++, id, n: 4000, k: 8, blocks: 250, refs: [id - 1], recovery: 1, payload: new Uint8Array(1100) }), 0);
+    assert.ok([...rx.frames.values()].reduce((s, f) => s + (f.n + f.k * f.blocks) * 1128, 0) <= 64 << 20);
+  }
 });

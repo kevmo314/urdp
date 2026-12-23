@@ -33,10 +33,11 @@ let pc, input, move, pads, padButtons, micSender, camSender;
 // failure to open it falls back to WebRTC for the rest of the visit.
 let transport = new URLSearchParams(location.search).get('transport') ?? '';
 if (transport === 'webrtc') transport = '';
-let link;
+let link, fallback;
 function fallBack(reason) {
+  fallback = `${reason} Using WebRTC.`;
   console.warn(`transport=${transport}: ${reason}`);
-  notify(`${reason} Using WebRTC.`);
+  notify(fallback);
   transport = '';
 }
 
@@ -51,13 +52,18 @@ async function connect() {
   const reason = transport && (unsupported(transport) || (smooth && 'The playback buffer needs WebRTC.'));
   if (reason) fallBack(reason);
   const conn = pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
+  // A newer attempt may start while this one waits. It then owns link and
+  // transport, so this one may only clean up after itself.
+  const attempt = { transport, current: () => conn === pc };
   try {
-    await negotiate(conn);
+    await negotiate(conn, attempt);
   } catch (e) {
     // First, or closing the connection looks like the link failing.
-    link?.close();
-    link = undefined;
+    attempt.view?.close();
+    if (link === attempt.view) link = undefined;
     conn.close();
+    if (!attempt.current()) return;
+    if (attempt.transport && !transport) return connect(); // fell back
     throw e;
   }
 }
@@ -68,7 +74,9 @@ function offerSDP(sdp) {
   return smooth ? sdp.replace(/^a=extmap:\d+ http:\/\/www\.webrtc\.org\/experiments\/rtp-hdrext\/playout-delay\r?\n/gm, '') : sdp;
 }
 
-async function negotiate(pc) {
+async function negotiate(pc, attempt) {
+  const { transport } = attempt;
+  const check = () => { if (!attempt.current()) throw new Error('superseded'); };
   const receivers = (transport ? ['audio'] : ['video', 'audio']).map(kind => pc.addTransceiver(kind, { direction: 'recvonly' }).receiver);
   recorder.attach(pc, receivers, reconnect);
   // The viewer's mic and camera, sent to the host's virtual devices. They
@@ -84,8 +92,9 @@ async function negotiate(pc) {
   if (transport) {
     let view;
     try {
-      view = link = new FrameLinkView(pc, transport, (message, retry) => {
+      view = link = attempt.view = new FrameLinkView(pc, transport, (message, retry) => {
         if (link !== view) return;
+        attempt.failed = message;
         if (!retry) fallBack(message);
         if (pc === window.urdpPC) reconnect();
       });
@@ -173,7 +182,7 @@ async function negotiate(pc) {
       wasConnected = true;
       if (restartToken) watchSilence(pc, { current, lost: recover });
     }
-    if (s === 'connected') toast('');
+    if (s === 'connected' && statusEl.textContent !== fallback) toast('');
     else if (s === 'failed' || s === 'disconnected') toast(`Connection ${s} — reconnecting…`);
     if ((s === 'failed' || s === 'disconnected') && wasConnected && restartToken) return recover();
     // Older host. "disconnected" often heals by itself; give it a moment.
@@ -202,21 +211,26 @@ async function negotiate(pc) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(pc.localDescription),
   });
+  check();
   if (res.status === 404) return sourceGone();
   if (!res.ok) {
     const message = await res.text();
+    check();
     if (transport) fallBack(message.trim() + '.');
     throw new Error(message);
   }
   const answer = await res.json();
+  check();
   if (transport && !answer.link) { // a host from before this existed
     fallBack('The host only sends video over WebRTC.');
     throw new Error('transport not supported');
   }
   restartToken = answer.restart;
   await pc.setRemoteDescription(answer);
+  check();
+  if (attempt.failed) throw new Error(attempt.failed);
   try {
-    if (answer.link) link?.start(answer.link);
+    if (answer.link) attempt.view?.start(answer.link);
   } catch (e) {
     fallBack('Could not start the video output.');
     throw e;

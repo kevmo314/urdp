@@ -33,7 +33,10 @@ export class FrameLinkView {
     this.worker.onerror = () => onclose('The video worker failed.', false);
     try {
       // A channel can only move to a worker right after it's created.
-      const channel = pc.createDataChannel('video', { ordered: false, maxRetransmits: 0, priority: 'high' });
+      // One retransmission, not none: with none, the host's SCTP gives every
+      // packet up as it's sent and says so after each acknowledgement, which
+      // the browser acknowledges at once. That echo can fill a slow link.
+      const channel = pc.createDataChannel('video', { ordered: false, maxRetransmits: 1, priority: 'high' });
       this.worker.postMessage({ channel }, [channel]);
     } catch (e) {
       this.close();
