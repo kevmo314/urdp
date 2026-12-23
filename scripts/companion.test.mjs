@@ -22,7 +22,7 @@ test('input only targets a live stream, coalesces movement and releases on blur 
   const mouse = { clientX: 300, clientY: 50, button: 2, preventDefault() {} };
   try {
     const connect = setupCompanion();
-    connect(dc);
+    connect(dc, { send: e => dc.send(JSON.stringify(e)), ready() {} });
     const targets = ids => dc.onmessage({data: JSON.stringify({ t: 'targets', ids })});
     assert.ok(pad.disabled);
     targets(['', 'display2']);

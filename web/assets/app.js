@@ -9,6 +9,7 @@ import { gatheringComplete, gamepadChannels } from './peer.js';
 import { restartICE, watchSilence } from './restart.js';
 import { GamepadForwarder } from './gamepads.js';
 import { FrameLinkView, decodableCodecs, unsupported } from './framelink-view.js';
+import { inputChannels, LostKeys } from './input.js';
 
 const video = document.getElementById('video');
 const gate = document.getElementById('gate');
@@ -28,7 +29,7 @@ function playAudio() {
   });
 }
 enableAudio.onclick = playAudio;
-let pc, input, move, pads, padButtons, micSender, camSender;
+let pc, input, inputSender, move, pads, padButtons, micSender, camSender;
 // ?transport=dc receives video outside WebRTC (experimental). Any
 // failure to open it falls back to WebRTC for the rest of the visit.
 let transport = new URLSearchParams(location.search).get('transport') ?? '';
@@ -63,7 +64,7 @@ async function connect() {
     if (link === attempt.view) link = undefined;
     conn.close();
     if (!attempt.current()) return;
-    if (attempt.transport && !transport) return connect(); // fell back
+    if (attempt.transport && !transport) return reconnect(); // fell back
     throw e;
   }
 }
@@ -108,8 +109,13 @@ async function negotiate(pc, attempt) {
   padError = undefined;
   ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
   statsChannel = pc.createDataChannel('stats', { ordered: false, maxRetransmits: 0, priority: 'very-low' });
-  input = pc.createDataChannel('input', { ordered: true, priority: 'high' });
-  input.onopen = () => scheduleResize(true);
+  const channels = inputChannels(pc, () => {
+    // Closing the connection closes the channels too. Only recover from losing
+    // them on the live one.
+    setTimeout(() => { if (pc === window.urdpPC && pc.connectionState !== 'closed') reconnect(); }, 500);
+  }, () => { if (input === channels.input) interrupted(); });
+  ({ input, sender: inputSender } = channels);
+  input.onopen = interrupted; // keys pressed while connecting weren't sent
   move = pc.createDataChannel('move', { ordered: false, maxRetransmits: 0, priority: 'medium' });
   move.bufferedAmountLowThreshold = 0;
   move.onbufferedamountlow = flushMove;
@@ -119,6 +125,7 @@ async function negotiate(pc, attempt) {
   video.style.cursor = 'default';
   input.onmessage = async (e) => {
     const m = JSON.parse(e.data);
+    if (m.t === 'input-ready') return channels.sender.ready();
     if (m.t === 'clipboard' || m.t === 'clipboard-error') return clipboard.receive(e.target, m);
     if (m.t === 'caret' && e.target === input) mobile?.caret(m.c);
     if (m.t === 'ended') sourceGone(m.reason === 'host');
@@ -167,12 +174,14 @@ async function negotiate(pc, attempt) {
   const recover = async () => {
     if (restarting) return;
     restarting = true;
+    channels.sender.suspend();
     let ok = false;
     try {
-      reset();
+      interrupted();
       ok = await restartICE(pc, restartToken, { offerSDP, current });
     } catch (e) { console.warn('ICE restart:', e); }
     restarting = false;
+    if (ok) channels.sender.resume();
     if (current() && !ok) await reconnect();
   };
   pc.onconnectionstatechange = () => {
@@ -292,7 +301,7 @@ async function sourceGone(endedByHost = false) {
 async function reconnect() {
   if (!gate.hidden) return; // back at the listing; nothing to reconnect
   const previous = pc;
-  reset();
+  interrupted();
   await recorder.close();
   if (previous !== pc) return;
   pc?.close();
@@ -302,7 +311,10 @@ async function reconnect() {
 
 // ---- input ----
 
+// Input picks its own channel; see input.js.
 function send(ch, msg) {
+  if (ch && ch === input) return inputSender.send(msg);
+  if (ch && ch === move && inputSender.suspended) return;
   if (ch?.readyState === 'open') ch.send(JSON.stringify(msg));
 }
 
@@ -443,7 +455,8 @@ function notify(msg) {
   toast(msg);
   setTimeout(() => { if (statusEl.textContent === msg) toast(''); }, 4000);
 }
-const clipboard = setupClipboard(() => input, notify);
+const lostKeys = new LostKeys();
+const clipboard = setupClipboard(() => input, notify, m => inputSender.send(m), () => inputSender?.generation);
 const recorder = setupRecorder(video, notify);
 function flushMeta() {
   const c = clipboard.flushMeta();
@@ -469,6 +482,14 @@ function reset() {
   keyboard.clear();
   send(input, { t: 'reset' });
 }
+// The host has let go of everything held, and may have missed a resize.
+function interrupted() {
+  lostKeys.add(physicalKeys);
+  const meta = clipboard.flushMeta();
+  if (meta) lostKeys.add([meta]);
+  reset();
+  scheduleResize(true);
+}
 video.addEventListener('pointercancel', reset);
 video.addEventListener('contextmenu', (e) => e.preventDefault());
 video.addEventListener('wheel', (e) => {
@@ -479,7 +500,7 @@ video.addEventListener('wheel', (e) => {
 
 window.addEventListener('keydown', (e) => {
   if (!gate.hidden || e.code === 'F11' || e.target.id === 'typing' || hud.contains(e.target) || e.target.id === 'record-stop') return;
-  if (clipboard.shortcut(e)) return e.preventDefault();
+  if (lostKeys.down(e.code, e.repeat) || clipboard.shortcut(e)) return e.preventDefault();
   flushMeta();
   physicalKeys.add(e.code);
   if (keyboard.held(e.code)) return e.preventDefault();
@@ -487,6 +508,7 @@ window.addEventListener('keydown', (e) => {
   e.preventDefault();
 });
 window.addEventListener('keyup', (e) => {
+  lostKeys.up(e.code);
   if (!gate.hidden || e.code === 'F11' || e.target.id === 'typing' || hud.contains(e.target) || e.target.id === 'record-stop') return;
   flushMeta();
   if (!physicalKeys.delete(e.code)) return;
@@ -494,7 +516,7 @@ window.addEventListener('keyup', (e) => {
   e.preventDefault();
 });
 // Don't leave modifiers stuck on the host when focus leaves the page.
-window.addEventListener('blur', reset);
+window.addEventListener('blur', () => { reset(); lostKeys.clear(); }); // keyups go elsewhere now
 
 document.getElementById('fullscreen').onclick = async () => {
   if (document.fullscreenElement) return document.exitFullscreen();

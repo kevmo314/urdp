@@ -15,7 +15,9 @@ import (
 
 // session is one viewer. Input arrives on two data channels: "move"
 // (unordered, no retransmits, so a lost pointer position is simply
-// superseded by the next) and "input" (reliable, for buttons and keys).
+// superseded by the next) and "input" (reliable, for replies and pasted
+// text). Other input uses "input-fast" (see inputStream), or "input" with
+// viewers that don't have it.
 type session struct {
 	reportMu sync.Mutex
 	report   json.RawMessage
@@ -36,6 +38,8 @@ type session struct {
 	disp *input.Dispatcher
 	ctl  *webrtc.DataChannel
 	pads *gamepads
+
+	stream *inputStream // nil without a source; locks mu
 
 	// USB passthrough (usb.go); usb is nil unless running with -usb.
 	usb        usbip.Attacher
@@ -70,7 +74,12 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 		})
 		return
 	}
-	if dc.Label() == "input" {
+	switch dc.Label() {
+	case "input":
+		if !s.stream.addReliable(dc) {
+			_ = dc.Close()
+			return
+		}
 		s.mu.Lock()
 		s.ctl = dc
 		s.mu.Unlock()
@@ -78,85 +87,122 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 			if s.server != nil {
 				s.server.addCursorSession(s)
 			}
+			s.stream.opened()
 		})
 		dc.OnClose(func() {
+			s.stream.end() // first: the cursor lock can be held for long
 			if s.server != nil {
 				s.server.removeCursorSession(s)
 			}
-			s.release()
 		})
-	}
-	dc.OnMessage(func(m webrtc.DataChannelMessage) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		var event input.Event
-		if err := json.Unmarshal(m.Data, &event); err != nil {
-			log.Printf("input: %v", err)
-			return
-		}
-		if event.Type == "copy" || event.Type == "paste" {
-			if dc != s.ctl {
+		dc.OnMessage(func(m webrtc.DataChannelMessage) {
+			var event reliableInput
+			if err := json.Unmarshal(m.Data, &event); err != nil {
+				log.Printf("input: %v", err)
 				return
 			}
-			// Match replies to an explicit client gesture. Never broadcast
-			// clipboard contents to other viewers or include them in logs.
-			reply := input.Event{Type: "clipboard", ID: event.ID}
-			if s.disp == nil {
-				reply.Type, reply.Code = "clipboard-error", "Host input unavailable"
-			} else {
-				text, err := s.disp.Clipboard(event.Type == "copy", event.Code)
-				if err != nil {
-					reply.Type, reply.Code = "clipboard-error", err.Error()
-				} else {
-					reply.Code = text
-				}
-			}
-			b, _ := json.Marshal(reply)
-			if len(b) > 64000 {
-				reply.Type, reply.Code = "clipboard-error", "Clipboard text exceeds message size"
-				b, _ = json.Marshal(reply)
-			}
-			_ = s.sendLocked(string(b))
+			s.stream.onReliable(event)
+		})
+	case fastInputLabel:
+		if !s.stream.addFast(dc) {
+			_ = dc.Close()
 			return
 		}
-		if event.Type == "resize" && dc == s.ctl {
-			msg := "Window resizing requires host input access"
-			if s.disp != nil {
-				if err := s.disp.Apply(event); err == nil {
-					return
-				} else {
-					msg = err.Error()
-				}
+		dc.OnOpen(s.stream.opened)
+		dc.OnClose(func() { s.stream.fastClosed() })
+		dc.OnMessage(func(m webrtc.DataChannelMessage) {
+			if err := s.stream.onFast(m.Data); err != nil {
+				log.Printf("input: %v", err)
 			}
-			b, _ := json.Marshal(map[string]string{"t": "notice", "dev": "resize", "msg": msg})
-			_ = s.sendLocked(string(b))
-			return
-		}
-		if s.disp == nil || event.Type == "resize" {
-			return
-		}
-		// A mobile viewer can ask whether its tap placed a text caret.
-		// Only return presence, never the contents of the focused control.
-		if event.Type == "caret" && len(event.Code) <= 16 {
-			if probe, ok := s.disp.Inj.(interface{ HasCaret() bool }); ok && probe.HasCaret() {
-				reply, _ := json.Marshal(input.Event{Type: "caret", Code: event.Code})
-				_ = s.sendLocked(string(reply))
+		})
+	default: // "move"
+		dc.OnMessage(func(m webrtc.DataChannelMessage) {
+			var event input.Event
+			if err := json.Unmarshal(m.Data, &event); err != nil {
+				log.Printf("input: %v", err)
+				return
 			}
-			return
-		}
-		if err := s.disp.Apply(event); err != nil {
-			log.Printf("input: %v", err)
-		}
-	})
-	if dc.Label() != "input" {
-		dc.OnClose(s.release)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if !s.stream.ended {
+				s.applyLocked(event)
+			}
+		})
+		dc.OnClose(s.stream.restarted)
 	}
 }
 
-// release lifts any keys or buttons this viewer still holds.
-func (s *session) release() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// newInputStream returns the session's ordered input. Ending it also stops
+// input from the session's other channels.
+func (s *session) newInputStream() *inputStream {
+	return &inputStream{mu: &s.mu, apply: s.applyControlLocked, release: s.releaseLocked}
+}
+
+// applyControlLocked handles input from the viewer's control channels,
+// including requests that need a reply.
+func (s *session) applyControlLocked(event input.Event) {
+	switch event.Type {
+	case "copy", "paste":
+		// Match replies to an explicit client gesture. Never broadcast
+		// clipboard contents to other viewers or include them in logs.
+		reply := input.Event{Type: "clipboard", ID: event.ID}
+		if s.disp == nil {
+			reply.Type, reply.Code = "clipboard-error", "Host input unavailable"
+		} else {
+			text, err := s.disp.Clipboard(event.Type == "copy", event.Code)
+			if err != nil {
+				reply.Type, reply.Code = "clipboard-error", err.Error()
+			} else {
+				reply.Code = text
+			}
+		}
+		b, _ := json.Marshal(reply)
+		if len(b) > 64000 {
+			reply.Type, reply.Code = "clipboard-error", "Clipboard text exceeds message size"
+			b, _ = json.Marshal(reply)
+		}
+		_ = s.sendLocked(string(b))
+		return
+	case "resize":
+		msg := "Window resizing requires host input access"
+		if s.disp != nil {
+			if err := s.disp.Apply(event); err == nil {
+				return
+			} else {
+				msg = err.Error()
+			}
+		}
+		b, _ := json.Marshal(map[string]string{"t": "notice", "dev": "resize", "msg": msg})
+		_ = s.sendLocked(string(b))
+		return
+	}
+	s.applyLocked(event)
+}
+
+func (s *session) applyLocked(event input.Event) {
+	if s.disp == nil {
+		return
+	}
+	switch event.Type {
+	case "copy", "paste", "resize":
+		return
+	}
+	// A mobile viewer can ask whether its tap placed a text caret.
+	// Only return presence, never the contents of the focused control.
+	if event.Type == "caret" && len(event.Code) <= 16 {
+		if probe, ok := s.disp.Inj.(interface{ HasCaret() bool }); ok && probe.HasCaret() {
+			reply, _ := json.Marshal(input.Event{Type: "caret", Code: event.Code})
+			_ = s.sendLocked(string(reply))
+		}
+		return
+	}
+	if err := s.disp.Apply(event); err != nil {
+		log.Printf("input: %v", err)
+	}
+}
+
+// releaseLocked lifts any keys or buttons this viewer still holds.
+func (s *session) releaseLocked() {
 	if s.disp != nil {
 		s.disp.Release()
 	}
