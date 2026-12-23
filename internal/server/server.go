@@ -5,12 +5,12 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/png"
-	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -165,6 +166,7 @@ func New(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("GET /api/windows", s.handleWindows)
 	s.mux.HandleFunc("GET /api/windows/{id}/icon", s.handleIcon)
 	s.mux.HandleFunc("POST /api/offer", s.handleOffer)
+	s.mux.HandleFunc("POST /api/restart", s.handleRestart)
 	s.mux.HandleFunc("GET /api/stats", s.handleStats)
 	s.mux.HandleFunc("GET /api/streams", s.handleStreams)
 	s.mux.HandleFunc("DELETE /api/streams/{id}", s.handleEndStream)
@@ -510,19 +512,12 @@ func (s *Server) audio() *audioTracks {
 const connectTimeout = 15 * time.Second
 
 func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
-	// Requiring JSON forces a CORS preflight for cross-origin callers,
-	// which we never approve.
-	if ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";"); ct != "application/json" {
-		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
-		return
-	}
 	var offer webrtc.SessionDescription
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&offer); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if !readOffer(w, r, &offer) {
 		return
 	}
 	q := r.URL.Query()
-	var answer *webrtc.SessionDescription
+	var answer any
 	var err error
 	if q.Get("mode") == "controller" {
 		sdp, parseErr := offer.Unmarshal()
@@ -547,7 +542,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 
 // negotiate builds a peer connection for source id and returns the
 // complete answer (non-trickle: candidates are embedded in the SDP).
-func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string, useV2 bool) (*webrtc.SessionDescription, error) {
+func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string, useV2 bool) (*viewerAnswer, error) {
 	p, err := s.acquire(id, s.chooseCodec(offer.SDP, codec))
 	if err != nil {
 		return nil, fmt.Errorf("open source %q: %w", id, err)
@@ -562,7 +557,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		s.release(p)
 		return nil, err
 	}
-	sess := &session{p: p, pc: pc, usb: s.cfg.USB, server: s}
+	sess := &session{p: p, pc: pc, usb: s.cfg.USB, server: s, restartToken: rand.Text()}
 	m := s.trackStream(sess)
 	closed := make(chan struct{})
 	var closeOnce sync.Once
@@ -577,7 +572,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			_ = pc.Close()
 		})
 	}
-	fail := func(err error) (*webrtc.SessionDescription, error) { cleanup(); return nil, err }
+	fail := func(err error) (*viewerAnswer, error) { cleanup(); return nil, err }
 
 	sender, err := pc.AddTrack(p.track)
 	if err != nil {
@@ -616,8 +611,18 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			go drain(t)
 		}
 	})
+	var connected atomic.Bool
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		log.Printf("peer %p source %q: %s", pc, id, st)
+		switch st {
+		case webrtc.PeerConnectionStateConnected:
+			connected.Store(true)
+		case webrtc.PeerConnectionStateDisconnected:
+			// The viewer can't lift a key now, and may come back to this
+			// same session.
+			sess.release()
+			sess.pads.center()
+		}
 		// Stop directing input to an invisible desktop during ICE recovery.
 		if st == webrtc.PeerConnectionStateDisconnected || st == webrtc.PeerConnectionStateConnected {
 			s.cursorMu.Lock()
@@ -663,7 +668,8 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 				return
 			case <-connectBy.C:
 				// Don't hold a pipeline open for offers that never connect.
-				if pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
+				// One that has may be between networks; ICE times it out.
+				if !connected.Load() {
 					cleanup()
 					return
 				}
@@ -675,7 +681,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	if err != nil {
 		return fail(err)
 	}
-	return answer, nil
+	return &viewerAnswer{*answer, sess.restartToken}, nil
 }
 
 func answerOffer(pc *webrtc.PeerConnection, offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {

@@ -58,6 +58,16 @@ func TestFrameFEC(t *testing.T) {
 	if m, r := count(); m != 100 || r != 11 {
 		t.Fatalf("100-packet frame: %d media, %d repair; want 100, 11", m, r)
 	}
+	// An empty tail probe isn't protected, and the next frame still is.
+	w.Write(&rtp.Header{Version: 2, SSRC: media, SequenceNumber: seq, Timestamp: 300, Padding: true, PaddingSize: 1, PayloadType: 102}, nil, nil)
+	seq++
+	if m, r := count(); m != 1 || r != 0 {
+		t.Fatalf("tail probe: %d media, %d repair; want 1, 0", m, r)
+	}
+	send(3, 400)
+	if m, r := count(); m != 3 || r != 1 {
+		t.Fatalf("frame after a probe: %d media, %d repair; want 3, 1", m, r)
+	}
 	// A retransmission of an old packet passes through but isn't protected
 	// again.
 	w.Write(&rtp.Header{Version: 2, SSRC: media, SequenceNumber: seq - 5, Marker: true, PayloadType: 102}, make([]byte, 1000), nil)
@@ -69,6 +79,16 @@ func TestFrameFEC(t *testing.T) {
 	send(20, 400)
 	if _, r := count(); r != 6 {
 		t.Fatalf("at 10%% loss: %d repair packets, want 6", r)
+	}
+	// A frame abandoned partway has no marker. The next frame's repair
+	// packets must not cover it: ceil(10*0.3)=3, not 6 for all 20.
+	for range 10 {
+		w.Write(&rtp.Header{Version: 2, SSRC: media, SequenceNumber: seq, Timestamp: 500, PayloadType: 102}, make([]byte, 1000), nil)
+		seq++
+	}
+	send(10, 600)
+	if m, r := count(); m != 20 || r != 3 {
+		t.Fatalf("after a partial frame: %d media, %d repair; want 20, 3", m, r)
 	}
 }
 

@@ -49,3 +49,13 @@ func (n *markedNet) ListenPacket(network, addr string) (net.PacketConn, error) {
 	}
 	return c, err
 }
+
+// DialUDP opens the sockets used to reach TURN servers over DTLS.
+func (n *markedNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transport.UDPConn, error) {
+	c, err := net.DialUDP(network, laddr, raddr)
+	if err != nil {
+		return nil, err
+	}
+	setDSCP(c, n.dscp)
+	return c, nil
+}

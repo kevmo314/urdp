@@ -27,6 +27,7 @@ type deliveryMonitor struct {
 	mu                                 sync.Mutex
 	video                              uint32
 	sample                             deliverySample
+	loss                               lossWindow
 	start, firstArrival, latestArrival time.Time
 	baseSend, baseArrival              time.Time
 	low                                time.Duration
@@ -46,6 +47,13 @@ func (d *deliveryMonitor) snapshot() deliverySample {
 	return d.sample
 }
 
+// lastLoss is when feedback last showed congestion loss.
+func (d *deliveryMonitor) lastLoss() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.loss.seen
+}
+
 // TWCC can skip packets when an entire feedback message is lost. Count
 // missing packets only if they were explicitly covered by this feedback.
 func coveredByFeedback(seq uint16, pkts []rtcp.Packet) bool {
@@ -60,6 +68,7 @@ func coveredByFeedback(seq uint16, pkts []rtcp.Packet) bool {
 func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.loss.observe(report, pkts, d.video)
 	for _, p := range report.PacketReports {
 		if !p.IsTWCC || p.SSRC != d.video {
 			continue

@@ -198,6 +198,9 @@ func (f *frameFEC) BindLocalStream(info *interceptor.StreamInfo, writer intercep
 			}
 			group = group[:0] // a gap: start over
 		}
+		if len(group) > 0 && group[0].Timestamp != h.Timestamp {
+			group = group[:0] // the last frame was abandoned partway
+		}
 		started = true
 		group = append(group, rtp.Packet{Header: h.Clone(), Payload: append([]byte(nil), payload...)})
 		nextSeq = h.SequenceNumber + 1
