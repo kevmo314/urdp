@@ -549,6 +549,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		return nil, err
 	}
 	sess := &session{p: p, pc: pc, usb: s.cfg.USB, server: s, restartToken: rand.Text()}
+	sess.stream = sess.newInputStream()
 	m := s.trackStream(sess)
 	closed := make(chan struct{})
 	var closeOnce sync.Once
@@ -556,6 +557,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		closeOnce.Do(func() {
 			close(closed)
 			defer s.untrackStream(m)
+			sess.stream.end() // first: the cursor lock can be held for long
 			s.removeCursorSession(sess)
 			sess.pads.close()
 			p.removeViewer(sess)
@@ -613,7 +615,9 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		case webrtc.PeerConnectionStateDisconnected:
 			// The viewer can't lift a key now, and may come back to this
 			// same session.
-			sess.pause()
+			sess.release()
+			sess.pads.center()
+			s.pauseCompanions(sess, true)
 		}
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
@@ -621,7 +625,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			// earlier was dropped, and a static screen sends nothing else.
 			p.keyframe.Store(true)
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
-			sess.release()
+			sess.stream.end()
 			sess.closeUSB()
 			cleanup()
 		}

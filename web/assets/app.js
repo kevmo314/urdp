@@ -8,6 +8,7 @@ import { setupMobile } from './mobile.js';
 import { gatheringComplete, gamepadChannels } from './peer.js';
 import { restartICE, watchSilence } from './restart.js';
 import { GamepadForwarder } from './gamepads.js';
+import { inputChannels } from './input.js';
 
 const video = document.getElementById('video');
 const gate = document.getElementById('gate');
@@ -27,10 +28,7 @@ function playAudio() {
   });
 }
 enableAudio.onclick = playAudio;
-let pc, input, move, pads, padButtons, micSender, camSender;
-// While looking for a new network path the picture is frozen, so nothing the
-// viewer does is sent.
-let suspended = false;
+let pc, input, inputSender, move, pads, padButtons, micSender, camSender;
 
 function toast(msg) {
   statusEl.textContent = msg;
@@ -68,9 +66,14 @@ async function negotiate(pc) {
   }
   padError = undefined;
   ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
+  gamepads.bind(pads, padButtons);
   statsChannel = pc.createDataChannel('stats', { ordered: false, maxRetransmits: 0, priority: 'very-low' });
-  input = pc.createDataChannel('input', { ordered: true, priority: 'high' });
-  suspended = false;
+  const channels = inputChannels(pc, () => {
+    // Closing the connection closes the channels too. Only recover from losing
+    // them on the live one.
+    setTimeout(() => { if (pc === window.urdpPC && pc.connectionState !== 'closed') reconnect(); }, 500);
+  });
+  ({ input, sender: inputSender } = channels);
   input.onopen = () => scheduleResize(true);
   move = pc.createDataChannel('move', { ordered: false, maxRetransmits: 0, priority: 'medium' });
   move.bufferedAmountLowThreshold = 0;
@@ -81,6 +84,7 @@ async function negotiate(pc) {
   video.style.cursor = 'default';
   input.onmessage = async (e) => {
     const m = JSON.parse(e.data);
+    if (m.t === 'input-ready') return channels.sender.ready();
     if (m.t === 'clipboard' || m.t === 'clipboard-error') return clipboard.receive(e.target, m);
     if (m.t === 'caret' && e.target === input) mobile?.caret(m.c);
     if (m.t === 'ended') sourceGone(m.reason === 'host');
@@ -122,29 +126,26 @@ async function negotiate(pc) {
       playAudio();
     }
   };
-  let restartToken, wasConnected = false, restarting = false, resumeID = 0;
+  let restartToken, wasConnected = false, restarting = false, attempt = 0;
   // Keep the session, and everything on it, when only the network path
   // changed. Fall back to a new one if the host already dropped it.
   const current = () => gate.hidden && pc === window.urdpPC && pc.connectionState !== 'closed';
   const recover = async () => {
-    if (restarting) return;
+    if (restarting || !current()) return;
     restarting = true;
+    channels.sender.suspend();
     let ok = false;
     try {
       reset();
-      suspended = true;
-      ok = await restartICE(pc, restartToken, { offerSDP, current, nextResume: () => ++resumeID });
-      if (ok && current()) {
-        suspended = false;
-        // The host drops input queued before this.
-        send(input, { t: 'resume', id: resumeID });
-        gamepads.resume = resumeID;
-        reset();
-        scheduleResize(true);
-      }
+      ok = await restartICE(pc, restartToken, { offerSDP, current, nextAttempt: () => ++attempt });
     } catch (e) { console.warn('ICE restart:', e); }
-    if (ok) restarting = false;
-    else if (current()) await reconnect(); // replaces pc
+    if (!ok) {
+      if (current()) await reconnect(); // replaces pc
+      return;
+    }
+    restarting = false;
+    if (current()) gamepads.restart = attempt;
+    channels.sender.resume();
   };
   pc.onconnectionstatechange = () => {
     const s = pc.connectionState;
@@ -251,8 +252,9 @@ async function reconnect() {
 
 // ---- input ----
 
+// Input picks its own channel; see input.js.
 function send(ch, msg) {
-  if (suspended && (ch === input || ch === move)) return;
+  if (ch && ch === input) return inputSender.send(msg);
   if (ch?.readyState === 'open') ch.send(JSON.stringify(msg));
 }
 
@@ -393,7 +395,7 @@ function notify(msg) {
   toast(msg);
   setTimeout(() => { if (statusEl.textContent === msg) toast(''); }, 4000);
 }
-const clipboard = setupClipboard(() => suspended ? undefined : input, notify);
+const clipboard = setupClipboard(() => input, notify, m => inputSender.send(m));
 const recorder = setupRecorder(video, notify);
 function flushMeta() {
   const c = clipboard.flushMeta();
@@ -635,7 +637,6 @@ let padStatus, padError;
 padButton.onclick = () => deviceNotice({ dev: 'gamepad', msg: padStatus });
 function pollGamepads() {
   requestAnimationFrame(pollGamepads);
-  if (suspended) return;
   const forwarding = gamepads.poll(pads, padButtons, navigator, performance.now());
   const status = padError || forwarding;
   if (status === padStatus) return;

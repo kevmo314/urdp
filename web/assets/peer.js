@@ -9,7 +9,7 @@ export function gatheringComplete(pc, again = false) {
       resolve();
     };
     // Don't take the end of an earlier, slow gathering for this one's.
-    let started = !again;
+    let started = !again || pc.iceGatheringState === 'gathering';
     const check = () => {
       if (pc.iceGatheringState === 'gathering') started = true;
       if (pc.iceGatheringState === 'complete' && started) done();

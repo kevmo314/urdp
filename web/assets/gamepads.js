@@ -2,28 +2,31 @@
 // controller, including when a lower-index controller disconnects.
 export class GamepadForwarder {
   slots = Array(4).fill(null);
-  resume = 0; // the last ICE restart; the host ignores states from before it
+  restart = 0; // the last ICE restart; the host ignores states from before it
 
   // Send transitions on both paths. The first copy wins, and the reliable
   // channel recovers short taps even if both fast snapshots are lost.
   send(state, transition) {
     const i = state.i;
     if (transition) this.edges[i]++;
-    if (this.resume) state = { ...state, resume: this.resume };
+    if (this.restart) state = { ...state, restart: this.restart };
     const msg = JSON.stringify({ ...state, seq: ++this.seq, edge: this.edges[i] });
     if (transition) this.buttons.send(msg);
     if (this.channel.bufferedAmount < 256) this.channel.send(msg);
   }
 
+  // bind starts over for a new connection's channels.
+  bind(channel, buttons) {
+    this.channel = channel;
+    this.buttons = buttons;
+    this.seq = 0;
+    this.restart = 0;
+    this.edges = this.slots.map(() => 0);
+    this.slots.fill(null);
+  }
+
   poll(channel, buttons, browser, now) {
-    if (channel !== this.channel) {
-      this.channel = channel;
-      this.buttons = buttons;
-      this.seq = 0;
-      this.resume = 0;
-      this.edges = this.slots.map(() => 0);
-      this.slots.fill(null);
-    }
+    if (channel !== this.channel) this.bind(channel, buttons);
     if (channel?.readyState !== 'open' || buttons?.readyState !== 'open') return 'Waiting for the gamepad channel.';
     if (!browser.getGamepads) return 'Gamepad access unavailable. Open the viewer over HTTPS.';
     let devices;

@@ -1,5 +1,5 @@
 // Only accept a host reply for a request made by the focused viewer.
-export function setupClipboard(channel, notify) {
+export function setupClipboard(channel, notify, send = m => channel().send(JSON.stringify(m))) {
   const apple = /Mac|iPhone|iPad/.test(navigator.platform);
   let sequence = 0, pending, meta;
   function transfer(t, c = '') {
@@ -8,12 +8,12 @@ export function setupClipboard(channel, notify) {
       if (ch?.readyState !== 'open') throw Error('Not connected');
       if (pending) throw Error('Clipboard is busy');
       const id = ++sequence;
-      const msg = JSON.stringify({ t, id, c });
+      const msg = { t, id, c };
       const bytes = new TextEncoder();
-      if (bytes.encode(c).length > 32768 || bytes.encode(msg).length > 64000) {
+      if (bytes.encode(c).length > 32768 || bytes.encode(JSON.stringify(msg)).length > 64000) {
         throw Error('Clipboard text too large (32 KiB maximum)');
       }
-      ch.send(msg);
+      send(msg);
       const timer = setTimeout(() => cancel('Clipboard timed out'), 5000);
       pending = { id, ch, resolve, reject, timer };
     });

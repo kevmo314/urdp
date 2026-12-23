@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { listener, restartICE, watchSilence } from '../web/assets/restart.js';
+import { pathFinder, restartICE, watchSilence } from '../web/assets/restart.js';
 
 class Peer extends EventTarget {
   connectionState = 'disconnected';
@@ -44,8 +44,8 @@ const stats = ([id, pair], selected, ufrag) => new Map([
   ['l', { type: 'local-candidate', id: 'l', usernameFragment: ufrag }],
   ['t', { type: 'transport', id: 't', selectedCandidatePairId: selected }],
 ]);
-let resume = 0;
-const options = { offerSDP: sdp => sdp, current: () => true, nextResume: () => ++resume };
+let attempt = 0;
+const options = { offerSDP: sdp => sdp, current: () => true, nextAttempt: () => ++attempt };
 
 test('retries with fresh candidates until the host is reachable', async (t) => {
   const pc = new Peer(), bodies = [];
@@ -56,7 +56,7 @@ test('retries with fresh candidates until the host is reachable', async (t) => {
     return { ok: true, json: async () => ({ type: 'answer', sdp: 'answer' }) };
   });
   assert.equal(await restartICE(pc, 'secret', options), true);
-  assert.deepEqual(bodies.at(-1), { type: 'offer', sdp: 'offer 3\na=ice-ufrag:u3 candidate', restart: 'secret', resume: 3 });
+  assert.deepEqual(bodies.at(-1), { type: 'offer', sdp: 'offer 3\na=ice-ufrag:u3 candidate', restart: 'secret', attempt: 3 });
   assert.equal(pc.listeners, 0);
   assert.equal(pc.answer.sdp, 'answer');
 });
@@ -87,22 +87,45 @@ test('waits for a slow host, repeating the same offer', async (t) => {
   assert.ok(signals.every(s => s.aborted));
 });
 
-test('only the path in use counts as hearing the host', async () => {
-  let report;
-  const pc = { getStats: async () => report };
-  const heard = listener(pc, 'new');
-  const pair = (n, state = 'succeeded') => ['p', { state, localCandidateId: 'l', requestsReceived: n }];
-  report = stats(pair(1), 'other', 'new');
-  assert.equal(await heard(), false, 'not selected');
-  report = stats(pair(2), 'p', 'old');
-  assert.equal(await heard(), false, 'previous path');
-  report = stats(pair(3, 'in-progress'), 'p', 'new');
-  assert.equal(await heard(), false, 'unproven');
-  report = stats(pair(3), 'p', 'new');
-  assert.equal(await heard(), false, 'nothing arrived');
-  report = stats(pair(4), 'p', 'new');
-  assert.equal(await heard(), true);
+test('only data on a working path of the new restart counts', async () => {
+  const pair = (more) => ['p', { state: 'succeeded', localCandidateId: 'l', requestsReceived: 1, ...more }];
+  const found = (report, old = []) => pathFinder({ getStats: async () => report }, 'new', new Set(old))();
+  assert.equal(await found(stats(pair(), 'p', 'new')), true);
+  assert.equal(await found(stats(pair(), 'other', 'new')), false, 'not selected');
+  assert.equal(await found(stats(pair(), 'p', 'old')), false, 'previous path');
+  assert.equal(await found(stats(pair({ state: 'in-progress' }), 'p', 'new')), false, 'unproven');
+  assert.equal(await found(stats(pair({ requestsReceived: 0 }), 'p', 'new')), false, 'nothing arrived');
+  // Browsers that report less.
+  assert.equal(await found(stats(pair({ nominated: true }), undefined, undefined)), true);
+  assert.equal(await found(stats(pair({ nominated: true }), undefined, undefined), ['p']), false, 'pair from before');
 });
+
+test('traffic on any pair is a sign of life, and a replaced connection is left alone', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0, n = 0, live = true, lost = 0, open = true;
+  t.mock.method(performance, 'now', () => now);
+  const pc = { getStats: async () => {
+    if (live) n++;
+    else if (now > 12000) open = false; // replaced meanwhile
+    return stats(['p', { nominated: true, bytesReceived: n }]);
+  } };
+  watchSilence(pc, { current: () => open, lost: async () => { lost++; } });
+  const run = async (until) => {
+    while (now < until) {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      now += 100;
+      t.mock.timers.tick(100);
+    }
+  };
+  await run(10000);
+  live = false;
+  await run(12000);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  now = 20000;
+  await run(22000);
+  assert.equal(lost, 0);
+});
+
 
 test('gives up at once when the host has dropped the session', async (t) => {
   const pc = new Peer();

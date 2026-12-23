@@ -110,11 +110,11 @@ func (v *restartViewer) post(path, sdp string, fields map[string]any) (int, view
 	return res.StatusCode, answer
 }
 
-func (v *restartViewer) restart(sdp string, resume int) (int, viewerAnswer) {
+func (v *restartViewer) restart(sdp string, attempt int) (int, viewerAnswer) {
 	v.t.Helper()
 	fields := map[string]any{"restart": v.token}
-	if resume != 0 {
-		fields["resume"] = resume
+	if attempt != 0 {
+		fields["attempt"] = attempt
 	}
 	return v.post("/api/restart", sdp, fields)
 }
@@ -198,7 +198,6 @@ func TestICERestart(t *testing.T) {
 		time.Sleep(500 * time.Millisecond) // the host's minimum interval
 	}
 	v.keys("KeyB", "KeyB") // released
-	// Viewers from before "resume" don't send it.
 	v.send(v.dc, `{"t":"kd","c":"KeyC"}`)
 	v.keys("KeyB", "KeyB", "KeyC")
 	v.s.mu.Lock()
@@ -213,6 +212,8 @@ func TestRestartOnlyChangesICE(t *testing.T) {
 	v := newRestartViewer(t)
 	pc := v.session().pc
 	before := len(pc.GetTransceivers())
+	v.send(v.dc, `{"t":"kd","c":"KeyB"}`)
+	v.keys("KeyB")
 	candidate := func(i int) string {
 		return fmt.Sprintf("a=candidate:%d 1 udp 2130706431 192.0.2.%d %d typ host\r\n", i, i%250+1, 1024+i)
 	}
@@ -221,23 +222,46 @@ func TestRestartOnlyChangesICE(t *testing.T) {
 		t.Errorf("unchanged credentials: %d", status)
 	}
 
+	refuse := func(what, sdp string) {
+		t.Helper()
+		if status, _ := v.restart(sdp, 1); status != http.StatusConflict {
+			t.Errorf("%s: %d", what, status)
+		}
+	}
 	sdp := v.offer(true)
+	// Pion reads the first section in the bundle. Changing another one isn't
+	// a restart, and would add these candidates to the current path.
+	i := strings.LastIndex(same, "a=ice-pwd:")
+	refuse("only unused credentials changed", same[:i]+"a=ice-pwd:0123456789012345678901234\r\n"+candidate(1)+same[i+strings.Index(same[i:], "\r\n")+2:])
+	refuse("no credentials", regexp.MustCompile(`a=ice-(ufrag|pwd):\S+\r\n`).ReplaceAllString(sdp, ""))
+	refuse("no password", regexp.MustCompile(`a=ice-pwd:\S+\r\n`).ReplaceAllString(sdp, ""))
 	video := sdp[strings.Index(sdp, "m=video"):]
 	if end := strings.Index(video[1:], "m="); end >= 0 {
 		video = video[:end+1]
 	}
 	extra := sdp + regexp.MustCompile(`a=mid:\S+`).ReplaceAllString(video, "a=mid:extra")
-	if status, _ := v.restart(extra, 2); status != http.StatusConflict {
-		t.Errorf("added media: %d", status)
+	refuse("added media", extra)
+	// None of that touched the session.
+	v.keys("KeyB")
+	sess := v.session()
+	v.s.cursorMu.Lock()
+	if sess.cursorPaused {
+		t.Error("a refused restart paused companions")
+	}
+	v.s.cursorMu.Unlock()
+	if st := pc.ConnectionState(); st != webrtc.PeerConnectionStateConnected {
+		t.Errorf("connection is %s after refused restarts", st)
 	}
 
 	// Renaming a section would add one too, so its name is ignored. Extra
-	// candidates are left out.
+	// and invalid candidates are left out.
 	var many strings.Builder
+	many.WriteString("a=candidate:nonsense\r\n")
 	for i := range 500 {
 		many.WriteString(candidate(i))
 	}
-	renamed := strings.Replace(sdp, "a=mid:0\r\n", "a=mid:other\r\n"+many.String(), 1)
+	renamed := strings.Replace(sdp, "a=mid:0\r\n", "a=mid:0\r\n"+many.String(), 1)
+	renamed = strings.Replace(renamed, "a=mid:1\r\n", "a=mid:other\r\n", 1)
 	status, answer := v.restart(renamed, 3)
 	if status != http.StatusOK {
 		t.Fatalf("restart: %d", status)
@@ -250,7 +274,7 @@ func TestRestartOnlyChangesICE(t *testing.T) {
 		t.Errorf("repeat: %d, same answer %v", status, again.SDP == answer.SDP)
 	}
 	v.answer(answer)
-	next, sess := v.offer(true), v.session()
+	next := v.offer(true)
 	sess.restartMu.Lock()
 	sess.lastRestart = time.Now()
 	sess.restartMu.Unlock()
@@ -279,8 +303,9 @@ func TestRestartOnlyChangesICE(t *testing.T) {
 	}
 }
 
-// What the viewer did at a frozen picture must not reach the host later.
-func TestRestartDropsStaleInput(t *testing.T) {
+// The host may not have noticed the silence that made the viewer restart.
+// See TestInputStream* for events on the ordered stream.
+func TestRestartLetsGo(t *testing.T) {
 	pad := &fakePad{states: make(chan vdev.GamepadState, 16)}
 	v := newRestartViewer(t, func(c *Config) { c.OpenGamepad = func() (vdev.Gamepad, error) { return pad, nil } })
 	held := func(want float64) {
@@ -303,7 +328,6 @@ func TestRestartDropsStaleInput(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("restart: %d", status)
 	}
-	// The host may never see "disconnected" when the viewer notices first.
 	v.keys("KeyA", "KeyA")
 	held(0)
 	v.s.cursorMu.Lock()
@@ -313,19 +337,10 @@ func TestRestartDropsStaleInput(t *testing.T) {
 		t.Error("companions still control a desktop nobody sees")
 	}
 
-	v.send(v.dc, `{"t":"kd","c":"KeyB"}`)
-	v.send(v.pad, `{"i":0,"seq":2,"b":[1]}`)
 	v.answer(answer)
-	v.send(v.dc, `{"t":"resume","id":1}`)
-	v.send(v.dc, `{"t":"kd","c":"KeyC"}`)
-	v.keys("KeyA", "KeyA", "KeyC")
-	select {
-	case st := <-pad.states:
-		t.Errorf("stale pad update %v", st.Buttons)
-	default:
-	}
-	v.send(v.pad, `{"i":0,"seq":3,"resume":1,"b":[1]}`)
-	held(1)
+	v.send(v.pad, `{"i":0,"seq":2,"b":[1]}`) // from before the restart
+	v.send(v.pad, `{"i":0,"seq":3,"restart":1,"b":[0.5]}`)
+	held(0.5)
 	waitFor(t, "companions to resume", func() bool {
 		v.s.cursorMu.Lock()
 		defer v.s.cursorMu.Unlock()
