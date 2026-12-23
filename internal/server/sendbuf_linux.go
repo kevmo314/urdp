@@ -25,10 +25,7 @@ var checkSendBuffer sync.Once
 // is full. A socket's default buffer is the same size, so it can fill first.
 // Writes then block, and with them the encoder loop all viewers share.
 func growSendBuffer(c *net.UDPConn) {
-	size := sendBuffer
-	if limit := readInt("/proc/sys/net/core/wmem_max"); limit > 0 {
-		size = min(size, limit)
-	}
+	size := min(sendBuffer, readInt("/proc/sys/net/core/wmem_max"))
 	if sendBufferSize(c) < 2*size { // the host's default may be larger
 		_ = c.SetWriteBuffer(size)
 	}

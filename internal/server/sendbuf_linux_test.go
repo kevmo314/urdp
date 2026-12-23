@@ -46,7 +46,7 @@ func TestVanishedViewerDoesNotBlockSends(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	if outer := os.Getenv(inside); outer == "" || outer == namespace {
+	if outer := os.Getenv(inside); !strings.HasPrefix(outer, "net:[") || outer == namespace {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestVanishedViewerDoesNotBlockSends$", "-test.v")
 		cmd.Env = append(os.Environ(), inside+"="+namespace)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
