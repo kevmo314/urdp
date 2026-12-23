@@ -74,7 +74,9 @@ type xtest struct {
 
 // New returns an XTest-based injector for the X display in $DISPLAY.
 func New() (Injector, error) {
-	xlib.Init()
+	if !xlib.Init() {
+		return nil, errors.New("xtest: cannot open display or XTEST unavailable")
+	}
 	d := C.xt_open()
 	if d == nil {
 		return nil, errors.New("xtest: cannot open display or XTEST unavailable")
