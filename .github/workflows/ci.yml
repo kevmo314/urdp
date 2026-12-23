@@ -58,6 +58,8 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: Test
         run: xvfb-run -a -s "-screen 0 1280x720x24 -noreset" go test -race ./...
+      - name: Test without MIT-SHM
+        run: xvfb-run -a -s "-screen 0 1280x720x24 -noreset -extension MIT-SHM" go test -race -v -run TestListDisplaysConcurrently ./internal/capture
       - name: Build
         run: go build -o urdp .
       - name: End-to-end latency (Chrome)
