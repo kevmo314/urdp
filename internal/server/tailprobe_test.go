@@ -227,20 +227,21 @@ func TestTailProbeIsIdentical(t *testing.T) {
 	})
 	outer := (&tailProbe{network: network, outer: true}).BindLocalStream(info, stamp)
 
-	write := func(w interceptor.RTPWriter, seq uint16, payload string) {
-		h := rtp.Header{Version: 2, SSRC: 7, SequenceNumber: seq, Timestamp: 90, Marker: true}
+	write := func(w interceptor.RTPWriter, ssrc uint32, seq uint16, payload string) {
+		h := rtp.Header{Version: 2, SSRC: ssrc, SequenceNumber: seq, Timestamp: 90, Marker: true}
 		if _, err := w.Write(&h, []byte(payload), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write(outer, 65535, "a")
-	write(outer, 0, "b")
-	write(stamp, 65535, "a") // retransmitted without RTX
-	write(outer, 0, "b")     // the probe
-	if len(sent) != 4 || !bytes.Equal(sent[3], sent[1]) {
+	write(outer, 7, 65535, "a")
+	write(outer, 7, 0, "b")
+	write(stamp, 7, 65535, "a") // retransmitted without RTX
+	write(stamp, 8, 100, "c")   // RTX or FlexFEC
+	write(outer, 7, 0, "b")     // the probe
+	if len(sent) != 5 || !bytes.Equal(sent[4], sent[1]) {
 		t.Fatalf("probe differs from its packet: %x", sent)
 	}
-	if n != 3 {
-		t.Fatalf("%d packets numbered, want 3", n)
+	if n != 4 {
+		t.Fatalf("%d packets numbered, want 4", n)
 	}
 }

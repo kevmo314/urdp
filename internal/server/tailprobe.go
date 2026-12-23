@@ -36,14 +36,16 @@ type tailProbe struct {
 // lastSent repeats the newest packet of a stream.
 type lastSent struct {
 	interceptor.RTPWriter
+	ssrc   uint32
 	mu     sync.Mutex
 	header *rtp.Header
 }
 
 func (l *lastSent) Write(h *rtp.Header, payload []byte, a interceptor.Attributes) (int, error) {
 	l.mu.Lock()
-	// Without RTX, retransmissions of older packets come through here too.
-	if l.header == nil || seqBefore(l.header.SequenceNumber, h.SequenceNumber) {
+	// RTX and FlexFEC packets come through here too, numbered separately, and
+	// without RTX so do retransmissions of older packets.
+	if h.SSRC == l.ssrc && (l.header == nil || seqBefore(l.header.SequenceNumber, h.SequenceNumber)) {
 		c := h.Clone()
 		l.header = &c
 	}
@@ -69,7 +71,7 @@ func (t *tailProbe) BindLocalStream(info *interceptor.StreamInfo, w interceptor.
 		return w
 	}
 	if !t.outer {
-		l := &lastSent{RTPWriter: w}
+		l := &lastSent{RTPWriter: w, ssrc: info.SSRC}
 		t.network.Store(info.SSRC, l)
 		return l
 	}
