@@ -56,6 +56,9 @@ type Config struct {
 	// NAT1To1IPs advertises these IPs as host candidates, for hosts
 	// behind 1:1 NAT (e.g. WSL2, containers).
 	NAT1To1IPs []string
+	// DSCP marks stream packets with this class on hosts that support it;
+	// 0 leaves them unmarked. See DefaultDSCP.
+	DSCP int
 	// USB attaches viewers' WebUSB devices to this host (-usb); nil
 	// disables USB passthrough.
 	USB usbip.Attacher
@@ -332,6 +335,12 @@ func peerSettings(cfg Config) webrtc.SettingEngine {
 	se.SetICETimeouts(3*time.Second, 6*time.Second, time.Second)
 	if len(cfg.NAT1To1IPs) > 0 {
 		se.SetNAT1To1IPs(cfg.NAT1To1IPs, webrtc.ICECandidateTypeHost)
+	}
+	if canMark && cfg.DSCP > 0 {
+		// Without it pion uses its own unmarked network.
+		if n, err := newMarkedNet(cfg.DSCP); err == nil {
+			se.SetNet(n)
+		}
 	}
 	return se
 }

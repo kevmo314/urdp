@@ -38,6 +38,7 @@ func main() {
 		audioKbps  = flag.Int("audio", 128, "Opus bitrate in kbps (0 disables audio)")
 		stun       = flag.String("stun", "", "comma-separated STUN/TURN URLs, e.g. stun:stun.l.google.com:19302")
 		nat1to1    = flag.String("nat1to1", "", "comma-separated public IPs to advertise as host candidates")
+		dscp       = flag.Int("dscp", server.DefaultDSCP, "DSCP value for stream packets on Linux and macOS hosts, so Wi-Fi and routers can prioritize them (0 disables)")
 		hosts      = flag.String("hosts", "", "comma-separated hostnames clients may use to reach the server (IPs and localhost are always allowed)")
 		codecs     = flag.String("codecs", "h264,h265,av1,vp9,vp8", "video codec preference; viewers can also ask for one with ?codec=")
 		backend    = flag.String("encoder", "", `encoder backend: "" for automatic (hardware first), "hardware", "software", or a name such as "x264"`)
@@ -108,7 +109,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if *dscp < 0 || *dscp > 63 {
+		log.Fatal("-dscp must be between 0 and 63")
+	}
 	cfg := server.Config{
+		DSCP:      *dscp,
 		WebFS:     web,
 		Settings:  hostSettings,
 		Encoder:   encoder.Options{FPS: *fps, BitrateKbps: *bitrate, KeyintSeconds: *keyint, Backend: *backend},
