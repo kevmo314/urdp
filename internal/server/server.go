@@ -272,6 +272,7 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	}
 	ir.Add(videoFeedbackFactory{feedback})
 	router := &feedbackRouter{}
+	pacer := newVideoPacer(maxBps)
 	delivery := &deliveryMonitor{}
 	delivery.link.capBps = maxBps
 	gccFactory, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
@@ -280,10 +281,9 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 			if err != nil {
 				return nil, err
 			}
-			return &repairBWE{BandwidthEstimator: estimator, router: router, delivery: delivery}, nil
+			return &repairBWE{BandwidthEstimator: estimator, router: router, delivery: delivery, pacer: pacer}, nil
 		}
-		// No pacer: smoothing packets out would add queueing delay to
-		// every frame, the opposite of what we want on a LAN.
+		// Not GCC's own pacer, which would also delay retransmissions.
 		estimator, err := gcc.NewSendSideBWE(
 			gcc.SendSideBWEInitialBitrate(maxBps),
 			gcc.SendSideBWEMinBitrate(minBitrate),
@@ -293,7 +293,7 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 		if err != nil {
 			return nil, err
 		}
-		return &repairBWE{BandwidthEstimator: estimator, router: router, delivery: delivery}, nil
+		return &repairBWE{BandwidthEstimator: estimator, router: router, delivery: delivery, pacer: pacer}, nil
 	})
 	if err != nil {
 		return nil, nil, err
@@ -323,6 +323,11 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	}
 	if err := webrtc.ConfigureTWCCSender(m, ir); err != nil {
 		return nil, nil, err
+	}
+	// Without congestion control nothing would keep the pace up with the
+	// encoder, and a data channel carries no RTP video.
+	if !cfg.linkChannel && os.Getenv("URDP_NO_CC") == "" {
+		ir.Add(pacer)
 	}
 	ir.Add(playoutDelayFactory{})
 
@@ -587,6 +592,10 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	}
 	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: s.cfg.ICEServers})
 	if err != nil {
+		// Pion doesn't close the interceptors it built.
+		if b, ok := bwe().(*repairBWE); ok && b.pacer.i != nil {
+			_ = b.pacer.i.Close()
+		}
 		s.release(p)
 		return nil, err
 	}

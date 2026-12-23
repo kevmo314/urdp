@@ -125,6 +125,9 @@ func (p *pipeline) targetKbps(sentBps int) int {
 		v.path.observe(delivery, overuse, v.rc.cap < limit*9/10)
 		if b, ok := v.bwe.(*repairBWE); ok {
 			c = b.delivery.budget(c, limit, overuse, v.path.active(now))
+			// An encoder that can't get down to the cap would otherwise fill
+			// the pacer's queue, which congestion control doesn't see.
+			b.setPace(max(v.rc.cap, sentBps))
 		}
 		v.budget = c
 		target = min(target, c)

@@ -36,6 +36,7 @@ type repairBWE struct {
 	delivery *deliveryMonitor
 	rtx, fec repairStats
 	router   *feedbackRouter
+	pacer    *videoPacer
 }
 
 type repairStats struct {
