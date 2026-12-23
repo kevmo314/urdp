@@ -20,6 +20,7 @@ type session struct {
 	reportMu sync.Mutex
 	report   json.RawMessage
 	pace     decodePace // guarded by reportMu
+	phase    phaseAlign // guarded by reportMu
 
 	server       *Server
 	cursorIDs    map[uint64]bool
@@ -61,6 +62,16 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 		// The viewer's own timing (jitter buffers, playout delay), shown
 		// in /api/stats for diagnosing latency it alone can measure.
 		dc.OnMessage(func(m webrtc.DataChannelMessage) {
+			if r, ok := parsePhaseReport(m.Data); ok {
+				interval := time.Second
+				if s.p != nil {
+					interval = s.p.captureInterval(time.Now())
+				}
+				s.reportMu.Lock()
+				s.phase.observe(time.Now(), r, interval)
+				s.reportMu.Unlock()
+				return
+			}
 			if len(m.Data) <= 4096 && json.Valid(m.Data) {
 				s.reportMu.Lock()
 				s.report = append(json.RawMessage(nil), m.Data...)

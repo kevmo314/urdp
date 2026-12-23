@@ -8,6 +8,7 @@ import { setupMobile } from './mobile.js';
 import { gatheringComplete, gamepadChannels } from './peer.js';
 import { restartICE, watchSilence } from './restart.js';
 import { GamepadForwarder } from './gamepads.js';
+import { reportVsync } from './vsync.js';
 
 const video = document.getElementById('video');
 const gate = document.getElementById('gate');
@@ -818,6 +819,14 @@ if (probe) {
     if (lat < 1000) probeLatency.push(lat);
   };
   video.requestVideoFrameCallback(read);
+}
+
+// ?align (experimental): report how long frames wait for this display, so
+// the host can time its captures to arrive just before a refresh.
+if (new URLSearchParams(location.search).has('align')) {
+  reportVsync(video, (vsync) => {
+    if (!smooth && statsChannel?.readyState === 'open' && !statsChannel.bufferedAmount) statsChannel.send(JSON.stringify({ vsync }));
+  });
 }
 
 function probeStats() {

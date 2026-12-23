@@ -73,6 +73,15 @@ func (s *windowsSource) SetFrameInterval(interval time.Duration) bool {
 	return interval > 0
 }
 
+// Nudge shifts the capture clock without disturbing its rate.
+func (s *windowsSource) Nudge(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.next.IsZero() {
+		s.next = s.next.Add(d)
+	}
+}
+
 func (s *windowsSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	if wait > 0 && !s.next.IsZero() {

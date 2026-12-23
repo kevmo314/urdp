@@ -568,6 +568,16 @@ func (s *x11Source) SetFrameInterval(interval time.Duration) bool {
 	return true
 }
 
+// Nudge shifts the capture clock without disturbing its rate. An update on
+// an idle screen is still captured at once.
+func (s *x11Source) Nudge(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.g != nil && s.g.next_us != 0 {
+		s.g.next_us += C.int64_t(d.Microseconds())
+	}
+}
+
 func (s *x11Source) stamp() {
 	if age := C.presentation_age(s.g); age >= 0 {
 		s.frame.Time = time.Now().Add(-time.Duration(age) * time.Microsecond)

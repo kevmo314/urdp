@@ -322,10 +322,14 @@ func (p *pipeline) run() {
 			timer.Reset(0)
 			continue
 		}
+		nudge := p.phaseNudge()
 		if sourcePaced {
+			if src, ok := p.src.(interface{ Nudge(time.Duration) }); ok && nudge != 0 {
+				src.Nudge(nudge)
+			}
 			timer.Reset(0)
 		} else {
-			deadline = nextCapture(deadline, captureStart, t0, interval)
+			deadline = nextCapture(deadline, captureStart, t0, interval).Add(nudge)
 			timer.Reset(time.Until(deadline))
 		}
 		t1 := time.Now()
