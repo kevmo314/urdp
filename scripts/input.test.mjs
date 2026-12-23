@@ -24,9 +24,9 @@ function setup({ ready = true } = {}) {
     send(m) { this.sent.push(JSON.parse(m)); },
   });
   const reliable = channel(), fast = channel();
-  const h = { reliable, fast, advance, failed: 0, sleep: ms => { now += ms; }, timers: () => timers.length };
-  h.sender = new InputSender(reliable, fast, () => h.failed++, clock);
-  h.ack = (p, ack) => fast.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ p, ack }) }));
+  const h = { reliable, fast, advance, failed: 0, restarted: 0, sleep: ms => { now += ms; }, timers: () => timers.length };
+  h.sender = new InputSender(reliable, fast, () => h.failed++, () => h.restarted++, clock);
+  h.ack = (p, ack, g) => fast.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ p, ack, g }) }));
   if (ready) { h.sender.ready(); reliable.sent = []; }
   return h;
 }
@@ -360,21 +360,79 @@ test('packet limits count UTF-8 bytes', () => {
   assert(wire.reduce((a, b) => a + b) < 10 * 1200);
 });
 
-test('input during an ICE restart is dropped, and a reset follows it', () => {
+test('nothing from before or during an ICE restart is sent after it', () => {
   const h = setup();
-  h.sender.send({ t: 'kd', c: 'KeyA' }); // just before the path is lost
+  h.sender.send({ t: 'reset' }); // an ordinary one, just before the path is lost
+  h.sender.send({ t: 'd', b: 0 });
+  h.sender.send({ t: 'paste', id: 1, c: 'x' });
   h.advance(3000);
   h.sender.suspend();
-  h.sender.send({ t: 'kd', c: 'KeyB' });
-  h.advance(18000);
-  assert.equal(h.failed, 0); // not a stall
   h.fast.sent = [];
+  h.sender.send({ t: 'kd', c: 'KeyB' });
+  h.ack(1, 0, 2); // the host noticed too
+  h.advance(18000);
+  assert.deepEqual([h.failed, h.fast.sent.length, h.timers(), h.restarted], [0, 0, 0, 0]);
+  h.sender.onrestart = () => { h.restarted++; h.sender.send({ t: 'reset' }); }; // still suspended
   h.sender.resume();
-  assert.deepEqual(h.fast.sent[0].e, [{ t: 'kd', c: 'KeyA' }, { t: 'reset' }]); // at once
-  h.advance(9900);
-  assert.equal(h.failed, 0);
-  h.advance(200);
-  assert.equal(h.failed, 1);
-  h.sender.resume();
-  assert.deepEqual([h.failed, h.timers()], [1, 0]);
+  h.sender.send({ t: 'kd', c: 'KeyC' });
+  h.advance(3);
+  const last = h.fast.sent.at(-1);
+  assert.equal(h.restarted, 1);
+  assert(last.g > 100); // ahead of the host, however often it moved on
+  assert.deepEqual([last.s, last.e], [1, [{ t: 'reset' }, { t: 'kd', c: 'KeyC' }]]);
+  h.sender.send({ t: 'paste', id: 2, c: 'y' });
+  assert.equal(h.reliable.sent.at(-1).g, last.g);
+  h.ack(1, 1, 2); // an old ack says nothing about this generation
+  assert.equal(h.sender.queue.length, 3);
+});
+
+test('the host can start a new generation', () => {
+  const h = setup();
+  h.sender.send({ t: 'kd', c: 'ControlLeft' });
+  h.ack(1, 1);
+  h.sender.send({ t: 'kd', c: 'KeyS' });
+  h.ack(2, 0, 1); // it has released Ctrl
+  assert.deepEqual([h.restarted, h.sender.queue.length, h.timers()], [1, 0, 0]);
+  h.ack(3, 0, 1);
+  assert.equal(h.restarted, 1);
+  h.advance(100);
+  h.sender.send({ t: 'kd', c: 'KeyA' });
+  const { g, s, e } = h.fast.sent.at(-1);
+  assert.deepEqual([g, s, e], [1, 1, [{ t: 'kd', c: 'KeyA' }]]);
+});
+
+test('acknowledgements for events never sent are ignored, and long round trips are clamped', () => {
+  const h = setup();
+  for (let i = 0; i < 5000; i++) h.sender.send({ t: 'text', c: 'x' });
+  h.ack(1, 5000);
+  assert.equal(h.sender.queue.length, 5000);
+  h.sleep(3600000);
+  h.ack(1, 1);
+  assert.equal(h.sender.queue.length, 4999);
+  assert(h.sender.rtt < 1000);
+});
+
+test('pastes stay within what the host holds', () => {
+  const h = setup();
+  for (let id = 0; id < 8; id++) h.sender.send({ t: 'paste', id, c: 'x' });
+  assert.throws(() => h.sender.send({ t: 'paste', id: 8, c: 'x' }), /busy/);
+  assert.equal(h.reliable.sent.length, 8);
+  h.advance(3);
+  h.ack(h.sender.packet, 1);
+  h.sender.send({ t: 'paste', id: 9, c: 'x' });
+  assert.equal(h.reliable.sent.length, 9);
+});
+
+test('congestion does not cause a flush for every event', () => {
+  const h = setup();
+  h.fast.bufferedAmount = 1e5;
+  h.sender.send({ t: 'text', c: 'x' });
+  let flushes = 0;
+  const flush = h.sender.flush;
+  h.sender.flush = function () { flushes++; flush.call(this); };
+  for (let i = 0; i < 1000; i++) h.sender.send({ t: 'text', c: 'x' });
+  assert.equal(flushes, 0);
+  h.fast.bufferedAmount = 0;
+  h.advance(25);
+  assert(h.fast.sent.length > 0);
 });

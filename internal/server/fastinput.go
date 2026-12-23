@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
-	"time"
 
 	"github.com/pion/webrtc/v4"
 
@@ -30,25 +29,33 @@ const (
 	maxFastAhead = 1024
 	maxPastes    = 8
 	maxInputStep = 64
-	// maxSkip is how long input is ignored after an ICE restart, in case the
-	// viewer's reset came first. By then a viewer has given up on old input.
-	maxSkip = 10 * time.Second
+	maxAckBuffer = 8192 // about 200 acknowledgements
 )
 
 type fastPacket struct {
 	ID     uint64        `json:"p"` // echoed in the ack, to measure round trips
+	Gen    uint64        `json:"g"`
 	First  uint64        `json:"s"` // sequence number of Events[0], from 1
 	Events []input.Event `json:"e"`
 }
 
 type fastAck struct {
 	ID  uint64 `json:"p"`
+	Gen uint64 `json:"g,omitempty"`
 	Seq uint64 `json:"ack"`
+}
+
+// reliableInput is a message on the reliable channel. Only paste-text has a
+// generation.
+type reliableInput struct {
+	input.Event
+	Gen uint64 `json:"g"`
 }
 
 // inputChannel is the part of a webrtc.DataChannel the stream uses.
 type inputChannel interface {
 	ReadyState() webrtc.DataChannelState
+	BufferedAmount() uint64
 	SendText(string) error
 	Close() error
 }
@@ -60,6 +67,12 @@ type inputChannel interface {
 //
 // Pasted text is too big for a packet. It comes on the reliable channel, and
 // the paste event waits for it.
+//
+// Sequences belong to a generation. Whenever the host lifts what's held
+// because the viewer may be cut off, it moves to the next one, drops
+// everything from older ones and says so in its acknowledgements. A viewer
+// that hears of a newer generation, or starts a newer one itself, discards
+// what it hasn't seen applied and starts again at sequence 1.
 //
 // Pion reports what happens to the two channels from separate goroutines, in
 // any order. All of it is serialized by mu, the owner's lock:
@@ -83,25 +96,28 @@ type inputStream struct {
 	fastLost       bool
 	ended          bool
 
-	seq     uint64 // last event applied
+	gen     uint64
+	seq     uint64 // last event applied in this generation
 	pending map[uint64]input.Event
 	pastes  map[uint32]string
-
-	skipUntil time.Time // see restarted
 }
 
-// restarted runs when the viewer moves to a new network path. It releases
-// what's held, since nothing that happened to a key meanwhile arrived. The
-// viewer still repeats older input then, which would run without the
-// modifiers and buttons it was meant for, so skip events up to the viewer's
-// reset. Viewers send that once they've recovered, and nothing before it.
+// restarted lifts what's held and moves to the next generation, because the
+// viewer was or may have been cut off. Older input would run without the
+// modifiers and buttons it was meant for, or at a screen its user never saw.
 func (s *inputStream) restarted() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.release()
-	if s.started {
-		s.skipUntil = time.Now().Add(maxSkip)
+	if s.announced {
+		s.restartLocked(s.gen + 1)
+	} else {
+		s.release()
 	}
+}
+
+func (s *inputStream) restartLocked(gen uint64) {
+	s.release()
+	s.gen, s.seq, s.pending, s.pastes = gen, 0, nil, nil
 }
 
 // addReliable and addFast register a channel, and report whether to use it.
@@ -176,7 +192,7 @@ func (s *inputStream) end() {
 }
 
 // onReliable applies a message from the reliable channel.
-func (s *inputStream) onReliable(e input.Event) {
+func (s *inputStream) onReliable(e reliableInput) {
 	s.mu.Lock()
 	switch {
 	case s.ended:
@@ -188,14 +204,24 @@ func (s *inputStream) onReliable(e input.Event) {
 	case e.Type == "input-start":
 		s.started = true
 	case e.Type == "paste-text":
+		if e.Gen < s.gen {
+			break
+		}
+		if e.Gen > s.gen {
+			s.restartLocked(e.Gen)
+		}
+		if len(s.pastes) >= maxPastes {
+			// Viewers don't do this. Its paste event could never be applied.
+			s.mu.Unlock()
+			s.end()
+			return
+		}
 		if s.pastes == nil {
 			s.pastes = make(map[uint32]string)
 		}
-		if len(s.pastes) < maxPastes {
-			s.pastes[e.ID] = e.Code
-		}
+		s.pastes[e.ID] = e.Code
 	default:
-		s.apply(e)
+		s.apply(e.Event)
 	}
 	s.mu.Unlock()
 	s.pump()
@@ -218,10 +244,16 @@ func (s *inputStream) onFast(data []byte) error {
 		s.mu.Unlock()
 		return nil
 	}
+	if p.Gen > s.gen {
+		s.restartLocked(p.Gen)
+	}
 	if s.pending == nil {
 		s.pending = make(map[uint64]input.Event)
 	}
 	for i, e := range p.Events {
+		if p.Gen < s.gen {
+			break // the ack tells the viewer
+		}
 		if seq := p.First + uint64(i); seq > s.seq && seq-s.seq <= maxFastAhead {
 			s.pending[seq] = e
 		}
@@ -231,14 +263,15 @@ func (s *inputStream) onFast(data []byte) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ended {
+	// Acks are cumulative, and the viewer repeats what a missing one would
+	// have covered. Don't queue them for a viewer that isn't reading.
+	if s.ended || s.fast.BufferedAmount() > maxAckBuffer {
 		return nil
 	}
-	ack, err := json.Marshal(fastAck{ID: p.ID, Seq: s.seq})
+	ack, err := json.Marshal(fastAck{ID: p.ID, Gen: s.gen, Seq: s.seq})
 	if err != nil {
 		return err
 	}
-	// The viewer repeats what an unsent ack would have covered.
 	_ = s.fast.SendText(string(ack))
 	return nil
 }
@@ -266,11 +299,6 @@ func (s *inputStream) step() bool {
 		e, ok := s.next()
 		if !ok {
 			return false
-		}
-		if e.Type == "reset" {
-			s.skipUntil = time.Time{}
-		} else if time.Now().Before(s.skipUntil) {
-			continue
 		}
 		s.apply(e)
 		switch e.Type {
