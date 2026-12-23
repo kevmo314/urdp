@@ -151,3 +151,80 @@ struct PadRumble {
         weak = Float(h) / 65535
     }
 }
+
+/// The viewer's input as one ordered stream on the lossy "input-fast"
+/// channel. Packets repeat events the host hasn't acknowledged, and none are
+/// ever skipped. This is the same protocol as web/assets/input.js, which
+/// explains it. Main queue only.
+struct InputQueue {
+    static let maxPacket = 1100, window = 8
+
+    private var queue = [(seq: Int, json: String, sent: Bool)]()
+    private var sequence = 0, packet = 0
+    private var sentAt = [Int: Double]()
+    private var progress = 0.0, tries = 0
+    private(set) var rtt = 0.1
+    var pending: Bool { !queue.isEmpty }
+
+    mutating func push(_ message: [String: Any], at now: Double) {
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+        if queue.isEmpty {
+            progress = now
+            tries = 0
+        }
+        sequence += 1
+        queue.append((sequence, String(decoding: data, as: UTF8.self), false))
+    }
+
+    /// The oldest packet's worth again, and whatever hasn't been sent yet.
+    mutating func packets(at now: Double) -> [Data] {
+        var result = [Data](), start = 0
+        for i in 0..<Self.window where start < queue.count {
+            var end = start, size = 0, fresh = i == 0
+            while end < queue.count {
+                let count = queue[end].json.utf8.count
+                if size > 0 && size + count > Self.maxPacket { break }
+                size += count + 1
+                if !queue[end].sent { fresh = true }
+                end += 1
+            }
+            if fresh {
+                packet += 1
+                sentAt[packet] = now
+                let events = queue[start..<end].map { $0.json }.joined(separator: ",")
+                for j in start..<end { queue[j].sent = true }
+                result.append(Data("{\"p\":\(packet),\"s\":\(queue[start].seq),\"e\":[\(events)]}".utf8))
+            }
+            start = end
+        }
+        sentAt = sentAt.filter { now - $0.value < 5 }
+        return result
+    }
+
+    /// Seconds until the next copy, or nil if the host has stopped making
+    /// progress. Counts tries too, so waking from sleep isn't a stall.
+    mutating func resendDelay(at now: Double) -> Double? {
+        let stalled = now - progress
+        if stalled > 10 {
+            tries += 1
+            if tries > 20 { return nil }
+        }
+        return stalled > 2 * rtt + 0.1 ? 0.1 : min(0.025, max(0.008, rtt / 4))
+    }
+
+    /// Returns true if events that didn't fit should be sent now.
+    mutating func ack(_ message: [String: Any], at now: Double) -> Bool {
+        guard let id = message["p"] as? Int, let acked = message["ack"] as? Int else { return false }
+        if let sent = sentAt[id] {
+            rtt += (now - sent - rtt) / 4
+            sentAt = sentAt.filter { $0.key > id }
+        }
+        guard let first = queue.first, acked >= first.seq else { return false }
+        queue.removeFirst(min(queue.count, acked - first.seq + 1))
+        progress = now
+        tries = 0
+        return queue.last?.sent == false
+    }
+
+    mutating func close() { queue.removeAll() }
+}

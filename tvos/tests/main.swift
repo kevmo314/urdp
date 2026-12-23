@@ -95,3 +95,41 @@ precondition(PadRumble(["i": 1, "strong": 0, "weak": 65535])?.mixed == 1)
 precondition(PadRumble(["i": 4, "strong": 0, "weak": 1]) == nil)
 precondition(PadRumble(["i": 0, "strong": -1, "weak": 0]) == nil)
 precondition(PadRumble(["i": 0, "strong": 0, "weak": 65536]) == nil)
+
+// Unacknowledged events repeat, in order, until the host has applied them.
+var inputs = InputQueue()
+func packets(_ now: Double) -> [(id: Int, first: Int, events: [[String: Any]])] {
+    inputs.packets(at: now).map {
+        precondition($0.count < 1200)
+        let m = try! JSONSerialization.jsonObject(with: $0) as! [String: Any]
+        return (m["p"] as! Int, m["s"] as! Int, m["e"] as! [[String: Any]])
+    }
+}
+inputs.push(["t": "kd", "c": "KeyA"], at: 1)
+inputs.push(["t": "ku", "c": "KeyA"], at: 1)
+var sentPackets = packets(1)
+precondition(sentPackets.count == 1 && sentPackets[0].id == 1 && sentPackets[0].first == 1 && sentPackets[0].events.count == 2)
+precondition(inputs.resendDelay(at: 1) == 0.025 && inputs.resendDelay(at: 2) == 0.1)
+precondition(!inputs.ack(["p": 1, "ack": 1], at: 1.02) && inputs.pending && inputs.rtt < 0.1)
+sentPackets = packets(1.03)
+precondition(sentPackets[0].first == 2 && sentPackets[0].events.count == 1)
+precondition(!inputs.ack(["p": 2, "ack": 2], at: 1.05) && !inputs.pending && packets(2).isEmpty)
+
+// Bulk typing is paced by acknowledgements. Nothing is dropped.
+for i in 0..<2000 { inputs.push(["t": "text", "c": String(i)], at: 3) }
+var typed = [String](), clock = 3.0
+while inputs.pending {
+    let burst = packets(clock)
+    precondition(!burst.isEmpty && burst.count <= InputQueue.window)
+    for p in burst where p.first - 3 <= typed.count {
+        typed += p.events.dropFirst(typed.count - (p.first - 3)).map { $0["c"] as! String }
+    }
+    clock += 0.02
+    _ = inputs.ack(["p": burst.last!.id, "ack": typed.count + 2], at: clock)
+}
+precondition(typed == (0..<2000).map { String($0) })
+
+// A stall ends the stream, but waking from sleep doesn't look like one.
+inputs.push(["t": "kd", "c": "KeyA"], at: 100)
+for _ in 0..<20 { precondition(inputs.resendDelay(at: 5000) != nil) }
+precondition(inputs.resendDelay(at: 5000) == nil)

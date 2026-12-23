@@ -37,6 +37,11 @@ final class Session: NSObject {
     private(set) var move: LKRTCDataChannel?
     private(set) var pads: LKRTCDataChannel?
     private var buttons: LKRTCDataChannel?
+    private var fast: LKRTCDataChannel?
+    private var inputQueue = InputQueue()
+    private var fastAnnounced = false, resendScheduled = false
+    private enum InputState { case reliable, fast, failed }
+    private var inputState = InputState.reliable
     private(set) var statsChannel: LKRTCDataChannel?
     private var senders = (0..<4).map { PadSender(index: $0) }
     private var gathered: CheckedContinuation<Void, Never>?
@@ -82,6 +87,8 @@ final class Session: NSObject {
             pc.addTransceiver(of: .video, init: recv)
             pc.addTransceiver(of: .audio, init: recv)
             input = pc.dataChannel(forLabel: "input", configuration: reliable)
+            fast = pc.dataChannel(forLabel: "input-fast", configuration: lossy)
+            fast?.delegate = self
             move = pc.dataChannel(forLabel: "move", configuration: lossy)
             statsChannel = pc.dataChannel(forLabel: "stats", configuration: lossy)
             input?.delegate = self
@@ -135,6 +142,9 @@ final class Session: NSObject {
         pads?.delegate = nil
         buttons?.delegate = nil
         input?.delegate = nil
+        fast?.delegate = nil
+        inputState = .failed
+        inputQueue.close()
         move?.delegate = nil
         pc?.close()
         pc = nil
@@ -143,10 +153,62 @@ final class Session: NSObject {
 
     // MARK: sending
 
+    /// Input uses the fast channel once the host has announced that it reads
+    /// it, which older hosts never do. Pasted text stays reliable, and the
+    /// paste event waits for it on the host.
     func send(_ channel: LKRTCDataChannel?, _ message: [String: Any]) {
-        guard let channel, channel.readyState == .open,
-              let data = try? JSONSerialization.data(withJSONObject: message) else { return }
-        channel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
+        guard let channel, channel.readyState == .open else { return }
+        guard channel === input, inputState != .reliable else {
+            _ = write(channel, message)
+            return
+        }
+        guard inputState == .fast else { return }
+        var event = message
+        if message["t"] as? String == "paste" {
+            var text = message
+            text["t"] = "paste-text"
+            guard write(channel, text) else { return failInput() }
+            event["c"] = nil
+        }
+        inputQueue.push(event, at: CACurrentMediaTime())
+        flushInput()
+    }
+
+    private func write(_ channel: LKRTCDataChannel, _ message: [String: Any]) -> Bool {
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return false }
+        return channel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
+    }
+
+    /// Input already sent on the reliable channel comes before the stream.
+    private func startFastInput() {
+        guard fastAnnounced, inputState == .reliable, fast?.readyState == .open,
+              let input, write(input, ["t": "input-start"]) else { return }
+        inputState = .fast
+    }
+
+    /// The host drops what it hasn't applied. Reconnect rather than skip it.
+    private func failInput() {
+        guard inputState == .fast else { return }
+        inputState = .failed
+        inputQueue.close()
+        delegate?.session(self, didChange: .failed)
+    }
+
+    private func flushInput() {
+        guard let fast, fast.readyState == .open, inputQueue.pending else { return }
+        let now = CACurrentMediaTime()
+        if fast.bufferedAmount < UInt64(2 * InputQueue.maxPacket) {
+            for data in inputQueue.packets(at: now) {
+                fast.sendData(LKRTCDataBuffer(data: data, isBinary: false))
+            }
+        }
+        guard !resendScheduled else { return }
+        guard let delay = inputQueue.resendDelay(at: now) else { return failInput() }
+        resendScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.resendScheduled = false
+            self?.flushInput()
+        }
     }
 
     var padTiming = PadTiming()
@@ -254,6 +316,13 @@ extension Session: LKRTCDataChannelDelegate {
         if dataChannel === input, dataChannel.readyState == .open {
             DispatchQueue.main.async { self.delegate?.sessionInputOpened(self) }
         }
+        if dataChannel === fast {
+            let state = dataChannel.readyState
+            DispatchQueue.main.async {
+                if state == .open { self.startFastInput() }
+                if state == .closed { self.failInput() }
+            }
+        }
     }
 
     func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {
@@ -265,8 +334,21 @@ extension Session: LKRTCDataChannelDelegate {
                 return
             }
         }
+        if dataChannel === fast {
+            let received = CACurrentMediaTime()
+            guard let msg = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
+            DispatchQueue.main.async { if self.inputQueue.ack(msg, at: received) { self.flushInput() } }
+            return
+        }
         guard dataChannel === input || (source.kind == .controller && dataChannel === buttons),
               let obj = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
+        if obj["t"] as? String == "input-ready" {
+            DispatchQueue.main.async {
+                self.fastAnnounced = true
+                self.startFastInput()
+            }
+            return
+        }
         DispatchQueue.main.async { self.delegate?.session(self, didReceiveControl: obj) }
     }
 
