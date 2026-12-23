@@ -8,9 +8,8 @@ import (
 	"github.com/pion/interceptor/pkg/pacing"
 )
 
-// Video leaves at paceGain times what the viewer's path can take, so a large
-// frame doesn't overflow a short router queue, yet frames rarely wait for each
-// other here.
+// Video leaves at paceGain times its bitrate cap, so a large frame doesn't
+// overflow a short router queue, yet frames rarely wait for each other here.
 const paceGain = 2.5
 
 // videoPacer applies Pion's pacer to one viewer's video. Audio doesn't wait.
@@ -42,8 +41,8 @@ func (v videoOnly) BindLocalStream(info *interceptor.StreamInfo, w interceptor.R
 	return v.Interceptor.BindLocalStream(info, w)
 }
 
-// setCap paces for the bitrate the viewer's path can take.
-func (b *repairBWE) setCap(bps int) {
+// setPace paces for video of the given bitrate.
+func (b *repairBWE) setPace(bps int) {
 	if b.pacer != nil {
 		b.pacer.SetRate(b.pacer.id, int(paceGain*float64(bps)))
 	}

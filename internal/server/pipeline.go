@@ -112,7 +112,9 @@ func (p *pipeline) targetKbps(sentBps int) int {
 		now, overuse := time.Now(), st["usage"] == "overuse"
 		target = min(target, v.rc.withDelivery(now, sample, v.bwe.GetTargetBitrate(), sentBps, overuse, loss))
 		if b, ok := v.bwe.(*repairBWE); ok {
-			b.setCap(v.rc.cap)
+			// An encoder that can't get down to the cap would otherwise fill
+			// the pacer's queue, which congestion control doesn't see.
+			b.setPace(max(v.rc.cap, sentBps))
 		}
 		v.path.observe(delivery, overuse, v.rc.cap < limit*9/10)
 	}
