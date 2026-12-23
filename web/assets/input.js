@@ -20,6 +20,9 @@ const GENERATION_STEP = 1000;
 
 const utf8 = new TextEncoder();
 
+// From an acknowledgement. The limit leaves room for GENERATION_STEP.
+const valid = n => Number.isInteger(n) && n >= 0 && n <= 2 ** 52;
+
 function encode(event) {
   const json = JSON.stringify(event);
   return { event, json, bytes: utf8.encode(json).length + 1 };
@@ -211,7 +214,7 @@ export class InputSender {
   }
 
   ack({ p, g = 0, ack }) {
-    if (this.state !== 'fast') return;
+    if (this.state !== 'fast' || ![p, g, ack].every(valid)) return;
     if (g > this.generation) {
       this.restart(g);
       if (!this.suspended) this.onrestart();
@@ -247,19 +250,22 @@ export class InputSender {
     this.queue = [];
     this.seq = this.sentSeq = 0;
     this.sentAt.clear();
+    this.lastSend = -Infinity; // send the next event at once
     this.full = false;
     this.clock.clear(this.timer);
     this.due = undefined;
   }
 
-  // Send nothing while the connection looks for a new network path. Input
-  // from before or during that is dropped.
+  // Send nothing while the connection looks for a new network path. Drop input
+  // made during that, and what's still queued. Packets that the browser
+  // already has can still arrive, until the host hears of the interruption.
   suspend() {
     this.suspended = true;
     this.restart(this.generation + GENERATION_STEP);
   }
   resume() {
     this.onrestart(); // forget keys pressed meanwhile, before sending again
+    this.restart(this.generation + 1); // so that a paste begun meanwhile is noticed
     this.suspended = false;
     this.send({ t: 'reset' }); // moves the host to this generation
   }
@@ -273,6 +279,22 @@ export class InputSender {
     this.queue = [];
     this.onfail();
   }
+}
+
+// Keys that are still down after the host let go of them. The user has to
+// press them again, or Ctrl+S would arrive as S.
+export class LostKeys {
+  keys = new Set();
+  add(codes) { for (const code of codes) this.keys.add(code); }
+  // Whether to ignore a keydown: it repeats a lost key, or belongs to a chord
+  // with a lost modifier.
+  down(code, repeat) {
+    if (!repeat) this.keys.delete(code);
+    if ([...this.keys].some(k => /^(Control|Shift|Alt|Meta)/.test(k))) this.keys.add(code);
+    return this.keys.has(code);
+  }
+  up(code) { this.keys.delete(code); }
+  clear() { this.keys.clear(); }
 }
 
 export function inputChannels(pc, onfail, onrestart) {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { InputSender } from '../web/assets/input.js';
+import { InputSender, LostKeys } from '../web/assets/input.js';
 import { setupClipboard } from '../web/assets/clipboard.js';
 
 function setup({ ready = true } = {}) {
@@ -435,4 +435,59 @@ test('congestion does not cause a flush for every event', () => {
   h.fast.bufferedAmount = 0;
   h.advance(25);
   assert(h.fast.sent.length > 0);
+});
+
+test('malformed acknowledgements change nothing', () => {
+  const h = setup();
+  h.sender.send({ t: 'kd', c: 'KeyA' });
+  for (let ms = 0; ms < 11000; ms += 100) {
+    for (const [p, ack, g] of [[1], [1, 'x'], [1, -1], [1, 1.5], [1, 0, 2 ** 53], [1, 0, -1], [1, 0, 'x'], [null, 1]]) h.ack(p, ack, g);
+    h.advance(100);
+  }
+  assert.deepEqual([h.failed, h.restarted, h.sender.generation], [1, 0, 0]);
+});
+
+test('keys the host let go of have to be pressed again', () => {
+  const lost = new LostKeys();
+  assert.equal(lost.down('KeyA', true), false);
+  lost.add(['ControlLeft', 'KeyS']);
+  assert.equal(lost.down('KeyS', true), true); // auto-repeat
+  assert.equal(lost.down('KeyT', false), true); // Ctrl+T
+  lost.up('ControlLeft');
+  assert.equal(lost.down('KeyT', true), true);
+  assert.equal(lost.down('KeyU', false), false);
+  assert.equal(lost.down('KeyT', false), false);
+  lost.add(['ControlLeft']);
+  assert.equal(lost.down('ControlLeft', false), false);
+  assert.equal(lost.down('KeyS', false), false);
+});
+
+test('a paste begun before an interruption is not sent after it', async t => {
+  const h = setup();
+  const messages = [], buttons = { copy: {}, paste: {} };
+  let read;
+  const globals = {
+    document: { getElementById: id => buttons[id], hasFocus: () => true }, window: {},
+    navigator: { platform: 'Linux', clipboard: { readText: () => new Promise(r => { read = r; }) } },
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]);
+  }
+  setupClipboard(() => h.reliable, m => messages.push(m), m => h.sender.send(m), () => h.sender.generation);
+  const interruptions = [
+    [() => {}, () => { h.sender.suspend(); h.sender.resume(); }],
+    [() => h.sender.suspend(), () => h.sender.resume()], // begun during it
+    [() => {}, () => h.ack(1, 0, 1e6)], // noticed by the host
+  ];
+  for (const [before, during] of interruptions) {
+    before();
+    const done = buttons.paste.onclick();
+    during();
+    read('secret');
+    await done;
+    assert.match(messages.pop(), /interrupted/);
+  }
+  assert.deepEqual(h.reliable.sent, []);
 });
