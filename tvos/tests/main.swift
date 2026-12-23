@@ -97,39 +97,85 @@ precondition(PadRumble(["i": 0, "strong": -1, "weak": 0]) == nil)
 precondition(PadRumble(["i": 0, "strong": 0, "weak": 65536]) == nil)
 
 // Unacknowledged events repeat, in order, until the host has applied them.
+struct Packet { let id, first: Int, events: [[String: Any]] }
 var inputs = InputQueue()
-func packets(_ now: Double) -> [(id: Int, first: Int, events: [[String: Any]])] {
-    inputs.packets(at: now).map {
+var due: Double? = 0
+func flush(_ now: Double, congested: Bool = false, accept: Bool = true) -> [Packet] {
+    var list = [Packet]()
+    due = inputs.flush(at: now, congested: congested) {
         precondition($0.count < 1200)
         let m = try! JSONSerialization.jsonObject(with: $0) as! [String: Any]
-        return (m["p"] as! Int, m["s"] as! Int, m["e"] as! [[String: Any]])
+        if accept { list.append(Packet(id: m["p"] as! Int, first: m["s"] as! Int, events: m["e"] as! [[String: Any]])) }
+        return accept
     }
+    return list
 }
-inputs.push(["t": "kd", "c": "KeyA"], at: 1)
-inputs.push(["t": "ku", "c": "KeyA"], at: 1)
-var sentPackets = packets(1)
-precondition(sentPackets.count == 1 && sentPackets[0].id == 1 && sentPackets[0].first == 1 && sentPackets[0].events.count == 2)
-precondition(inputs.resendDelay(at: 1) == 0.025 && inputs.resendDelay(at: 2) == 0.1)
-precondition(!inputs.ack(["p": 1, "ack": 1], at: 1.02) && inputs.pending && inputs.rtt < 0.1)
-sentPackets = packets(1.03)
-precondition(sentPackets[0].first == 2 && sentPackets[0].events.count == 1)
-precondition(!inputs.ack(["p": 2, "ack": 2], at: 1.05) && !inputs.pending && packets(2).isEmpty)
+func key(_ now: Double, _ type: String = "kd") -> Double { inputs.push(["t": type, "c": "KeyA"], at: now) }
 
-// Bulk typing is paced by acknowledgements. Nothing is dropped.
-for i in 0..<2000 { inputs.push(["t": "text", "c": String(i)], at: 3) }
-var typed = [String](), clock = 3.0
+precondition(key(1) == 1)
+var out = flush(1)
+precondition(out.count == 1 && out[0].id == 1 && out[0].first == 1 && out[0].events.count == 1 && due == 1.025)
+// Events sent together share a packet, along with what's still unacknowledged.
+precondition(key(1.0005, "ku") == 1.002)
+out = flush(1.002)
+precondition(out.count == 1 && out[0].first == 1 && out[0].events.count == 2)
+precondition(flush(1.01).isEmpty && due == 1.027)
+precondition(inputs.ack(["p": 1, "ack": 1], at: 1.02) && inputs.pending && inputs.rtt < 0.1)
+precondition(!inputs.ack(["p": 1, "ack": 1], at: 1.02))
+out = flush(1.03)
+precondition(out[0].first == 2 && out[0].events.count == 1)
+// Slower on a dead path, but a new key after that is prompt again.
+_ = flush(2)
+precondition(due == 2.1)
+precondition(inputs.ack(["p": 3, "ack": 2], at: 2.01) && !inputs.pending)
+precondition(key(2.02) == 2.02)
+precondition(flush(2.02).count == 1 && due! <= 2.0451)
+// A full or failing channel is tried again, with nothing marked as sent.
+precondition(inputs.ack(["p": 5, "ack": 3], at: 2.03) && key(2.1) == 2.1)
+precondition(flush(2.1, congested: true).isEmpty && due! < 2.13)
+precondition(flush(2.1, accept: false).isEmpty && due! < 2.13)
+precondition(flush(2.11).count == 1 && inputs.ack(["p": 6, "ack": 4], at: 2.12))
+
+// Wheel motion merges, within what the host applies from one event.
+inputs = InputQueue()
+for _ in 0..<10 { _ = inputs.push(["t": "w", "dx": 0.0, "dy": -800.0], at: 1) }
+let wheel = flush(1)[0].events.map { $0["dy"] as! Double }
+precondition(wheel.reduce(0, +) == -8000 && wheel.count == 5)
+
+// Bulk typing waits for acknowledgements. Nothing is dropped, and losing
+// several packets costs one round trip.
+inputs = InputQueue()
+for i in 0..<2000 { _ = inputs.push(["t": "text", "c": String(i)], at: 3) }
+out = flush(3)
+precondition(out.count > 5 && out.count <= 9)
+precondition(flush(3.01).isEmpty) // no redundant copies
+let again = flush(3.14)
+precondition(again.count == out.count)
+var typed = [String](), clock = 3.2
 while inputs.pending {
-    let burst = packets(clock)
-    precondition(!burst.isEmpty && burst.count <= InputQueue.window)
-    for p in burst where p.first - 3 <= typed.count {
-        typed += p.events.dropFirst(typed.count - (p.first - 3)).map { $0["c"] as! String }
+    for p in flush(clock) where p.first - 1 <= typed.count {
+        typed += p.events.dropFirst(typed.count - (p.first - 1)).map { $0["c"] as! String }
     }
     clock += 0.02
-    _ = inputs.ack(["p": burst.last!.id, "ack": typed.count + 2], at: clock)
+    _ = inputs.ack(["p": 0, "ack": typed.count], at: clock)
+    precondition(clock < 60)
 }
 precondition(typed == (0..<2000).map { String($0) })
 
-// A stall ends the stream, but waking from sleep doesn't look like one.
-inputs.push(["t": "kd", "c": "KeyA"], at: 100)
-for _ in 0..<20 { precondition(inputs.resendDelay(at: 5000) != nil) }
-precondition(inputs.resendDelay(at: 5000) == nil)
+// A stall ends the stream after ten seconds. Waking from sleep and typing
+// doesn't look like one.
+inputs = InputQueue()
+_ = key(100)
+_ = flush(100)
+for i in 0..<40 {
+    let now = 5000 + Double(i) * 0.003
+    _ = key(now)
+    _ = flush(now)
+    precondition(due != nil)
+}
+inputs = InputQueue()
+_ = key(100)
+clock = 100
+due = 100
+while let next = due { clock = next; _ = flush(clock) }
+precondition(clock >= 110 && clock < 110.2)

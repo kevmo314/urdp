@@ -153,66 +153,121 @@ struct PadRumble {
 }
 
 /// The viewer's input as one ordered stream on the lossy "input-fast"
-/// channel. Packets repeat events the host hasn't acknowledged, and none are
+/// channel. Events are repeated until the host acknowledges them, and none are
 /// ever skipped. This is the same protocol as web/assets/input.js, which
 /// explains it. Main queue only.
 struct InputQueue {
-    static let maxPacket = 1100, window = 8
+    static let maxPacket = 1100, window = 8 * maxPacket
+    static let batch = 0.002, motion = 0.008, maxWheel = 2000.0, stall = 10.0
 
-    private var queue = [(seq: Int, json: String, sent: Bool)]()
+    private struct Item {
+        let seq: Int
+        var event: [String: Any]
+        var json: String
+        var at: Double?
+    }
+    private var queue = [Item]()
     private var sequence = 0, packet = 0
     private var sentAt = [Int: Double]()
+    private var lastSend = -Double.infinity
     private var progress = 0.0, tries = 0
     private(set) var rtt = 0.1
     var pending: Bool { !queue.isEmpty }
 
-    mutating func push(_ message: [String: Any], at now: Double) {
-        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+    /// Returns when to flush: at once, or shortly if more may share a packet.
+    mutating func push(_ event: [String: Any], at now: Double) -> Double {
         if queue.isEmpty {
             progress = now
             tries = 0
         }
-        sequence += 1
-        queue.append((sequence, String(decoding: data, as: UTF8.self), false))
-    }
-
-    /// The oldest packet's worth again, and whatever hasn't been sent yet.
-    mutating func packets(at now: Double) -> [Data] {
-        var result = [Data](), start = 0
-        for i in 0..<Self.window where start < queue.count {
-            var end = start, size = 0, fresh = i == 0
-            while end < queue.count {
-                let count = queue[end].json.utf8.count
-                if size > 0 && size + count > Self.maxPacket { break }
-                size += count + 1
-                if !queue[end].sent { fresh = true }
-                end += 1
-            }
-            if fresh {
-                packet += 1
-                sentAt[packet] = now
-                let events = queue[start..<end].map { $0.json }.joined(separator: ",")
-                for j in start..<end { queue[j].sent = true }
-                result.append(Data("{\"p\":\(packet),\"s\":\(queue[start].seq),\"e\":[\(events)]}".utf8))
-            }
-            start = end
+        let wheel = event["t"] as? String == "w"
+        if !(wheel && merge(event)), let json = Self.encode(event) {
+            sequence += 1
+            queue.append(Item(seq: sequence, event: event, json: json, at: nil))
         }
-        sentAt = sentAt.filter { now - $0.value < 5 }
-        return result
+        let share = !wheel ? Self.batch : rtt < 0.06 ? Self.motion : 2 * Self.motion
+        return max(now, lastSend + share)
     }
 
-    /// Seconds until the next copy, or nil if the host has stopped making
+    /// Fold wheel motion into the last event if that hasn't been sent yet, up
+    /// to what the host applies from one event.
+    private mutating func merge(_ event: [String: Any]) -> Bool {
+        guard let tail = queue.last, tail.at == nil, tail.event["t"] as? String == "w",
+              let dx = event["dx"] as? Double, let dy = event["dy"] as? Double,
+              let x = tail.event["dx"] as? Double, let y = tail.event["dy"] as? Double,
+              max(abs(x + dx), abs(y + dy)) <= Self.maxWheel else { return false }
+        var merged = event
+        merged["dx"] = x + dx
+        merged["dy"] = y + dy
+        guard let json = Self.encode(merged) else { return false }
+        queue[queue.count - 1].event = merged
+        queue[queue.count - 1].json = json
+        return true
+    }
+
+    private static func encode(_ event: [String: Any]) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: event) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Splits the window into packets. After the first, sent and unsent events
+    /// don't mix: repeating a part of an earlier packet has no use there.
+    private func ranges() -> [Range<Int>] {
+        var list = [Range<Int>](), start = 0, size = 0, total = 0, end = 0
+        while end < queue.count {
+            let count = queue[end].json.utf8.count + 1
+            total += count
+            if total > Self.window && total > count { break }
+            let split = !list.isEmpty && (queue[end].at == nil) != (queue[start].at == nil)
+            if end > start && (size + count > Self.maxPacket || split) {
+                list.append(start..<end)
+                start = end
+                size = 0
+            }
+            size += count
+            end += 1
+        }
+        if end > start { list.append(start..<end) }
+        return list
+    }
+
+    /// Sends each packet's worth of events that has a new one or is overdue.
+    /// Returns when to call again, or nil if the host has stopped making
     /// progress. Counts tries too, so waking from sleep isn't a stall.
-    mutating func resendDelay(at now: Double) -> Double? {
+    mutating func flush(at now: Double, congested: Bool, send: (Data) -> Bool) -> Double? {
         let stalled = now - progress
-        if stalled > 10 {
-            tries += 1
-            if tries > 20 { return nil }
+        if stalled >= Self.stall && tries > 20 { return nil }
+        let quick = max(stalled > 2 * rtt + 0.1 ? 0.1 : 0, min(0.025, max(0.008, rtt / 4)))
+        let late = max(quick, rtt * 1.25 + 0.008)
+        if congested { return now + quick }
+        var next = Double.infinity, retried = false
+        for range in ranges() {
+            let wait = range.lowerBound == 0 ? quick : late
+            let fresh = queue[range].contains { $0.at == nil }
+            let oldest = queue[range].compactMap { $0.at }.min() ?? now
+            if !fresh && now < oldest + wait {
+                next = min(next, oldest + wait)
+                continue
+            }
+            let events = queue[range].map { $0.json }.joined(separator: ",")
+            let data = Data("{\"p\":\(packet + 1),\"s\":\(queue[range.lowerBound].seq),\"e\":[\(events)]}".utf8)
+            guard send(data) else {
+                next = now + quick
+                break
+            }
+            packet += 1
+            sentAt[packet] = now
+            lastSend = now
+            for i in range { queue[i].at = now }
+            retried = retried || !fresh
+            next = min(next, now + wait)
         }
-        return stalled > 2 * rtt + 0.1 ? 0.1 : min(0.025, max(0.008, rtt / 4))
+        if retried { tries += 1 }
+        if sentAt.count > 256 { sentAt = sentAt.filter { now - $0.value < 2 } }
+        return next
     }
 
-    /// Returns true if events that didn't fit should be sent now.
+    /// Returns true if that acknowledged something new.
     mutating func ack(_ message: [String: Any], at now: Double) -> Bool {
         guard let id = message["p"] as? Int, let acked = message["ack"] as? Int else { return false }
         if let sent = sentAt[id] {
@@ -223,7 +278,7 @@ struct InputQueue {
         queue.removeFirst(min(queue.count, acked - first.seq + 1))
         progress = now
         tries = 0
-        return queue.last?.sent == false
+        return true
     }
 
     mutating func close() { queue.removeAll() }

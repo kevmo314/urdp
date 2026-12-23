@@ -39,7 +39,9 @@ final class Session: NSObject {
     private var buttons: LKRTCDataChannel?
     private var fast: LKRTCDataChannel?
     private var inputQueue = InputQueue()
-    private var fastAnnounced = false, resendScheduled = false
+    private var fastAnnounced = false
+    private var flushTimer: DispatchWorkItem?
+    private var flushDue = Double.infinity
     private enum InputState { case reliable, fast, failed }
     private var inputState = InputState.reliable
     private(set) var statsChannel: LKRTCDataChannel?
@@ -144,6 +146,7 @@ final class Session: NSObject {
         input?.delegate = nil
         fast?.delegate = nil
         inputState = .failed
+        cancelFlush()
         inputQueue.close()
         move?.delegate = nil
         pc?.close()
@@ -170,8 +173,8 @@ final class Session: NSObject {
             guard write(channel, text) else { return failInput() }
             event["c"] = nil
         }
-        inputQueue.push(event, at: CACurrentMediaTime())
-        flushInput()
+        let now = CACurrentMediaTime()
+        scheduleFlush(at: inputQueue.push(event, at: now), now: now)
     }
 
     private func write(_ channel: LKRTCDataChannel, _ message: [String: Any]) -> Bool {
@@ -182,33 +185,46 @@ final class Session: NSObject {
     /// Input already sent on the reliable channel comes before the stream.
     private func startFastInput() {
         guard fastAnnounced, inputState == .reliable, fast?.readyState == .open,
-              let input, write(input, ["t": "input-start"]) else { return }
+              let input, input.readyState == .open, write(input, ["t": "input-start"]) else { return }
         inputState = .fast
     }
 
     /// The host drops what it hasn't applied. Reconnect rather than skip it.
     private func failInput() {
-        guard inputState == .fast else { return }
+        guard inputState != .failed else { return }
         inputState = .failed
+        cancelFlush()
         inputQueue.close()
         delegate?.session(self, didChange: .failed)
     }
 
+    private func cancelFlush() {
+        flushTimer?.cancel()
+        flushTimer = nil
+        flushDue = .infinity
+    }
+
+    /// Brings the next flush forward if needed, but never puts it off.
+    private func scheduleFlush(at due: Double, now: Double) {
+        guard due < flushDue else { return }
+        if due <= now { return flushInput() }
+        cancelFlush()
+        flushDue = due
+        let work = DispatchWorkItem { [weak self] in self?.flushInput() }
+        flushTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.001, due - now), execute: work)
+    }
+
     private func flushInput() {
-        guard let fast, fast.readyState == .open, inputQueue.pending else { return }
+        cancelFlush()
+        guard inputState == .fast, inputQueue.pending else { return }
+        guard let fast, fast.readyState == .open else { return failInput() }
         let now = CACurrentMediaTime()
-        if fast.bufferedAmount < UInt64(2 * InputQueue.maxPacket) {
-            for data in inputQueue.packets(at: now) {
-                fast.sendData(LKRTCDataBuffer(data: data, isBinary: false))
-            }
-        }
-        guard !resendScheduled else { return }
-        guard let delay = inputQueue.resendDelay(at: now) else { return failInput() }
-        resendScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.resendScheduled = false
-            self?.flushInput()
-        }
+        let congested = fast.bufferedAmount >= UInt64(2 * InputQueue.maxPacket)
+        guard let next = inputQueue.flush(at: now, congested: congested, send: {
+            fast.sendData(LKRTCDataBuffer(data: $0, isBinary: false))
+        }) else { return failInput() }
+        scheduleFlush(at: max(next, now + 0.001), now: now)
     }
 
     var padTiming = PadTiming()
@@ -320,8 +336,12 @@ extension Session: LKRTCDataChannelDelegate {
             let state = dataChannel.readyState
             DispatchQueue.main.async {
                 if state == .open { self.startFastInput() }
-                if state == .closed { self.failInput() }
+                // An old host may refuse the channel. Input stays reliable then.
+                if state == .closed && self.inputState == .fast { self.failInput() }
             }
+        }
+        if dataChannel === input, dataChannel.readyState == .closed {
+            DispatchQueue.main.async { self.failInput() }
         }
     }
 
@@ -337,7 +357,10 @@ extension Session: LKRTCDataChannelDelegate {
         if dataChannel === fast {
             let received = CACurrentMediaTime()
             guard let msg = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
-            DispatchQueue.main.async { if self.inputQueue.ack(msg, at: received) { self.flushInput() } }
+            DispatchQueue.main.async {
+                // Drops a stale deadline if that was all, and moves the window.
+                if self.inputQueue.ack(msg, at: received) { self.flushInput() }
+            }
             return
         }
         guard dataChannel === input || (source.kind == .controller && dataChannel === buttons),
