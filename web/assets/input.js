@@ -218,8 +218,9 @@ export class InputSender {
   }
 
   ack({ p, g = 0, ack }) {
-    if (this.state !== 'fast' || ![p, g, ack].every(valid) || p > this.packet) return;
+    if (this.state !== 'fast' || ![p, g, ack].every(valid) || p < 1 || p > this.packet) return;
     if (g > this.generation) {
+      if (ack) return; // the host has nothing of ours in it yet
       this.restart(g);
       if (!this.suspended) this.onrestart();
       return;

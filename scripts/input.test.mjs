@@ -394,7 +394,7 @@ test('the host can start a new generation', () => {
   h.advance(3);
   h.ack(2, 0, 1); // it has released Ctrl
   assert.deepEqual([h.restarted, h.sender.queue.length, h.timers()], [1, 0, 0]);
-  h.ack(3, 0, 1);
+  h.ack(2, 0, 1);
   assert.equal(h.restarted, 1);
   h.advance(100);
   h.sender.send({ t: 'kd', c: 'KeyA' });
@@ -442,7 +442,7 @@ test('malformed acknowledgements change nothing', () => {
   const h = setup();
   h.sender.send({ t: 'kd', c: 'KeyA' });
   for (let ms = 0; ms < 11000; ms += 100) {
-    for (const [p, ack, g] of [[1], [1, 'x'], [1, -1], [1, 1.5], [1, 0, 2 ** 53], [1, 0, -1], [1, 0, 'x'], [null, 1], [1e6, 0, 1]]) h.ack(p, ack, g);
+    for (const [p, ack, g] of [[1], [1, 'x'], [1, -1], [1, 1.5], [1, 0, 2 ** 53], [1, 0, -1], [1, 0, 'x'], [null, 1], [1e6, 0, 1], [0, 1], [0, 0, 1], [1, 999, 1]]) h.ack(p, ack, g);
     for (const data of ['', '{', 'null', '1', '[]', '"x"']) h.fast.dispatchEvent(new MessageEvent('message', { data }));
     h.advance(100);
   }
