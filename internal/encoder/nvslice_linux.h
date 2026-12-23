@@ -114,6 +114,7 @@ static int slices_open(nv_slices *s, AVCodecContext *ctx, int fps, int keyint, i
 static int slices_rate(nv_slices *s, int kbps) {
 	NV_ENC_CONFIG cfg = s->cfg;
 	cfg.rcParams.averageBitRate = cfg.rcParams.maxBitRate = kbps * 1000;
+	cfg.rcParams.vbvBufferSize = kbps * 100;
 	NV_ENC_RECONFIGURE_PARAMS r = {.version = NV_ENC_RECONFIGURE_PARAMS_VER,
 								   .reInitEncodeParams = s->init};
 	r.reInitEncodeParams.encodeConfig = &cfg;
