@@ -6,7 +6,7 @@ package encoder
 /*
 #cgo pkg-config: x264
 #cgo CFLAGS: -O3
-#cgo windows LDFLAGS: -static
+#cgo windows LDFLAGS: -static -lpthread
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
