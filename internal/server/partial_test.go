@@ -103,7 +103,7 @@ func testPartialFrame(t *testing.T, step time.Duration) {
 	partialOpens.Store(0)
 	registerPartial()
 	src := &idleSource{step: step, ready: make(chan struct{}), frame: &capture.Frame{Pix: make([]byte, 64*64*4), Stride: 256, Width: 64, Height: 64}}
-	p, err := newPipeline("test", encoder.H264, src, encoder.Options{FPS: 60, BitrateKbps: 1000, Backend: "test-partial"}, nil)
+	p, err := newPipeline("test", encoder.H264, src, encoder.Options{FPS: 60, BitrateKbps: 1000, Backend: "test-partial"})
 	if err != nil {
 		t.Fatal(err)
 	}

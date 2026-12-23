@@ -460,7 +460,7 @@ func (s *Server) acquire(id string, c encoder.Codec, link *frameLink) (*pipeline
 	if err != nil {
 		return nil, err
 	}
-	p, err := newPipeline(id, c, src, opts, link)
+	p, err := newLinkPipeline(id, c, src, opts, link)
 	if err != nil {
 		src.Close()
 		return nil, err

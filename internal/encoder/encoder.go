@@ -89,6 +89,15 @@ type ReferenceEncoder interface {
 	EncodeReferences(f *capture.Frame, ptsMs int64, keyframe bool, r References) (data []byte, isKey bool, err error)
 }
 
+// DefaultBufferMs is the rate buffer (VBV) a BufferSizer opens with.
+const DefaultBufferMs = 100
+
+// BufferSizer is implemented by encoders that can change their rate buffer
+// while running, without a keyframe.
+type BufferSizer interface {
+	SetBufferMs(ms int) error
+}
+
 // ErrHardwareBusy means a previous pipeline still owns the encoder.
 // Unlike a missing driver or unsupported resolution this is transient.
 var ErrHardwareBusy = errors.New("another hardware encode session is active")
