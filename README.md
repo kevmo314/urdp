@@ -273,6 +273,7 @@ For a single display or window, the pipeline switches ScreenCaptureKit to IOSurf
 - The answer SDP includes all candidates, so no trickle-ICE signaling is needed. For LAN use no STUN/TURN is required. For NAT traversal, use `-stun stun:stun.l.google.com:19302`.
 - The server also advertises loopback candidates. A browser on the same host can then connect even where host-IP UDP is firewalled, for example WSL2 mirrored networking.
 - Behind 1:1 NAT (cloud VMs, containers), use `-nat1to1 <public-ip>`.
+- When the viewer's network path changes (for example Wi-Fi to Ethernet), the web viewer moves the existing session to the new path with an ICE restart, so a recording, virtual devices and the encoder keep going. It starts after 3 seconds without a packet from the host. The host ends a session 9 seconds after the viewer's last packet, and then the viewer connects afresh. Held keys and buttons are released after 3 seconds without contact. The tvOS app always reconnects.
 - Linux and macOS hosts mark stream packets with DSCP AF41 (interactive video), which can put them in a higher-priority Wi-Fi or router queue. Many internet paths ignore or clear the mark. Use `-dscp 0` to disable it or `-dscp <0-63>` to choose another class. Windows hosts don't mark packets.
 
 ## Security

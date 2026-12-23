@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"image"
 	"image/png"
-	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -22,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -169,6 +169,7 @@ func New(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("GET /api/windows", s.handleWindows)
 	s.mux.HandleFunc("GET /api/windows/{id}/icon", s.handleIcon)
 	s.mux.HandleFunc("POST /api/offer", s.handleOffer)
+	s.mux.HandleFunc("POST /api/restart", s.handleRestart)
 	s.mux.HandleFunc("GET /api/stats", s.handleStats)
 	s.mux.HandleFunc("GET /api/streams", s.handleStreams)
 	s.mux.HandleFunc("DELETE /api/streams/{id}", s.handleEndStream)
@@ -514,20 +515,12 @@ func (s *Server) audio() *audioTracks {
 const connectTimeout = 15 * time.Second
 
 func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
-	// Requiring JSON forces a CORS preflight for cross-origin callers,
-	// which we never approve.
-	if ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";"); ct != "application/json" {
-		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
-		return
-	}
 	var offer webrtc.SessionDescription
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&offer); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if !readOffer(w, r, &offer) {
 		return
 	}
 	q := r.URL.Query()
-	var answer *webrtc.SessionDescription
-	var link *linkAnswer
+	var answer any
 	var err error
 	if q.Get("mode") == "controller" {
 		sdp, parseErr := offer.Unmarshal()
@@ -546,7 +539,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unknown transport", http.StatusBadRequest)
 			return
 		}
-		answer, link, err = s.negotiate(strings.Trim(q.Get("source"), "/"), offer, q.Get("codec"), q.Get("cc") == "loss-v2", decodes)
+		answer, err = s.negotiate(strings.Trim(q.Get("source"), "/"), offer, q.Get("codec"), q.Get("cc") == "loss-v2", decodes)
 	}
 	if errors.Is(err, capture.ErrNotFound) {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -556,17 +549,14 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, struct {
-		*webrtc.SessionDescription
-		Link *linkAnswer `json:"link,omitempty"`
-	}{answer, link})
+	writeJSON(w, answer)
 }
 
 // negotiate builds a peer connection for source id and returns the
 // complete answer (non-trickle: candidates are embedded in the SDP). If
 // decodes is set, video goes through a frame link instead of a WebRTC
 // track, in one of the codecs it names.
-func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string, useV2 bool, decodes []string) (*webrtc.SessionDescription, *linkAnswer, error) {
+func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string, useV2 bool, decodes []string) (*viewerAnswer, error) {
 	cfg := s.cfg
 	var link *frameLink
 	var linkInfo *linkAnswer
@@ -576,29 +566,29 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	} else {
 		var err error
 		if c, err = s.linkCodec(codec, decodes); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if link, err = newFrameLink(cfg.Encoder.BitrateKbps * 1000); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		linkInfo = &linkAnswer{Codec: string(c)}
 		cfg.linkChannel = true
 	}
 	p, err := s.acquire(id, c, link)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open source %q: %w", id, err)
+		return nil, fmt.Errorf("open source %q: %w", id, err)
 	}
 	api, bwe, err := newAPI(cfg, useV2)
 	if err != nil {
 		s.release(p)
-		return nil, nil, err
+		return nil, err
 	}
 	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: s.cfg.ICEServers})
 	if err != nil {
 		s.release(p)
-		return nil, nil, err
+		return nil, err
 	}
-	sess := &session{p: p, pc: pc, usb: s.cfg.USB, server: s}
+	sess := &session{p: p, pc: pc, usb: s.cfg.USB, server: s, restartToken: rand.Text()}
 	m := s.trackStream(sess)
 	closed := make(chan struct{})
 	var closeOnce sync.Once
@@ -616,10 +606,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			_ = pc.Close()
 		})
 	}
-	fail := func(err error) (*webrtc.SessionDescription, *linkAnswer, error) {
-		cleanup()
-		return nil, nil, err
-	}
+	fail := func(err error) (*viewerAnswer, error) { cleanup(); return nil, err }
 
 	if link == nil {
 		sender, err := pc.AddTrack(p.track)
@@ -670,8 +657,18 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			go drain(t)
 		}
 	})
+	var connected atomic.Bool
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		log.Printf("peer %p source %q: %s", pc, id, st)
+		switch st {
+		case webrtc.PeerConnectionStateConnected:
+			connected.Store(true)
+		case webrtc.PeerConnectionStateDisconnected:
+			// The viewer can't lift a key now, and may come back to this
+			// same session.
+			sess.release()
+			sess.pads.center()
+		}
 		// Stop directing input to an invisible desktop during ICE recovery.
 		if st == webrtc.PeerConnectionStateDisconnected || st == webrtc.PeerConnectionStateConnected {
 			s.cursorMu.Lock()
@@ -728,7 +725,8 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 				return
 			case <-connectBy.C:
 				// Don't hold a pipeline open for offers that never connect.
-				if pc.ConnectionState() != webrtc.PeerConnectionStateConnected || (link != nil && !link.isConnected()) {
+				// One that has may be between networks; ICE times it out.
+				if !connected.Load() || (link != nil && !link.isConnected()) {
 					cleanup()
 					return
 				}
@@ -740,7 +738,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	if err != nil {
 		return fail(err)
 	}
-	return answer, linkInfo, nil
+	return &viewerAnswer{*answer, sess.restartToken, linkInfo}, nil
 }
 
 func answerOffer(pc *webrtc.PeerConnection, offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {

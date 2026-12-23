@@ -707,7 +707,7 @@ func (l *frameLink) mediaBps(total int) int {
 	return max(minBitrate, int(float64(total)/(1+min(fecBase+fecLossGain*l.loss, fecMax))))
 }
 
-func (e linkEstimator) deliverySnapshot() deliverySample { return e.l.delivery.snapshot() }
+func (e linkEstimator) monitor() *deliveryMonitor { return &e.l.delivery }
 
 func (e linkEstimator) GetStats() map[string]any {
 	st := e.lossV2.GetStats()

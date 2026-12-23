@@ -6,6 +6,7 @@ import { setupRecorder } from './recorder.js';
 import { setupHUD } from './hud.js';
 import { setupMobile } from './mobile.js';
 import { gatheringComplete, gamepadChannels } from './peer.js';
+import { restartICE, watchSilence } from './restart.js';
 import { GamepadForwarder } from './gamepads.js';
 import { FrameLinkView, decodableCodecs, unsupported } from './framelink-view.js';
 
@@ -56,6 +57,12 @@ async function connect() {
     conn.close();
     throw e;
   }
+}
+
+// Smooth mode leaves out the zero playout-delay extension so the
+// browser's jitter buffer can even out frames that arrive in clumps.
+function offerSDP(sdp) {
+  return smooth ? sdp.replace(/^a=extmap:\d+ http:\/\/www\.webrtc\.org\/experiments\/rtp-hdrext\/playout-delay\r?\n/gm, '') : sdp;
 }
 
 async function negotiate(pc) {
@@ -141,12 +148,32 @@ async function negotiate(pc) {
       playAudio();
     }
   };
+  let restartToken, wasConnected = false, restarting = false;
+  // Keep the session, and everything on it, when only the network path
+  // changed. Fall back to a new one if the host already dropped it.
+  const current = () => gate.hidden && pc === window.urdpPC && pc.connectionState !== 'closed';
+  const recover = async () => {
+    if (restarting) return;
+    restarting = true;
+    let ok = false;
+    try {
+      reset();
+      ok = await restartICE(pc, restartToken, { offerSDP, current });
+    } catch (e) { console.warn('ICE restart:', e); }
+    restarting = false;
+    if (current() && !ok) await reconnect();
+  };
   pc.onconnectionstatechange = () => {
     const s = pc.connectionState;
     if (!gate.hidden) return; // left this stream for the listing
+    if (s === 'connected' && !wasConnected) {
+      wasConnected = true;
+      if (restartToken) watchSilence(pc, { current, lost: recover });
+    }
     if (s === 'connected') toast('');
     else if (s === 'failed' || s === 'disconnected') toast(`Connection ${s} — reconnecting…`);
-    // "disconnected" often heals by itself; give it a moment.
+    if ((s === 'failed' || s === 'disconnected') && wasConnected && restartToken) return recover();
+    // Older host. "disconnected" often heals by itself; give it a moment.
     if (s === 'failed' || s === 'disconnected') {
       setTimeout(() => {
         if (pc === window.urdpPC && ['failed', 'disconnected'].includes(pc.connectionState)) reconnect();
@@ -156,9 +183,7 @@ async function negotiate(pc) {
   window.urdpPC = pc;
 
   const offer = await pc.createOffer();
-  // Smooth mode leaves out the zero playout-delay extension so the
-  // browser's jitter buffer can even out frames that arrive in clumps.
-  if (smooth) offer.sdp = offer.sdp.replace(/^a=extmap:\d+ http:\/\/www\.webrtc\.org\/experiments\/rtp-hdrext\/playout-delay\r?\n/gm, '');
+  offer.sdp = offerSDP(offer.sdp);
   await pc.setLocalDescription(offer);
   await gatheringComplete(pc);
   const codec = new URLSearchParams(location.search).get('codec') ?? '';
@@ -185,6 +210,7 @@ async function negotiate(pc) {
     fallBack('The host only sends video over WebRTC.');
     throw new Error('transport not supported');
   }
+  restartToken = answer.restart;
   await pc.setRemoteDescription(answer);
   if (answer.link) link?.start(answer.link);
   if (codecWarning) notify(codecWarning);
