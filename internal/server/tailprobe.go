@@ -18,35 +18,73 @@ import (
 // keyframe. RTX won't do either, as receivers don't look for gaps before
 // retransmitted packets.
 //
-// A viewer that already has the packet drops the copy as an SRTP replay.
-// Transport-cc would report that as a loss, so the copy goes around it.
+// The copy is identical to the original, header extensions included. It reuses
+// the original's SRTP nonce, which is only safe for the same bytes, and FlexFEC
+// repairs other packets with whichever copy arrives. A viewer that already has
+// the packet drops the copy as a replay. Transport-cc counted the original, so
+// the copy goes around it.
 //
-// One interceptor remembers the writer closest to the network, and another, on
-// the far side of everything that numbers or counts packets, sends probes to it.
+// One interceptor, closest to the network, remembers the last packet's final
+// header. Another, on the far side of everything that numbers or counts
+// packets, recognizes probes and has the first one repeat it.
 type tailProbe struct {
 	interceptor.NoOp
-	network *sync.Map // interceptor.RTPWriter by SSRC, shared by the two
+	network *sync.Map // *lastSent by SSRC, shared by the two
 	outer   bool
+}
+
+// lastSent repeats the newest packet of a stream.
+type lastSent struct {
+	interceptor.RTPWriter
+	mu     sync.Mutex
+	header *rtp.Header
+}
+
+func (l *lastSent) Write(h *rtp.Header, payload []byte, a interceptor.Attributes) (int, error) {
+	l.mu.Lock()
+	// Without RTX, retransmissions of older packets come through here too.
+	if l.header == nil || seqBefore(l.header.SequenceNumber, h.SequenceNumber) {
+		c := h.Clone()
+		l.header = &c
+	}
+	l.mu.Unlock()
+	return l.RTPWriter.Write(h, payload, a)
+}
+
+func (l *lastSent) repeat(seq uint16, payload []byte, a interceptor.Attributes) (int, error) {
+	l.mu.Lock()
+	h := l.header
+	l.mu.Unlock()
+	if h == nil || h.SequenceNumber != seq {
+		return 0, nil // the original never got this far
+	}
+	c := h.Clone()
+	return l.RTPWriter.Write(&c, payload, a)
 }
 
 func (t tailProbe) NewInterceptor(string) (interceptor.Interceptor, error) { return &t, nil }
 
 func (t *tailProbe) BindLocalStream(info *interceptor.StreamInfo, w interceptor.RTPWriter) interceptor.RTPWriter {
+	if !strings.HasPrefix(strings.ToLower(info.MimeType), "video/") {
+		return w
+	}
 	if !t.outer {
-		t.network.Store(info.SSRC, w)
+		l := &lastSent{RTPWriter: w}
+		t.network.Store(info.SSRC, l)
+		return l
+	}
+	v, ok := t.network.Load(info.SSRC)
+	if !ok {
 		return w
 	}
-	network, ok := t.network.Load(info.SSRC)
-	if !ok || !strings.HasPrefix(strings.ToLower(info.MimeType), "video/") {
-		return w
-	}
+	network := v.(*lastSent)
 	var last uint16
 	started := false
 	// Only the pipeline writes here, through the pacer, which keeps probes behind
 	// their frame. Retransmissions start further in.
 	return interceptor.RTPWriterFunc(func(h *rtp.Header, payload []byte, a interceptor.Attributes) (int, error) {
 		if started && h.SequenceNumber == last {
-			return network.(interceptor.RTPWriter).Write(h, payload, a)
+			return network.repeat(last, payload, a)
 		}
 		last, started = h.SequenceNumber, true
 		return w.Write(h, payload, a)

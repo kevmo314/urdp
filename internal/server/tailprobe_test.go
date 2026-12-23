@@ -51,7 +51,6 @@ type frameDropper struct {
 	dropped         int
 	last            uint16 // the last sequence number lost
 	copies, padding int    // repeats of last outside RTX, and packets without video
-	numbered        bool   // a repeat has a transport-wide sequence number
 	recovered       chan struct{}
 }
 
@@ -90,7 +89,6 @@ func (d *frameDropper) lose(p *rtp.Packet, rtx bool) bool {
 	default:
 		if !rtx && seq == d.last {
 			d.copies++
-			d.numbered = d.numbered || len(p.Header.GetExtensionIDs()) > 1 // besides the playout delay
 		}
 		if d.missing[seq] {
 			delete(d.missing, seq)
@@ -198,11 +196,51 @@ func TestLostLastFrameIsRecovered(t *testing.T) {
 	if !recovered {
 		t.Fatalf("%d of the last frame's %d packets never arrived, after %d probes", len(drop.missing), drop.dropped, drop.copies)
 	}
-	if drop.numbered {
-		t.Error("viewers that have the packet will report the probe as lost")
-	}
 	// Empty packets take sequence numbers that Chrome loses track of.
 	if drop.copies != len(tailProbes) || drop.padding != 0 {
 		t.Errorf("%d copies of the last packet and %d empty ones, want %d and none", drop.copies, drop.padding, len(tailProbes))
+	}
+}
+
+// A probe reuses its packet's SRTP nonce and may stand in for it in FlexFEC
+// recovery, so it must be the same packet to the byte.
+func TestTailProbeIsIdentical(t *testing.T) {
+	var sent [][]byte
+	wire := interceptor.RTPWriterFunc(func(h *rtp.Header, p []byte, _ interceptor.Attributes) (int, error) {
+		b, err := (&rtp.Packet{Header: *h, Payload: p}).Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent = append(sent, b)
+		return len(p), nil
+	})
+	info := &interceptor.StreamInfo{SSRC: 7, MimeType: webrtc.MimeTypeH264}
+	network := &sync.Map{}
+	inner := (&tailProbe{network: network}).BindLocalStream(info, wire)
+	var n uint8 // stamps every packet it sees, as transport-cc does
+	stamp := interceptor.RTPWriterFunc(func(h *rtp.Header, p []byte, a interceptor.Attributes) (int, error) {
+		n++
+		if err := h.SetExtension(3, []byte{0, n}); err != nil {
+			t.Fatal(err)
+		}
+		return inner.Write(h, p, a)
+	})
+	outer := (&tailProbe{network: network, outer: true}).BindLocalStream(info, stamp)
+
+	write := func(w interceptor.RTPWriter, seq uint16, payload string) {
+		h := rtp.Header{Version: 2, SSRC: 7, SequenceNumber: seq, Timestamp: 90, Marker: true}
+		if _, err := w.Write(&h, []byte(payload), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(outer, 65535, "a")
+	write(outer, 0, "b")
+	write(stamp, 65535, "a") // retransmitted without RTX
+	write(outer, 0, "b")     // the probe
+	if len(sent) != 4 || !bytes.Equal(sent[3], sent[1]) {
+		t.Fatalf("probe differs from its packet: %x", sent)
+	}
+	if n != 3 {
+		t.Fatalf("%d packets numbered, want 3", n)
 	}
 }
