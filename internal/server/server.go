@@ -338,8 +338,8 @@ func peerSettings(cfg Config) webrtc.SettingEngine {
 	if len(cfg.NAT1To1IPs) > 0 {
 		se.SetNAT1To1IPs(cfg.NAT1To1IPs, webrtc.ICECandidateTypeHost)
 	}
-	if canMark && cfg.DSCP > 0 {
-		// Without it pion uses its own unmarked network.
+	if canMark {
+		// Without it pion uses its own network, with default sockets.
 		if n, err := newMarkedNet(cfg.DSCP); err == nil {
 			se.SetNet(n)
 		}
