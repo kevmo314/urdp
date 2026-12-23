@@ -1,45 +1,52 @@
 // Input goes to the host as one ordered stream on an unordered channel
-// without retransmits. Every packet repeats events the host hasn't
-// acknowledged, so any later packet repairs a lost one without waiting for an
-// SCTP timeout. Nothing in the stream is ever skipped: if the host stops
-// making progress, the viewer reconnects. Pasted text is too big for a packet
-// and goes on the reliable channel; the paste event waits for it on the host.
+// without retransmits. Events are repeated until the host acknowledges them,
+// instead of waiting for an SCTP timeout. Nothing in the stream is ever
+// skipped: if the host stops making progress or either channel closes, the
+// viewer reconnects. Pasted text is too big for a packet and goes on the
+// reliable channel; the paste event waits for it on the host.
 // The host half is internal/server/fastinput.go.
 const MAX_PACKET = 1100; // bytes of events: one datagram
-const WINDOW = 8; // packets in flight; bulk typing is paced by acknowledgements
+const WINDOW = 8 * MAX_PACKET; // unacknowledged bytes; bulk typing waits for acknowledgements
 const MOTION_MS = 8; // wheel and motion events within this long share a packet; double on long paths
+const BATCH_MS = 2; // so do other events sent this close together
+const MAX_WHEEL = 2000; // the host applies at most 20 notches per event
 const STALL_MS = 10000;
 
 export class InputSender {
-  queue = []; // unacknowledged {seq, event, json, sent}
+  // 'reliable' until the host announces the fast channel and it's open, then
+  // 'fast'. 'failed' is final: nothing is sent anymore.
+  state = 'reliable';
+  queue = []; // unacknowledged {seq, event, json, at: when last sent}
   seq = 0; // last event queued
   packet = 0;
   sentAt = new Map(); // packet id -> time
   rtt = 100;
   lastSend = -Infinity;
   progress = 0; // when the host last acknowledged something new
-  tries = 0; // flushes since then
-  state = 'reliable'; // then 'fast' once the host announces it, then maybe 'failed'
+  tries = 0; // rounds of resends since then
 
-  // onfail is called once if the stream can't continue. Reconnect then.
+  // onfail is called once if input can't continue. Reconnect then.
   constructor(reliable, fast, onfail, clock = {
     now: () => performance.now(), set: (f, ms) => setTimeout(f, ms), clear: id => clearTimeout(id),
   }) {
     Object.assign(this, { reliable, fast, onfail, clock });
     fast.addEventListener('message', e => this.ack(JSON.parse(e.data)));
     fast.addEventListener('open', () => this.start());
-    fast.addEventListener('close', () => this.fail());
+    // An old host may refuse the channel. Input stays reliable then.
+    fast.addEventListener('close', () => { if (this.state === 'fast') this.fail(); });
+    reliable.addEventListener('close', () => this.fail());
   }
 
   // The host has said that it reads the fast channel. Older hosts never do.
-  // Input already sent on the reliable channel comes before the stream.
   ready() {
     this.announced = true;
     this.start();
   }
 
+  // Input already sent on the reliable channel comes before the stream.
   start() {
-    if (!this.announced || this.state !== 'reliable' || this.fast.readyState !== 'open') return;
+    if (!this.announced || this.state !== 'reliable' ||
+      this.fast.readyState !== 'open' || this.reliable.readyState !== 'open') return;
     this.reliable.send(JSON.stringify({ t: 'input-start' }));
     this.state = 'fast';
   }
@@ -57,53 +64,107 @@ export class InputSender {
   push(event) {
     const now = this.clock.now();
     const motion = event.t === 'w' || event.t === 'm';
-    const tail = this.queue.at(-1);
-    if (!tail) { this.progress = now; this.tries = 0; }
-    if (motion && tail && !tail.sent && tail.event.t === event.t) {
-      if (event.t === 'w') event = { ...event, dx: tail.event.dx + event.dx, dy: tail.event.dy + event.dy };
-      Object.assign(tail, { event, json: JSON.stringify(event) });
-    } else {
-      this.queue.push({ seq: ++this.seq, event, json: JSON.stringify(event), sent: false });
+    if (!this.queue.length) { this.progress = now; this.tries = 0; }
+    if (!motion || !this.merge(event)) {
+      this.queue.push({ seq: ++this.seq, event, json: JSON.stringify(event) });
     }
-    const wait = motion ? this.lastSend + (this.rtt < 60 ? MOTION_MS : 2 * MOTION_MS) - now : 0;
+    const share = !motion ? BATCH_MS : this.rtt < 60 ? MOTION_MS : 2 * MOTION_MS;
+    const wait = this.lastSend + share - now;
     if (wait > 0) this.schedule(wait);
     else this.flush();
   }
 
-  // Send the oldest packet's worth again, and whatever hasn't been sent yet.
+  // Fold motion into the last event if that hasn't been sent yet.
+  merge(event) {
+    const tail = this.queue.at(-1);
+    if (!tail || tail.at !== undefined || tail.event.t !== event.t) return false;
+    if (event.t === 'w') {
+      const dx = tail.event.dx + event.dx, dy = tail.event.dy + event.dy;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) > MAX_WHEEL) return false;
+      event = { ...event, dx, dy };
+    }
+    Object.assign(tail, { event, json: JSON.stringify(event) });
+    return true;
+  }
+
+  // Send every packet's worth of events in the window that has a new event or
+  // is overdue. New events share a packet with older unacknowledged ones when
+  // everything fits in one.
   flush() {
     this.clock.clear(this.timer);
     this.due = undefined;
     if (!this.queue.length || this.state !== 'fast') return;
-    const now = this.clock.now();
-    const stalled = now - this.progress;
+    if (this.fast.readyState !== 'open') return this.fail();
+    const now = this.clock.now(), stalled = now - this.progress;
     // Count tries too, so waking from sleep isn't mistaken for a stall.
-    if (stalled > STALL_MS && ++this.tries > 20) return this.fail();
+    if (stalled >= STALL_MS && this.tries > 20) return this.fail();
+    // These packets are tiny, and waiting a round trip to learn of a loss is
+    // what makes it felt, so repeat the first well before that. The rest only
+    // exist during bulk input: repeat those once an acknowledgement is late.
+    // Back off when the path looks dead.
+    const backoff = stalled > 2 * this.rtt + 100 ? 100 : 0;
+    const quick = Math.max(backoff, Math.min(25, Math.max(8, this.rtt / 4)));
+    const late = Math.max(quick, this.rtt * 1.25 + 8);
+    let next = quick, retried = false;
     // Copies queued behind a congested link only delay newer ones.
     if (this.fast.bufferedAmount < 2 * MAX_PACKET) {
-      for (let i = 0, start = 0; i < WINDOW && start < this.queue.length; i++) {
-        let end = start, size = 0, fresh = i === 0;
-        for (; end < this.queue.length; end++) {
-          const item = this.queue[end];
-          if (size && size + item.json.length > MAX_PACKET) break;
-          size += item.json.length + 1;
-          fresh ||= !item.sent;
+      next = Infinity;
+      for (const { items, first } of this.packets()) {
+        const wait = first ? quick : late;
+        const fresh = items.some(item => item.at === undefined);
+        const oldest = Math.min(...items.map(item => item.at ?? now));
+        if (!fresh && now - oldest < wait) {
+          next = Math.min(next, oldest + wait - now);
+          continue;
         }
-        if (fresh) this.transmit(this.queue.slice(start, end), now);
-        start = end;
+        if (!this.transmit(items, now)) {
+          if (this.fast.readyState !== 'open') return this.fail();
+          next = quick; // the browser's queue is full; try again
+          break;
+        }
+        retried ||= !fresh;
+        next = Math.min(next, wait);
       }
     }
-    // Resend well within a round trip: these packets are tiny, and waiting to
-    // learn of a loss is what makes it felt. Back off once the path looks dead.
-    this.schedule(stalled > 2 * this.rtt + 100 ? 100 : Math.min(25, Math.max(8, this.rtt / 4)));
+    if (retried) this.tries++;
+    this.schedule(Math.max(1, next)); // rounding can leave a deadline just ahead
+  }
+
+  // Split the window into packets. After the first, don't mix sent and unsent
+  // events: repeating a part of an earlier packet has no use there.
+  packets() {
+    const list = [];
+    let items = [], size = 0, total = 0;
+    for (const item of this.queue) {
+      const bytes = item.json.length + 1;
+      total += bytes;
+      if (total > WINDOW && total > bytes) break;
+      const split = list.length && (item.at === undefined) !== (items[0]?.at === undefined);
+      if (items.length && (size + bytes > MAX_PACKET || split)) {
+        list.push({ items, first: !list.length });
+        items = [];
+        size = 0;
+      }
+      items.push(item);
+      size += bytes;
+    }
+    if (items.length) list.push({ items, first: !list.length });
+    return list;
   }
 
   transmit(items, now) {
-    this.sentAt.set(++this.packet, now);
+    const id = this.packet + 1;
+    try {
+      this.fast.send(`{"p":${id},"s":${items[0].seq},"e":[${items.map(item => item.json)}]}`);
+    } catch {
+      return false;
+    }
+    this.packet = id;
+    this.sentAt.set(id, now);
     if (this.sentAt.size > 256) this.sentAt.delete(this.sentAt.keys().next().value);
     this.lastSend = now;
-    for (const item of items) item.sent = true;
-    this.fast.send(`{"p":${this.packet},"s":${items[0].seq},"e":[${items.map(item => item.json)}]}`);
+    for (const item of items) item.at = now;
+    return true;
   }
 
   schedule(ms) {
@@ -128,14 +189,14 @@ export class InputSender {
     if (!this.queue.length) {
       this.clock.clear(this.timer);
       this.due = undefined;
-    } else if (!this.queue.at(-1).sent) {
-      this.flush(); // the window moved
+    } else {
+      this.flush(); // the window moved, and an earlier deadline may apply
     }
   }
 
   // The host drops what it hasn't applied and releases what's held.
   fail() {
-    if (this.state !== 'fast') return; // an old host refused the channel
+    if (this.state === 'failed') return;
     this.state = 'failed';
     this.clock.clear(this.timer);
     this.due = undefined;

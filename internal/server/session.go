@@ -36,11 +36,7 @@ type session struct {
 	ctl  *webrtc.DataChannel
 	pads *gamepads
 
-	stream inputStream // guarded by mu, as is fast
-	fast   *webrtc.DataChannel
-	// announced is set once the viewer was told about fast. Both channels'
-	// open callbacks can find both open.
-	announced bool
+	stream *inputStream // nil without a source; locks mu
 
 	// USB passthrough (usb.go); usb is nil unless running with -usb.
 	usb        usbip.Attacher
@@ -75,7 +71,12 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 		})
 		return
 	}
-	if dc.Label() == "input" {
+	switch dc.Label() {
+	case "input":
+		if !s.stream.addReliable(dc) {
+			_ = dc.Close()
+			return
+		}
 		s.mu.Lock()
 		s.ctl = dc
 		s.mu.Unlock()
@@ -83,78 +84,55 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 			if s.server != nil {
 				s.server.addCursorSession(s)
 			}
-			s.announceFast()
+			s.stream.opened()
 		})
 		dc.OnClose(func() {
 			if s.server != nil {
 				s.server.removeCursorSession(s)
 			}
-			s.release()
+			s.stream.end()
 		})
-	}
-	if dc.Label() == fastInputLabel {
-		s.onFastInput(dc)
-		return
-	}
-	dc.OnMessage(func(m webrtc.DataChannelMessage) {
-		var event input.Event
-		if err := json.Unmarshal(m.Data, &event); err != nil {
-			log.Printf("input: %v", err)
+		dc.OnMessage(func(m webrtc.DataChannelMessage) {
+			var event input.Event
+			if err := json.Unmarshal(m.Data, &event); err != nil {
+				log.Printf("input: %v", err)
+				return
+			}
+			s.stream.onReliable(event)
+		})
+	case fastInputLabel:
+		if !s.stream.addFast(dc) {
+			_ = dc.Close()
 			return
 		}
-		control := dc.Label() == "input"
-		if control && s.stream.control(&s.mu, event, s.applyControlLocked) {
-			return
-		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if control {
-			s.applyControlLocked(event)
-		} else {
-			s.applyLocked(event)
-		}
-	})
-	if dc.Label() != "input" {
+		dc.OnOpen(s.stream.opened)
+		dc.OnClose(func() { s.stream.fastClosed() })
+		dc.OnMessage(func(m webrtc.DataChannelMessage) {
+			if err := s.stream.onFast(m.Data); err != nil {
+				log.Printf("input: %v", err)
+			}
+		})
+	default: // "move"
+		dc.OnMessage(func(m webrtc.DataChannelMessage) {
+			var event input.Event
+			if err := json.Unmarshal(m.Data, &event); err != nil {
+				log.Printf("input: %v", err)
+				return
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if !s.stream.ended {
+				s.applyLocked(event)
+			}
+		})
 		dc.OnClose(s.release)
 	}
 }
 
-func (s *session) onFastInput(dc *webrtc.DataChannel) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fast != nil {
-		return
-	}
-	s.fast = dc
-	dc.OnOpen(s.announceFast)
-	dc.OnMessage(func(m webrtc.DataChannelMessage) {
-		ack, err := s.stream.handle(&s.mu, m.Data, s.applyControlLocked)
-		if err != nil {
-			log.Printf("input: %v", err)
-			return
-		}
-		_ = dc.SendText(ack)
-	})
-	dc.OnClose(func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.stream.close()
-		s.releaseLocked()
-	})
-}
-
-// announceFast tells the viewer it may use the fast channel.
-func (s *session) announceFast() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, dc := range []*webrtc.DataChannel{s.ctl, s.fast} {
-		if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
-			return
-		}
-	}
-	if !s.announced {
-		s.announced = s.sendLocked(fastInputReady) == nil
-	}
+// newInputStream returns the session's ordered input. Ending it also stops
+// input from the session's other channels.
+func (s *session) newInputStream() *inputStream {
+	return &inputStream{mu: &s.mu, apply: s.applyControlLocked, release: s.releaseLocked}
 }
 
 // applyControlLocked handles input from the viewer's control channels,

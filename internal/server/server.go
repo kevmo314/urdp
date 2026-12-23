@@ -554,6 +554,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		return nil, err
 	}
 	sess := &session{p: p, pc: pc, usb: s.cfg.USB, server: s}
+	sess.stream = sess.newInputStream()
 	m := s.trackStream(sess)
 	closed := make(chan struct{})
 	var closeOnce sync.Once
@@ -562,6 +563,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			close(closed)
 			defer s.untrackStream(m)
 			s.removeCursorSession(sess)
+			sess.stream.end()
 			sess.pads.close()
 			p.removeViewer(sess)
 			s.release(p)
@@ -624,7 +626,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			// earlier was dropped, and a static screen sends nothing else.
 			p.keyframe.Store(true)
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
-			sess.release()
+			sess.stream.end()
 			sess.closeUSB()
 			cleanup()
 		}

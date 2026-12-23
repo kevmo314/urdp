@@ -61,8 +61,9 @@ async function negotiate(pc) {
   ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
   statsChannel = pc.createDataChannel('stats', { ordered: false, maxRetransmits: 0, priority: 'very-low' });
   const channels = inputChannels(pc, () => {
-    // Closing the connection also ends the stream. Only recover the live one.
-    setTimeout(() => { if (pc === window.urdpPC && input === channels.input) reconnect(); }, 500);
+    // Closing the connection closes the channels too. Only recover from losing
+    // them on the live one.
+    setTimeout(() => { if (pc === window.urdpPC && pc.connectionState !== 'closed') reconnect(); }, 500);
   });
   ({ input, sender: inputSender } = channels);
   input.onopen = () => scheduleResize(true);
