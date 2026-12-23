@@ -11,18 +11,22 @@ import (
 // survive a bitrate change, and must bound how big a scene change gets.
 func TestSetBufferMs(t *testing.T) {
 	const w, h, fps, kbps = 640, 368, 60, 2000
-	e, err := newX264(w, h, Options{FPS: fps, BitrateKbps: kbps, KeyintSeconds: 3600})
-	if err != nil {
-		t.Fatal(err)
+	open := func() *x264Encoder {
+		e, err := newX264(w, h, Options{FPS: fps, BitrateKbps: kbps, KeyintSeconds: 3600})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
 	}
-	defer e.Close()
+	e := open()
+	defer func() { e.Close() }()
 	f := &capture.Frame{Pix: make([]byte, w*h*4), Stride: w * 4, Width: w, Height: h}
 	rng := rand.New(rand.NewPCG(1, 2))
 	pts := int64(0)
-	// peak encodes scenes of blocky noise and returns the biggest frame,
-	// ignoring the first scene, which drains the old buffer.
+	// peak encodes scenes of blocky noise and returns the biggest frame. The
+	// first follows a change of buffer directly, so it counts too.
 	peak := func() (peak int) {
-		for scene := range 6 {
+		for range 6 {
 			for y := range h {
 				for x := range w {
 					p := f.Pix[y*f.Stride+x*4:]
@@ -45,9 +49,7 @@ func TestSetBufferMs(t *testing.T) {
 					t.Fatalf("frame %d is a keyframe", pts)
 				}
 				pts++
-				if scene > 0 {
-					peak = max(peak, len(data))
-				}
+				peak = max(peak, len(data))
 			}
 		}
 		return peak
@@ -76,5 +78,18 @@ func TestSetBufferMs(t *testing.T) {
 	}
 	if normal < limit(kbps, 40) || restored < limit(kbps, 40) {
 		t.Error("full buffer isn't used")
+	}
+
+	// A reopened encoder resized before its first frame, a keyframe.
+	first := func(ms int) int {
+		e.Close()
+		e, pts = open(), 0
+		set(ms)
+		return peak()
+	}
+	big, reopened := first(100), first(25)
+	t.Logf("reopened: %d bytes at 100ms, %d at 25ms", big, reopened)
+	if reopened > limit(kbps, 25) || big < limit(kbps, 25) {
+		t.Error("reopened encoder ignores its buffer")
 	}
 }
