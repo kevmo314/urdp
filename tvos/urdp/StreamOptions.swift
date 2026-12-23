@@ -159,6 +159,7 @@ struct PadRumble {
 struct InputQueue {
     static let maxPacket = 1100, window = 8 * maxPacket
     static let batch = 0.002, motion = 0.008, maxWheel = 2000.0, stall = 10.0
+    static let maxQueue = 50000
 
     private struct Item {
         let seq: Int
@@ -170,31 +171,42 @@ struct InputQueue {
     private var sequence = 0, packet = 0
     private var sentAt = [Int: Double]()
     private var lastSend = -Double.infinity
-    private var progress = 0.0, tries = 0
+    private var progressAt = 0.0
+    private var waited = 0.0, checked = 0.0 // time awake without progress
+    private var full = false // the window is; nothing new can be sent yet
     private(set) var rtt = 0.1
     var pending: Bool { !queue.isEmpty }
 
-    /// Returns when to flush: at once, or shortly if more may share a packet.
-    mutating func push(_ event: [String: Any], at now: Double) -> Double {
-        if queue.isEmpty {
-            progress = now
-            tries = 0
-        }
+    /// Returns when to flush: at once, shortly if more may share a packet, or
+    /// not before what's already scheduled if the window is full. Returns nil
+    /// if too much is waiting.
+    mutating func push(_ event: [String: Any], at now: Double) -> Double? {
+        if queue.isEmpty { progress(at: now) }
+        if queue.count >= Self.maxQueue { return nil }
         let wheel = event["t"] as? String == "w"
         if !(wheel && merge(event)), let json = Self.encode(event) {
             sequence += 1
             queue.append(Item(seq: sequence, event: event, json: json, at: nil))
         }
+        if full { return .infinity }
         let share = !wheel ? Self.batch : rtt < 0.06 ? Self.motion : 2 * Self.motion
         return max(now, lastSend + share)
     }
 
+    private mutating func progress(at now: Double) {
+        progressAt = now
+        checked = now
+        waited = 0
+    }
+
     /// Fold wheel motion into the last event if that hasn't been sent yet, up
-    /// to what the host applies from one event.
+    /// to what the host applies from one event. The host scrolls by whole
+    /// notches, so turning back isn't the same as not having scrolled.
     private mutating func merge(_ event: [String: Any]) -> Bool {
         guard let tail = queue.last, tail.at == nil, tail.event["t"] as? String == "w",
               let dx = event["dx"] as? Double, let dy = event["dy"] as? Double,
               let x = tail.event["dx"] as? Double, let y = tail.event["dy"] as? Double,
+              x * dx >= 0, y * dy >= 0,
               max(abs(x + dx), abs(y + dy)) <= Self.maxWheel else { return false }
         var merged = event
         merged["dx"] = x + dx
@@ -212,12 +224,16 @@ struct InputQueue {
 
     /// Splits the window into packets. After the first, sent and unsent events
     /// don't mix: repeating a part of an earlier packet has no use there.
-    private func ranges() -> [Range<Int>] {
+    private mutating func ranges() -> [Range<Int>] {
+        full = false
         var list = [Range<Int>](), start = 0, size = 0, total = 0, end = 0
         while end < queue.count {
             let count = queue[end].json.utf8.count + 1
             total += count
-            if total > Self.window && total > count { break }
+            if total > Self.window && total > count {
+                full = true
+                break
+            }
             let split = !list.isEmpty && (queue[end].at == nil) != (queue[start].at == nil)
             if end > start && (size + count > Self.maxPacket || split) {
                 list.append(start..<end)
@@ -233,20 +249,25 @@ struct InputQueue {
 
     /// Sends each packet's worth of events that has a new one or is overdue.
     /// Returns when to call again, or nil if the host has stopped making
-    /// progress. Counts tries too, so waking from sleep isn't a stall.
+    /// progress. This runs many times a second while anything is pending, even
+    /// if it can't send, so a long gap means that the app was suspended.
     mutating func flush(at now: Double, congested: Bool, send: (Data) -> Bool) -> Double? {
-        let stalled = now - progress
-        if stalled >= Self.stall && tries > 20 { return nil }
-        let quick = max(stalled > 2 * rtt + 0.1 ? 0.1 : 0, min(0.025, max(0.008, rtt / 4)))
+        waited += min(now - checked, 1)
+        checked = now
+        if waited >= Self.stall { return nil }
+        let quick = max(waited > 2 * rtt + 0.1 ? 0.1 : 0, min(0.025, max(0.008, rtt / 4)))
         let late = max(quick, rtt * 1.25 + 0.008)
         if congested { return now + quick }
-        var next = Double.infinity, retried = false
+        var next = Double.infinity
         for range in ranges() {
-            let wait = range.lowerBound == 0 ? quick : late
+            let first = range.lowerBound == 0
             let fresh = queue[range].contains { $0.at == nil }
             let oldest = queue[range].compactMap { $0.at }.min() ?? now
-            if !fresh && now < oldest + wait {
-                next = min(next, oldest + wait)
+            // A packet that has only just become the first was sent along with
+            // the one before it, so its acknowledgement is about to arrive.
+            let due = first ? min(max(oldest, progressAt) + quick, oldest + late) : oldest + late
+            if !fresh && now < due {
+                next = min(next, due)
                 continue
             }
             let events = queue[range].map { $0.json }.joined(separator: ",")
@@ -259,10 +280,8 @@ struct InputQueue {
             sentAt[packet] = now
             lastSend = now
             for i in range { queue[i].at = now }
-            retried = retried || !fresh
-            next = min(next, now + wait)
+            next = min(next, now + (first ? quick : late))
         }
-        if retried { tries += 1 }
         if sentAt.count > 256 { sentAt = sentAt.filter { now - $0.value < 2 } }
         return next
     }
@@ -276,8 +295,8 @@ struct InputQueue {
         }
         guard let first = queue.first, acked >= first.seq else { return false }
         queue.removeFirst(min(queue.count, acked - first.seq + 1))
-        progress = now
-        tries = 0
+        progress(at: now)
+        if queue.isEmpty { full = false }
         return true
     }
 

@@ -174,7 +174,8 @@ final class Session: NSObject {
             event["c"] = nil
         }
         let now = CACurrentMediaTime()
-        scheduleFlush(at: inputQueue.push(event, at: now), now: now)
+        guard let due = inputQueue.push(event, at: now) else { return failInput() }
+        scheduleFlush(at: due, now: now)
     }
 
     private func write(_ channel: LKRTCDataChannel, _ message: [String: Any]) -> Bool {

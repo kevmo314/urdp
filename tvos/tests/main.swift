@@ -110,7 +110,7 @@ func flush(_ now: Double, congested: Bool = false, accept: Bool = true) -> [Pack
     }
     return list
 }
-func key(_ now: Double, _ type: String = "kd") -> Double { inputs.push(["t": type, "c": "KeyA"], at: now) }
+func key(_ now: Double, _ type: String = "kd") -> Double? { inputs.push(["t": type, "c": "KeyA"], at: now) }
 
 precondition(key(1) == 1)
 var out = flush(1)
@@ -122,7 +122,8 @@ precondition(out.count == 1 && out[0].first == 1 && out[0].events.count == 2)
 precondition(flush(1.01).isEmpty && due == 1.027)
 precondition(inputs.ack(["p": 1, "ack": 1], at: 1.02) && inputs.pending && inputs.rtt < 0.1)
 precondition(!inputs.ack(["p": 1, "ack": 1], at: 1.02))
-out = flush(1.03)
+precondition(flush(1.03).isEmpty) // its acknowledgement may be close behind
+out = flush(1.045)
 precondition(out[0].first == 2 && out[0].events.count == 1)
 // Slower on a dead path, but a new key after that is prompt again.
 _ = flush(2)
@@ -141,6 +142,9 @@ inputs = InputQueue()
 for _ in 0..<10 { _ = inputs.push(["t": "w", "dx": 0.0, "dy": -800.0], at: 1) }
 let wheel = flush(1)[0].events.map { $0["dy"] as! Double }
 precondition(wheel.reduce(0, +) == -8000 && wheel.count == 5)
+inputs = InputQueue()
+for dy in [20.0, 20, -20, -20] { _ = inputs.push(["t": "w", "dx": 0.0, "dy": dy], at: 1) }
+precondition(flush(1)[0].events.map { $0["dy"] as! Double } == [40, -40])
 
 // Bulk typing waits for acknowledgements. Nothing is dropped, and losing
 // several packets costs one round trip.
@@ -149,6 +153,7 @@ for i in 0..<2000 { _ = inputs.push(["t": "text", "c": String(i)], at: 3) }
 out = flush(3)
 precondition(out.count > 5 && out.count <= 9)
 precondition(flush(3.01).isEmpty) // no redundant copies
+precondition(inputs.push(["t": "text", "c": "x"], at: 3.01) == .infinity) // no need to look again
 let again = flush(3.14)
 precondition(again.count == out.count)
 var typed = [String](), clock = 3.2
@@ -160,7 +165,14 @@ while inputs.pending {
     _ = inputs.ack(["p": 0, "ack": typed.count], at: clock)
     precondition(clock < 60)
 }
-precondition(typed == (0..<2000).map { String($0) })
+precondition(typed == (0..<2000).map { String($0) } + ["x"])
+
+// The next packet's acknowledgement is close behind the first one's.
+inputs = InputQueue()
+for i in 0..<2000 { _ = inputs.push(["t": "text", "c": String(i)], at: 3) }
+out = flush(3)
+precondition(inputs.ack(["p": 1, "ack": out[1].first - 1], at: 3.1))
+precondition(flush(3.1).allSatisfy { $0.first > out.last!.first })
 
 // A stall ends the stream after ten seconds. Waking from sleep and typing
 // doesn't look like one.
@@ -173,9 +185,20 @@ for i in 0..<40 {
     _ = flush(now)
     precondition(due != nil)
 }
+for (congested, accept) in [(false, true), (true, true), (false, false)] {
+    inputs = InputQueue()
+    _ = key(100)
+    clock = 100
+    due = 100
+    while let next = due {
+        clock = next
+        precondition(clock < 111)
+        _ = flush(clock, congested: congested, accept: accept)
+    }
+    precondition(clock >= 110 && clock < 110.2)
+}
+
+// The queue is bounded.
 inputs = InputQueue()
-_ = key(100)
-clock = 100
-due = 100
-while let next = due { clock = next; _ = flush(clock) }
-precondition(clock >= 110 && clock < 110.2)
+for _ in 0..<InputQueue.maxQueue { precondition(key(1) != nil) }
+precondition(key(1) == nil)
