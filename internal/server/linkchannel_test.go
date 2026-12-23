@@ -136,6 +136,46 @@ func TestLinkHostileViewer(t *testing.T) {
 	}
 }
 
+// A viewer that stops reading mid-frame leaves a bounded amount queued in
+// the real data channel, and the frame is given up.
+func TestLinkStalledReader(t *testing.T) {
+	s, ts := newTestServer(t, &fakeInjector{})
+	started, block := make(chan struct{}, 1), make(chan struct{})
+	defer close(block)
+	offerLink(t, ts.URL, func(*webrtc.DataChannel, []byte) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-block
+	})
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no video")
+	}
+	var l *frameLink
+	s.mu.Lock()
+	for _, p := range s.pipelines {
+		l = p.link
+	}
+	s.mu.Unlock()
+	peak := 0
+	for range 5 {
+		l.plan(false, true)
+		if err := l.send(make([]byte, 4<<20), true, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		peak = max(peak, l.conn.Backlog())
+	}
+	if peak < maxBacklog/2 || peak > maxBacklog+maxDatagram {
+		t.Errorf("up to %d bytes queued", peak)
+	}
+	if l.ready() {
+		t.Error("still capturing")
+	}
+}
+
 func TestLinkRequestErrors(t *testing.T) {
 	s, _ := newTestServer(t, &fakeInjector{})
 	if _, err := s.linkCodec("", []string{"H265x"}); err == nil {
