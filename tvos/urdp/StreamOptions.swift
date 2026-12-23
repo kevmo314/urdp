@@ -315,8 +315,9 @@ struct InputQueue {
     mutating func ack(_ message: [String: Any], at now: Double) -> Ack {
         guard let id = message["p"] as? Int, let acked = message["ack"] as? Int,
               let current = (message["g"] ?? 0) as? Int,
-              [id, acked, current].allSatisfy(Self.valid.contains), id <= packet else { return .nothing }
+              [id, acked, current].allSatisfy(Self.valid.contains), id > 0, id <= packet else { return .nothing }
         if current > generation {
+            guard acked == 0 else { return .nothing } // the host has nothing of ours in it yet
             restart(current)
             return .restarted
         }

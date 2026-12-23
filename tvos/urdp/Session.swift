@@ -167,7 +167,7 @@ final class Session: NSObject {
         guard let channel, channel.readyState == .open else { return }
         if channel === input {
             if suspensions.isEmpty { sendInput(message) }
-        } else {
+        } else if channel !== move || suspensions.isEmpty {
             _ = write(channel, message)
         }
     }

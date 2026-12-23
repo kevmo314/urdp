@@ -156,13 +156,14 @@ precondition(flush(3.01).isEmpty) // no redundant copies
 precondition(inputs.push(["t": "text", "c": "x"], at: 3.01) == .infinity) // no need to look again
 let again = flush(3.14)
 precondition(again.count == out.count)
-var typed = [String](), clock = 3.2
+var typed = [String](), clock = 3.2, newest = 1
 while inputs.pending {
     for p in flush(clock) where p.first - 1 <= typed.count {
+        newest = p.id
         typed += p.events.dropFirst(typed.count - (p.first - 1)).map { $0["c"] as! String }
     }
     clock += 0.02
-    _ = inputs.ack(["p": 0, "ack": typed.count], at: clock)
+    _ = inputs.ack(["p": newest, "ack": typed.count], at: clock)
     precondition(clock < 60)
 }
 precondition(typed == (0..<2000).map { String($0) } + ["x"])
@@ -233,7 +234,7 @@ precondition(inputs.ack(["p": out[0].id + 1, "g": 1001, "ack": 1], at: 4002.1) =
 // Malformed acknowledgements change nothing, and generations can't overflow.
 inputs = InputQueue()
 precondition(key(1) == 1 && flush(1).count == 1)
-for bad: [String: Any] in [["p": 1], ["p": 1, "ack": -1], ["p": 1, "ack": 0, "g": Int.max], ["p": 1, "ack": 0, "g": -1], ["p": 1, "ack": 1, "g": "x"], ["p": 2, "ack": 0, "g": 1]] {
+for bad: [String: Any] in [["p": 1], ["p": 1, "ack": -1], ["p": 1, "ack": 0, "g": Int.max], ["p": 1, "ack": 0, "g": -1], ["p": 1, "ack": 1, "g": "x"], ["p": 2, "ack": 0, "g": 1], ["p": 0, "ack": 0, "g": 1], ["p": 1, "ack": 999, "g": 1]] {
     precondition(inputs.ack(bad, at: 1.1) == .nothing)
 }
 precondition(inputs.pending && inputs.generation == 0)
