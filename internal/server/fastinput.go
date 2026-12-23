@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 
@@ -29,6 +30,9 @@ const (
 	maxFastAhead = 1024
 	maxPastes    = 8
 	maxInputStep = 64
+	// maxSkip is how long input is ignored after an ICE restart, in case the
+	// viewer's reset came first. By then a viewer has given up on old input.
+	maxSkip = 10 * time.Second
 )
 
 type fastPacket struct {
@@ -82,6 +86,22 @@ type inputStream struct {
 	seq     uint64 // last event applied
 	pending map[uint64]input.Event
 	pastes  map[uint32]string
+
+	skipUntil time.Time // see restarted
+}
+
+// restarted runs when the viewer moves to a new network path. It releases
+// what's held, since nothing that happened to a key meanwhile arrived. The
+// viewer still repeats older input then, which would run without the
+// modifiers and buttons it was meant for, so skip events up to the viewer's
+// reset. Viewers send that once they've recovered, and nothing before it.
+func (s *inputStream) restarted() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.release()
+	if s.started {
+		s.skipUntil = time.Now().Add(maxSkip)
+	}
 }
 
 // addReliable and addFast register a channel, and report whether to use it.
@@ -246,6 +266,11 @@ func (s *inputStream) step() bool {
 		e, ok := s.next()
 		if !ok {
 			return false
+		}
+		if e.Type == "reset" {
+			s.skipUntil = time.Time{}
+		} else if time.Now().Before(s.skipUntil) {
+			continue
 		}
 		s.apply(e)
 		switch e.Type {

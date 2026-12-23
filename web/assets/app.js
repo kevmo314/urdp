@@ -132,14 +132,14 @@ async function negotiate(pc) {
   const recover = async () => {
     if (restarting) return;
     restarting = true;
-    channels.sender.pauseStall(true);
+    channels.sender.suspend();
     let ok = false;
     try {
       reset();
       ok = await restartICE(pc, restartToken, { offerSDP, current });
     } catch (e) { console.warn('ICE restart:', e); }
     restarting = false;
-    if (ok) channels.sender.pauseStall(false);
+    if (ok) channels.sender.resume();
     if (current() && !ok) await reconnect();
   };
   pc.onconnectionstatechange = () => {

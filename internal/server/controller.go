@@ -51,18 +51,11 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		switch dc.Label() {
 		case "input":
-			if !pointer.stream.addReliable(dc) {
+			// Input can arrive before OnOpen runs, so register now.
+			if !pointer.stream.addReliable(dc) || !s.addCompanion(pointer, dc) {
 				_ = dc.Close()
 				return
 			}
-			// Input can arrive before OnOpen runs, so register now.
-			s.cursorMu.Lock()
-			pointer.dc = dc
-			if s.companions == nil {
-				s.companions = make(map[*companion]bool)
-			}
-			s.companions[pointer] = true
-			s.cursorMu.Unlock()
 			dc.OnOpen(func() {
 				s.cursorMu.Lock()
 				s.updateCompanions()
@@ -120,6 +113,21 @@ type companion struct {
 	target *pipeline
 	disp   *input.Dispatcher
 	stream *inputStream // locks cursorMu
+}
+
+// addCompanion registers c, unless its session has already been cleaned up.
+func (s *Server) addCompanion(c *companion, dc *webrtc.DataChannel) bool {
+	s.cursorMu.Lock()
+	defer s.cursorMu.Unlock()
+	if c.stream.ended {
+		return false
+	}
+	c.dc = dc
+	if s.companions == nil {
+		s.companions = make(map[*companion]bool)
+	}
+	s.companions[c] = true
+	return true
 }
 
 func (c *companion) release() {

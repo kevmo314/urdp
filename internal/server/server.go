@@ -557,8 +557,8 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		closeOnce.Do(func() {
 			close(closed)
 			defer s.untrackStream(m)
+			sess.stream.end() // first: the cursor lock can be held for long
 			s.removeCursorSession(sess)
-			sess.stream.end()
 			sess.pads.close()
 			p.removeViewer(sess)
 			s.release(p)

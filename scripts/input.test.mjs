@@ -15,7 +15,7 @@ function setup({ ready = true } = {}) {
       const next = timers.sort((a, b) => a.at - b.at)[0];
       if (!next || next.at > end) { now = end; return; }
       timers.shift();
-      now = next.at;
+      now = Math.max(now, next.at); // timers are late after sleep()
       next.f();
     }
   };
@@ -24,7 +24,7 @@ function setup({ ready = true } = {}) {
     send(m) { this.sent.push(JSON.parse(m)); },
   });
   const reliable = channel(), fast = channel();
-  const h = { reliable, fast, advance, failed: 0, timers: () => timers.length };
+  const h = { reliable, fast, advance, failed: 0, sleep: ms => { now += ms; }, timers: () => timers.length };
   h.sender = new InputSender(reliable, fast, () => h.failed++, clock);
   h.ack = (p, ack) => fast.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ p, ack }) }));
   if (ready) { h.sender.ready(); reliable.sent = []; }
@@ -172,7 +172,7 @@ test('losing several packets of a burst costs one round trip, not one each', () 
   assert.equal(copies, 1);
 });
 
-test('typing does not repeat old packets or use up tries', () => {
+test('typing does not repeat old packets, and waking from sleep is not a stall', () => {
   const h = setup();
   for (let i = 0; i < 60; i++) h.sender.send({ t: 'text', c: String(i) }); // more than a packet
   h.advance(3);
@@ -180,7 +180,7 @@ test('typing does not repeat old packets or use up tries', () => {
   for (let i = 0; i < 5; i++) { h.sender.send({ t: 'text', c: 'x' }); h.advance(3); }
   assert(h.fast.sent.every(p => p.s > 1), 'repeated the oldest packet');
   // Waking after a long sleep and typing at once must wait for an ack.
-  h.sender.progress -= 3600000;
+  h.sleep(3600000);
   for (let i = 0; i < 40; i++) { h.sender.send({ t: 'kd', c: 'KeyA' }); h.advance(3); }
   assert.equal(h.failed, 0);
 });
@@ -272,7 +272,7 @@ test('waking from sleep is not a stall, losing the channel is', () => {
   const h = setup();
   h.sender.send({ t: 'kd', c: 'KeyA' });
   h.advance(5);
-  h.sender.progress -= 3600000;
+  h.sleep(3600000);
   h.advance(200);
   assert.equal(h.failed, 0);
   h.ack(1, 1);
@@ -280,21 +280,101 @@ test('waking from sleep is not a stall, losing the channel is', () => {
   assert.equal(h.failed, 1);
 });
 
-test('an ICE restart is not a stall, but the host has to answer after it', () => {
+test('a channel that stays congested or keeps refusing fails after ten seconds', () => {
+  for (const block of [f => { f.bufferedAmount = 1e5; }, f => { f.send = () => { throw new Error('full'); }; }]) {
+    const h = setup();
+    h.sender.send({ t: 'kd', c: 'KeyA' });
+    h.ack(1, 1); // the host now holds it
+    block(h.fast);
+    h.sender.send({ t: 'ku', c: 'KeyA' });
+    h.advance(9900);
+    assert.equal(h.failed, 0);
+    h.advance(200);
+    assert.deepEqual([h.failed, h.timers()], [1, 0]);
+  }
+});
+
+test('a burst without loss is sent once', () => {
+  for (const rtt of [20, 100]) {
+    const h = setup();
+    h.sender.rtt = rtt;
+    for (let i = 0; i < 2000; i++) h.sender.send({ t: 'text', c: String(i) });
+    let read = 0, applied = 0, repeats = 0;
+    const seen = new Set(), wire = [];
+    for (let ms = 0; ms < 5000 && h.sender.queue.length; ms++) {
+      for (; read < h.fast.sent.length; read++) {
+        const { p, s, e } = h.fast.sent[read];
+        if (seen.has(s + e.length - 1)) repeats++;
+        seen.add(s + e.length - 1);
+        // One packet a millisecond, and the round trip on top.
+        wire.push({ p, end: s + e.length - 1, at: Math.max(ms, (wire.at(-1)?.at ?? 0) - rtt + 1) + rtt });
+      }
+      while (wire[0]?.at <= ms) { const m = wire.shift(); applied = Math.max(applied, m.end); h.ack(m.p, applied); }
+      h.advance(1);
+    }
+    assert.equal(applied, 2000);
+    // Only the oldest may repeat, while a round trip passes without news.
+    assert(repeats < read / 4, `${repeats} of ${read} packets repeated at ${rtt} ms`);
+  }
+});
+
+test('the queue is bounded', () => {
+  const h = setup();
+  for (let i = 0; i < 60000; i++) h.sender.send({ t: 'text', c: 'x' });
+  assert.deepEqual([h.failed, h.sender.queue.length], [1, 0]);
+});
+
+test('typing into a full window waits for an acknowledgement', () => {
+  const h = setup();
+  let flushes = 0;
+  const flush = h.sender.flush;
+  h.sender.flush = function () { flushes++; flush.call(this); };
+  for (let i = 0; i < 2000; i++) h.sender.send({ t: 'text', c: 'x' });
+  h.advance(3);
+  flushes = 0;
+  h.sender.lastSend -= 100; // the batching interval has passed
+  for (let i = 0; i < 1000; i++) h.sender.send({ t: 'text', c: 'y' });
+  assert.equal(flushes, 0);
+  const n = h.fast.sent.length;
+  h.ack(h.sender.packet, 100);
+  assert(h.fast.sent.length > n);
+});
+
+test('wheel events merge only in the same direction', () => {
+  const h = setup();
+  h.fast.bufferedAmount = 1e5;
+  for (const [dx, dy] of [[0, 20], [0, 20], [0, -20], [5, -20], [-5, -20]]) h.sender.send({ t: 'w', dx, dy });
+  h.fast.bufferedAmount = 0;
+  h.advance(30);
+  assert.deepEqual(h.fast.sent.at(-1).e.map(e => [e.dx, e.dy]), [[0, 40], [5, -40], [-5, -20]]);
+});
+
+test('packet limits count UTF-8 bytes', () => {
+  const h = setup();
+  const wire = [];
+  const send = h.fast.send;
+  h.fast.send = function (m) { wire.push(new TextEncoder().encode(m).length); send.call(this, m); };
+  for (let i = 0; i < 2000; i++) h.sender.send({ t: 'text', c: '漢字漢字' });
+  h.advance(3);
+  assert(Math.max(...wire) < 1200, `${Math.max(...wire)} bytes`);
+  assert(wire.reduce((a, b) => a + b) < 10 * 1200);
+});
+
+test('input during an ICE restart is dropped, and a reset follows it', () => {
   const h = setup();
   h.sender.send({ t: 'kd', c: 'KeyA' }); // just before the path is lost
   h.advance(3000);
-  h.sender.pauseStall(true);
-  h.sender.send({ t: 'reset' });
-  h.advance(9000);
-  assert.equal(h.failed, 0);
+  h.sender.suspend();
+  h.sender.send({ t: 'kd', c: 'KeyB' });
+  h.advance(18000);
+  assert.equal(h.failed, 0); // not a stall
   h.fast.sent = [];
-  h.sender.pauseStall(false);
-  assert.deepEqual(h.fast.sent[0].e.map(e => e.t), ['kd', 'reset']); // at once
-  h.advance(9000);
+  h.sender.resume();
+  assert.deepEqual(h.fast.sent[0].e, [{ t: 'kd', c: 'KeyA' }, { t: 'reset' }]); // at once
+  h.advance(9900);
   assert.equal(h.failed, 0);
-  h.advance(1200);
+  h.advance(200);
   assert.equal(h.failed, 1);
-  h.sender.pauseStall(false);
+  h.sender.resume();
   assert.deepEqual([h.failed, h.timers()], [1, 0]);
 });
