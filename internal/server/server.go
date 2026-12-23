@@ -324,7 +324,11 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	if err := webrtc.ConfigureTWCCSender(m, ir); err != nil {
 		return nil, nil, err
 	}
-	ir.Add(pacer)
+	// Without congestion control nothing would keep the pace up with the
+	// encoder, and a data channel carries no RTP video.
+	if !cfg.linkChannel && os.Getenv("URDP_NO_CC") == "" {
+		ir.Add(pacer)
+	}
 	ir.Add(playoutDelayFactory{})
 
 	se := peerSettings(cfg)
