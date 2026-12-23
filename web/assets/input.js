@@ -51,7 +51,11 @@ export class InputSender {
     now: () => performance.now(), set: (f, ms) => setTimeout(f, ms), clear: id => clearTimeout(id),
   }) {
     Object.assign(this, { reliable, fast, onfail, onrestart, clock });
-    fast.addEventListener('message', e => this.ack(JSON.parse(e.data)));
+    fast.addEventListener('message', e => {
+      let msg;
+      try { msg = JSON.parse(e.data); } catch { return; }
+      if (msg && typeof msg === 'object') this.ack(msg);
+    });
     fast.addEventListener('open', () => this.start());
     // An old host may refuse the channel. Input stays reliable then.
     fast.addEventListener('close', () => { if (this.state === 'fast') this.fail(); });
@@ -214,7 +218,7 @@ export class InputSender {
   }
 
   ack({ p, g = 0, ack }) {
-    if (this.state !== 'fast' || ![p, g, ack].every(valid)) return;
+    if (this.state !== 'fast' || ![p, g, ack].every(valid) || p > this.packet) return;
     if (g > this.generation) {
       this.restart(g);
       if (!this.suspended) this.onrestart();

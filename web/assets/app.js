@@ -73,7 +73,7 @@ async function negotiate(pc) {
     setTimeout(() => { if (pc === window.urdpPC && pc.connectionState !== 'closed') reconnect(); }, 500);
   }, () => { if (input === channels.input) interrupted(); });
   ({ input, sender: inputSender } = channels);
-  input.onopen = () => scheduleResize(true);
+  input.onopen = interrupted; // keys pressed while connecting weren't sent
   move = pc.createDataChannel('move', { ordered: false, maxRetransmits: 0, priority: 'medium' });
   move.bufferedAmountLowThreshold = 0;
   move.onbufferedamountlow = flushMove;
@@ -237,7 +237,7 @@ async function sourceGone(endedByHost = false) {
 async function reconnect() {
   if (!gate.hidden) return; // back at the listing; nothing to reconnect
   const previous = pc;
-  reset();
+  interrupted();
   await recorder.close();
   if (previous !== pc) return;
   pc?.close();
@@ -250,6 +250,7 @@ async function reconnect() {
 // Input picks its own channel; see input.js.
 function send(ch, msg) {
   if (ch && ch === input) return inputSender.send(msg);
+  if (ch && ch === move && inputSender.suspended) return;
   if (ch?.readyState === 'open') ch.send(JSON.stringify(msg));
 }
 
@@ -435,8 +436,7 @@ video.addEventListener('wheel', (e) => {
 
 window.addEventListener('keydown', (e) => {
   if (!gate.hidden || e.code === 'F11' || e.target.id === 'typing' || hud.contains(e.target) || e.target.id === 'record-stop') return;
-  const lost = lostKeys.down(e.code, e.repeat);
-  if (clipboard.shortcut(e) || lost) return e.preventDefault();
+  if (lostKeys.down(e.code, e.repeat) || clipboard.shortcut(e)) return e.preventDefault();
   flushMeta();
   physicalKeys.add(e.code);
   if (keyboard.held(e.code)) return e.preventDefault();
