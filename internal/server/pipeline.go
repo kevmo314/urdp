@@ -391,6 +391,11 @@ func (p *pipeline) run() {
 		if err != nil {
 			log.Printf("source %s: encode: %v", p.id, err)
 			counts.EncodeErrors++
+			if size > 0 {
+				// Part of the frame went out: its timestamp is taken, even if
+				// the retry captures the same picture.
+				lastStamp = stamp
+			}
 			if errors.Is(err, encoder.ErrReopen) {
 				enc.Close()
 				enc = nil

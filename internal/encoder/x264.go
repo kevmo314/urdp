@@ -128,12 +128,13 @@ static enc *enc_open(int w, int h, int fps, int kbps, int keyint, int threads, i
 	if (x264_param_apply_profile(&p, "baseline") < 0) return NULL;
 	if (sliced) p.nalu_process = on_nalu;
 	enc *e = calloc(1, sizeof(enc));
-	pthread_mutex_init(&e->mu, NULL);
-	pthread_cond_init(&e->cond, NULL);
+	if (!e) return NULL;
 	e->mbs = ((w + 15) / 16) * ((h + 15) / 16);
 	e->h = x264_encoder_open(&p);
 	if (!e->h) { free(e); return NULL; }
 	if (x264_picture_alloc(&e->in, X264_CSP_I420, w, h) < 0) { x264_encoder_close(e->h); free(e); return NULL; }
+	pthread_mutex_init(&e->mu, NULL);
+	pthread_cond_init(&e->cond, NULL);
 	return e;
 }
 
@@ -167,13 +168,14 @@ static void enc_convert_rect(enc *e, const uint8_t *src, int stride, int x, int 
 static uint8_t *enc_plane(enc *e, int i, int *stride) { *stride = e->in.img.i_stride[i]; return e->in.img.plane[i]; }
 
 // Returns encoded byte count (Annex B, all NALs contiguous) or <0 on error.
+// Pass NULL for out when on_nalu takes the output: x264's own is invalid then.
 static int enc_encode(enc *e, int64_t pts_ms, int idr, uint8_t **out) {
 	x264_nal_t *nals;
 	int n;
 	e->in.i_pts = pts_ms;
 	e->in.i_type = idr ? X264_TYPE_IDR : X264_TYPE_AUTO;
 	int size = x264_encoder_encode(e->h, &nals, &n, &e->in, &e->out);
-	if (size > 0) *out = nals[0].p_payload;
+	if (size > 0 && out) *out = nals[0].p_payload;
 	return size;
 }
 
@@ -184,8 +186,7 @@ static void enc_begin(enc *e) {
 
 // Encodes the frame, feeding enc_next on another thread.
 static int enc_encode_sliced(enc *e, int64_t pts_ms, int idr) {
-	uint8_t *unused;
-	int size = enc_encode(e, pts_ms, idr, &unused);
+	int size = enc_encode(e, pts_ms, idr, NULL);
 	pthread_mutex_lock(&e->mu);
 	e->done = 1;
 	pthread_cond_signal(&e->cond);
@@ -264,7 +265,9 @@ type x264Encoder struct {
 }
 
 // inlineSize is the frame size below which overlapping encoding with sending
-// saves less than waking another thread costs.
+// saves less than waking another thread costs. It is judged by the previous
+// frame, so the first large one after small ones, including x264's own
+// periodic keyframes, isn't overlapped; requested keyframes always are.
 const inlineSize = 16 << 10
 
 // newX264 creates an encoder for w x h frames. Dimensions are rounded
@@ -335,8 +338,14 @@ func (e *x264Encoder) EncodeSlices(f *capture.Frame, ptsMs int64, keyframe bool,
 		return false, err
 	}
 	C.enc_begin(e.e)
-	encoded := make(chan C.int, 1)
-	encode := func() { encoded <- C.enc_encode_sliced(e.e, C.int64_t(ptsMs), cbool(keyframe)) }
+	var result C.int
+	done := make(chan struct{})
+	encode := func() {
+		defer close(done)
+		result = C.enc_encode_sliced(e.e, C.int64_t(ptsMs), cbool(keyframe))
+	}
+	// Even if emit panics, x264 must be finished before the caller can close it.
+	defer func() { <-done }()
 	if keyframe || e.size >= inlineSize {
 		go encode()
 	} else {
@@ -353,7 +362,7 @@ func (e *x264Encoder) EncodeSlices(f *capture.Frame, ptsMs int64, keyframe bool,
 		e.size += int(n)
 		emit(unsafe.Slice((*byte)(unsafe.Pointer(out)), int(n)), last != 0)
 	}
-	if r := <-encoded; r < 0 || n < 0 {
+	if <-done; result < 0 || n < 0 {
 		return false, fmt.Errorf("%w: x264_encoder_encode failed", ErrReopen)
 	}
 	return C.enc_last_idr(e.e) != 0, nil

@@ -127,6 +127,26 @@ func TestX264SlicesRateLimited(t *testing.T) {
 	}
 }
 
+// A panic in emit must not leave x264 encoding into memory that the caller's
+// deferred Close then frees.
+func TestX264SlicesEmitPanic(t *testing.T) {
+	for range 20 {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("panic was swallowed")
+				}
+			}()
+			e, err := newX264(1280, 720, Options{FPS: 60})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			e.EncodeSlices(motionFrame(1280, 720, 1, true), 0, true, func([]byte, bool) { panic("emit") })
+		}()
+	}
+}
+
 // firstMB reads first_mb_in_slice, the exp-Golomb code opening a slice header.
 func firstMB(b []byte) int {
 	bit := func(i int) int { return int(b[i/8]>>(7-i%8)) & 1 }
