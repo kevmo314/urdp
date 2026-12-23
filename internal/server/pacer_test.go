@@ -2,6 +2,7 @@ package server
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,12 +98,13 @@ func TestPacedChain(t *testing.T) {
 		t.Errorf("frame sent in %v, want about 250ms", d)
 	}
 
-	next, repair := uint16(0), 0
-	for i, h := range sent {
+	next, repair, numbers := uint16(0), 0, map[uint16]bool{}
+	for _, h := range sent {
 		var ext rtp.TransportCCExtension
-		if err := ext.Unmarshal(h.GetExtension(twccID)); err != nil || ext.TransportSequence != uint16(i) {
-			t.Errorf("packet %d has transport sequence number %d (%v)", i, ext.TransportSequence, err)
+		if err := ext.Unmarshal(h.GetExtension(twccID)); err != nil {
+			t.Error(err)
 		}
+		numbers[ext.TransportSequence] = true
 		switch h.SSRC {
 		case media:
 			if h.SequenceNumber != next {
@@ -114,6 +116,13 @@ func TestPacedChain(t *testing.T) {
 			if next == 0 {
 				t.Error("FEC sent before its media")
 			}
+		}
+	}
+	// The retransmission can overtake a packet numbered before it, so the
+	// order here isn't fixed, but no number is skipped or repeated.
+	for i := range sent {
+		if !numbers[uint16(i)] {
+			t.Errorf("transport sequence number %d missing", i)
 		}
 	}
 	if last := sent[len(sent)-1]; repair == 0 || last.PaddingSize != 1 {
@@ -134,5 +143,38 @@ func TestPacerLeavesAudioAlone(t *testing.T) {
 	}
 	if n := len(w.sent); n != 100 {
 		t.Errorf("%d of 100 audio packets sent at once", n)
+	}
+}
+
+// An encoder stuck far above the cap doesn't build a queue in the pacer.
+func TestPacerKeepsUpWithEncoder(t *testing.T) {
+	const encoder = 8_000_000
+	pacer := newVideoPacer(minBitrate)
+	i, err := pacer.NewInterceptor("viewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer i.Close()
+	p := &pipeline{viewers: map[*session]*viewerRate{}}
+	p.opts.BitrateKbps = minBitrate / 1000
+	p.addViewer(nil, &repairBWE{BandwidthEstimator: &fixedBWE{bps: minBitrate}, pacer: pacer})
+	p.targetKbps(encoder)
+
+	var delay atomic.Int64 // of the last packet sent
+	video := i.BindLocalStream(&interceptor.StreamInfo{MimeType: "video/H264"}, interceptor.RTPWriterFunc(
+		func(_ *rtp.Header, b []byte, a interceptor.Attributes) (int, error) {
+			delay.Store(int64(time.Since(a["queued"].(time.Time))))
+			return len(b), nil
+		}))
+	start := time.Now()
+	for sent := 0; sent < encoder; time.Sleep(time.Millisecond) { // for a second
+		for ; sent < int(time.Since(start).Seconds()*encoder); sent += 8 * 1000 {
+			if _, err := video.Write(&rtp.Header{}, make([]byte, 1000), interceptor.Attributes{"queued": time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if d := time.Duration(delay.Load()); d > 100*time.Millisecond {
+		t.Errorf("packets wait %v after a second", d)
 	}
 }

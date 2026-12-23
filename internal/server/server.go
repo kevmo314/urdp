@@ -546,6 +546,10 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	}
 	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: s.cfg.ICEServers})
 	if err != nil {
+		// Pion doesn't close the interceptors it built.
+		if b, ok := bwe().(*repairBWE); ok && b.pacer.i != nil {
+			_ = b.pacer.i.Close()
+		}
 		s.release(p)
 		return nil, err
 	}

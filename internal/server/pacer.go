@@ -19,6 +19,7 @@ const paceGain = 2.5
 type videoPacer struct {
 	*pacing.InterceptorFactory
 	id string
+	i  interceptor.Interceptor
 }
 
 func newVideoPacer(bps int) *videoPacer {
@@ -27,8 +28,8 @@ func newVideoPacer(bps int) *videoPacer {
 }
 
 func (p *videoPacer) NewInterceptor(id string) (interceptor.Interceptor, error) {
-	p.id = id
 	i, err := p.InterceptorFactory.NewInterceptor(id)
+	p.id, p.i = id, i
 	return videoOnly{i}, err
 }
 
