@@ -114,8 +114,12 @@ func (p *pipeline) targetKbps(sentBps int) int {
 			sample = delivery
 		}
 		now, overuse := time.Now(), st["usage"] == "overuse"
-		target = min(target, v.rc.withDelivery(now, sample, v.bwe.GetTargetBitrate(), sentBps, overuse, loss))
+		c := v.rc.withDelivery(now, sample, v.bwe.GetTargetBitrate(), sentBps, overuse, loss)
 		v.path.observe(delivery, overuse, v.rc.cap < limit*9/10)
+		if b, ok := v.bwe.(*repairBWE); ok {
+			c = b.delivery.budget(c, limit, overuse, v.path.active(now))
+		}
+		target = min(target, c)
 	}
 	return target / 1000
 }

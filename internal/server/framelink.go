@@ -407,6 +407,16 @@ func (l *frameLink) stamp(id uint32, index int) []byte {
 	return pkt
 }
 
+// parityRate is the share of parity to send. It's simpler than fecLayout, as
+// Reed-Solomon parity can stand in for any lost packet of its block.
+func parityRate(loss float64) float64 { return min(0.10+2*loss, 0.50) }
+
+// linkParity is how many parity packets protect n data packets: at least one.
+func linkParity(n int, loss float64) int {
+	// The epsilon keeps float error from rounding up a whole extra packet.
+	return max(1, int(math.Ceil(float64(n)*parityRate(loss)-1e-9)))
+}
+
 // maxShards bounds a frame to what the header and the viewer accept.
 const maxShards = 8192
 
@@ -420,7 +430,7 @@ func frameShards(id uint32, key bool, bases []uint32, recovery, ts uint32, data 
 	}
 	blocks := (n + maxFECGroup - 1) / maxFECGroup
 	perBlock := (n + blocks - 1) / blocks
-	k := int(fecCount(perBlock, loss))
+	k := linkParity(perBlock, loss)
 	size := linkPayload
 	if n == 1 {
 		size = len(data)
@@ -815,7 +825,7 @@ func (e linkEstimator) GetTargetBitrate() int {
 
 // mediaBps leaves room for the parity sent alongside. l.mu is held.
 func (l *frameLink) mediaBps(total int) int {
-	return max(minBitrate, int(float64(total)/(1+min(fecBase+fecLossGain*l.loss, fecMax))))
+	return max(minBitrate, int(float64(total)/(1+parityRate(l.loss))))
 }
 
 func (e linkEstimator) monitor() *deliveryMonitor { return &e.l.delivery }

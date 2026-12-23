@@ -27,7 +27,7 @@ Integers are little-endian. A frame is split into 1100-byte payloads, each behin
 | 25 | 1 | number of blocks |
 | 26 | 2 | distance back to the latest keyframe or recovery frame; frames before that one are no longer sent |
 
-Data packet `i` belongs to block `i mod blocks`; so does parity packet `i`, counting from the first. Each block is Reed-Solomon coded with the Cauchy matrix of `klauspost/reedsolomon`. Parity is 10–50% depending on loss, as for WebRTC viewers.
+Data packet `i` belongs to block `i mod blocks`; so does parity packet `i`, counting from the first. Each block is Reed-Solomon coded with the Cauchy matrix of `klauspost/reedsolomon`. Parity is 10–50% depending on loss, and at least one packet per block.
 
 The viewer reports when a frame is decoded or a packet is missing, or every few milliseconds, in one datagram of at most 1100 bytes:
 
