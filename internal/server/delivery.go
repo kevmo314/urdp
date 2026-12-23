@@ -33,7 +33,8 @@ type deliveryMonitor struct {
 	low                                time.Duration
 	packets, lost, bytes               int
 	link                               linkQuality
-	run                                int // packets lost in a row so far
+	queueAt                            time.Time // when link.queue was reported
+	run                                int       // packets lost in a row so far
 }
 
 func (b *repairBWE) WriteRTCP(pkts []rtcp.Packet, a interceptor.Attributes) error {
@@ -78,6 +79,7 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 		}
 		d.link.rtt += (r - d.link.rtt) / 16
 	}
+	d.expireQueue(report.Arrival)
 	for _, p := range report.PacketReports {
 		if !p.IsTWCC || p.SSRC != d.video {
 			continue
@@ -106,7 +108,7 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 			d.baseSend, d.baseArrival = p.Departure, p.Arrival
 			transit = 0
 		}
-		d.link.queue = transit
+		d.link.queue, d.queueAt = transit, report.Arrival
 		d.countLoss(0)
 		if d.packets == 0 || transit < d.low {
 			d.low = transit
@@ -147,8 +149,17 @@ func (d *deliveryMonitor) countLoss(lost float64) {
 	if lost > 0 {
 		d.run++
 	} else if d.run > 0 {
-		l.burst += (float64(d.run) - max(1, l.burst)) / 8
-		l.burst, d.run = max(1, l.burst), 0
+		l.burst = max(1, l.burst)
+		l.burst += (float64(d.run) - l.burst) / 8
+		d.run = 0
+	}
+}
+
+// expireQueue forgets a queue that feedback stopped describing, as when the
+// screen goes still: it has drained since.
+func (d *deliveryMonitor) expireQueue(now time.Time) {
+	if now.Sub(d.queueAt) > time.Second {
+		d.link.queue = 0
 	}
 }
 

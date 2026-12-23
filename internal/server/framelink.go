@@ -61,6 +61,8 @@ type frameLink struct {
 
 	needRecovery, needKey bool
 	wantKey               bool // the frame last planned must be a keyframe
+	canRefer              bool // the encoder can choose references
+	keySent               time.Time
 	// The encoder refers to a frame that was never sent: only a keyframe
 	// will do, at once.
 	mustKey            bool
@@ -246,7 +248,8 @@ func (l *frameLink) ready() bool {
 func (l *frameLink) recovering() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.mustKey || (l.needRecovery || l.needKey) && !l.keyframeInFlight(l.now())
+	return l.mustKey || l.needRecovery && l.canRefer && l.refs.canRecover() ||
+		(l.needRecovery || l.needKey) && !l.keyframeInFlight(l.now())
 }
 
 // plan chooses the next frame's references; key asks for a keyframe.
@@ -255,6 +258,7 @@ func (l *frameLink) plan(canRefer, key bool) (encoder.References, bool) {
 	defer l.mu.Unlock()
 	// Whatever the viewer reports, one keyframe gets time to arrive before
 	// it can cause another.
+	l.canRefer = canRefer
 	hold := l.keyframeInFlight(l.now())
 	l.planned = l.needRecovery
 	if l.planned && hold && (!canRefer || !l.refs.canRecover()) {
@@ -307,6 +311,7 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 	l.next++
 	if isKey {
 		l.refs.key(id)
+		l.keySent = l.now()
 		l.stats.Keyframes++
 		l.stats.KeyframeBytes += len(data)
 	} else {
@@ -617,8 +622,7 @@ func (l *frameLink) receive(b []byte) error {
 // keyframeInFlight reports whether a keyframe sent recently may still
 // satisfy a request made before it arrived. l.mu is held.
 func (l *frameLink) keyframeInFlight(now time.Time) bool {
-	f := l.frames[l.refs.keyframe]
-	return f != nil && now.Sub(f.sent) < max(l.rtt*3/2+50*time.Millisecond, minKeyInterval)
+	return !l.keySent.IsZero() && now.Sub(l.keySent) < max(l.rtt*3/2+50*time.Millisecond, minKeyInterval)
 }
 
 // settle feeds packet arrivals and losses to the estimator. l.mu is held.
@@ -720,7 +724,7 @@ func (l *frameLink) settle(now time.Time, f feedback) {
 // observeRTT tracks the lowest round trip of the last 5 to 10 seconds, which
 // is the path's own delay without the queue. l.mu is held.
 func (l *frameLink) observeRTT(now time.Time, sample time.Duration) {
-	if l.minRTT == 0 {
+	if l.minRTT == 0 || now.Sub(l.minSince) > 10*time.Second { // first, or after a pause
 		l.minRTT, l.nextMinRTT, l.minSince = sample, sample, now
 	} else if now.Sub(l.minSince) > 5*time.Second {
 		l.minRTT, l.nextMinRTT, l.minSince = l.nextMinRTT, sample, now
@@ -750,11 +754,28 @@ func arrivalOrder(ages []int32) []int {
 	return order
 }
 
+// mergeMissing joins repeated entries for a frame, so that limits per frame
+// hold.
+func mergeMissing(entries []missing) (merged []missing) {
+	for _, m := range entries {
+		i := slices.IndexFunc(merged, func(o missing) bool { return o.frame == m.frame })
+		switch {
+		case i < 0:
+			merged = append(merged, m)
+		case len(merged[i].indexes) == 0 || len(m.indexes) == 0:
+			merged[i].indexes = nil // all of it
+		default:
+			merged[i].indexes = append(merged[i].indexes, m.indexes...)
+		}
+	}
+	return merged
+}
+
 // repair retransmits what the viewer is missing or schedules a frame that
 // does without it. l.mu is held.
 func (l *frameLink) repair(now time.Time, f feedback) [][]byte {
 	var pkts [][]byte
-	for _, m := range f.missing {
+	for _, m := range mergeMissing(f.missing) {
 		fr := l.frames[m.frame]
 		if m.frame >= l.next || m.frame <= l.received {
 			continue
@@ -849,18 +870,17 @@ func (e linkEstimator) GetStats() map[string]any {
 // known to be decoded while the other waits for its frame's fate, so there
 // is always something safe to predict from.
 type refTracker struct {
-	slots    [encoder.ReferenceSlots]uint32 // frame ids; 0 is empty
-	keeper   int                            // slot 1 or 2
-	have     [encoder.ReferenceSlots]bool   // the viewer decoded that frame
-	newest   uint32                         // latest frame decoded
-	keyframe uint32
+	slots  [encoder.ReferenceSlots]uint32 // frame ids; 0 is empty
+	keeper int                            // slot 1 or 2
+	have   [encoder.ReferenceSlots]bool   // the viewer decoded that frame
+	newest uint32                         // latest frame decoded
 }
 
 func (r *refTracker) key(id uint32) {
 	for i := range r.slots {
 		r.slots[i], r.have[i] = id, false
 	}
-	r.keeper, r.keyframe = 1, id
+	r.keeper = 1
 }
 
 func (r *refTracker) sent(id uint32, u encoder.References) {
