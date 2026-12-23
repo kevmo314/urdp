@@ -47,9 +47,11 @@ type frameDropper struct {
 	interceptor.NoOp
 	mu              sync.Mutex
 	armed           bool
-	missing         map[uint16]bool
-	dropped, probes int
-	padding         int // bytes, in all probes
+	seen, missing   map[uint16]bool
+	dropped         int
+	last            uint16 // the last sequence number lost
+	copies, padding int    // repeats of last outside RTX, and packets without video
+	numbered        bool   // a repeat has a transport-wide sequence number
 	recovered       chan struct{}
 }
 
@@ -73,22 +75,29 @@ func (d *frameDropper) BindRemoteStream(info *interceptor.StreamInfo, r intercep
 func (d *frameDropper) lose(p *rtp.Packet, rtx bool) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	seq := p.SequenceNumber
+	if rtx && len(p.Payload) > 2 {
+		seq = binary.BigEndian.Uint16(p.Payload) // the original one
+	}
 	switch {
-	case !d.armed:
-	case rtx:
-		if len(p.Payload) > 2 && len(d.missing) > 0 {
-			delete(d.missing, binary.BigEndian.Uint16(p.Payload)) // the original sequence number
+	case !d.armed || rtx && len(p.Payload) <= 2:
+	case len(p.Payload) == 0:
+		d.padding++
+	case !rtx && !d.seen[seq]:
+		d.dropped++
+		d.seen[seq], d.missing[seq], d.last = true, true, seq
+		return true
+	default:
+		if !rtx && seq == d.last {
+			d.copies++
+			d.numbered = d.numbered || len(p.Header.GetExtensionIDs()) > 1 // besides the playout delay
+		}
+		if d.missing[seq] {
+			delete(d.missing, seq)
 			if len(d.missing) == 0 {
 				close(d.recovered)
 			}
 		}
-	case len(p.Payload) == 0:
-		d.probes++
-		d.padding += int(p.Header.PaddingSize)
-	default:
-		d.dropped++
-		d.missing[p.SequenceNumber] = true
-		return true
 	}
 	return false
 }
@@ -101,7 +110,7 @@ func TestLostLastFrameIsRecovered(t *testing.T) {
 		c.OpenSource = func(string) (capture.Source, error) { return src, nil }
 	})
 
-	drop := &frameDropper{missing: map[uint16]bool{}, recovered: make(chan struct{})}
+	drop := &frameDropper{seen: map[uint16]bool{}, missing: map[uint16]bool{}, recovered: make(chan struct{})}
 	m, reg := &webrtc.MediaEngine{}, &interceptor.Registry{}
 	if err := m.RegisterDefaultCodecs(); err != nil {
 		t.Fatal(err)
@@ -110,7 +119,9 @@ func TestLostLastFrameIsRecovered(t *testing.T) {
 	if err := webrtc.RegisterDefaultInterceptors(m, reg); err != nil {
 		t.Fatal(err)
 	}
-	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(reg)).NewPeerConnection(webrtc.Configuration{})
+	se := webrtc.SettingEngine{}
+	se.DisableSRTPReplayProtection(true) // packets are lost after decryption here, before it in life
+	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(reg), webrtc.WithSettingEngine(se)).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,9 +196,13 @@ func TestLostLastFrameIsRecovered(t *testing.T) {
 	drop.mu.Lock()
 	defer drop.mu.Unlock()
 	if !recovered {
-		t.Fatalf("%d of the last frame's %d packets never arrived, after %d probes", len(drop.missing), drop.dropped, drop.probes)
+		t.Fatalf("%d of the last frame's %d packets never arrived, after %d probes", len(drop.missing), drop.dropped, drop.copies)
 	}
-	if drop.probes != len(tailProbes) || drop.padding != drop.probes {
-		t.Errorf("%d probes with %d bytes of padding, want %d with one each", drop.probes, drop.padding, len(tailProbes))
+	if drop.numbered {
+		t.Error("viewers that have the packet will report the probe as lost")
+	}
+	// Empty packets take sequence numbers that Chrome loses track of.
+	if drop.copies != len(tailProbes) || drop.padding != 0 {
+		t.Errorf("%d copies of the last packet and %d empty ones, want %d and none", drop.copies, drop.padding, len(tailProbes))
 	}
 }

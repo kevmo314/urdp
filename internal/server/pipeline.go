@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,8 +44,9 @@ type pipeline struct {
 }
 
 // tailProbes are how long after the last frame of a burst to probe for its
-// loss: once promptly, and again in case the first probe was lost too.
-var tailProbes = []time.Duration{20 * time.Millisecond, 100 * time.Millisecond}
+// loss: once promptly, and again in case the first probe was lost too. The
+// first comes late enough not to follow every frame of 30 fps video.
+var tailProbes = []time.Duration{50 * time.Millisecond, 100 * time.Millisecond}
 
 // minBitrate is the floor congestion control may push the encoder to.
 const minBitrate = 500_000
@@ -275,7 +277,7 @@ func (p *pipeline) run() {
 	var counts, rates frameCounts
 	var lastStamp, lastSent, deadline time.Time // lastStamp includes frames that failed partway
 	var sentAt time.Time                        // when the last frame left; lastSent is its capture time
-	var sentTS uint32
+	var lastPacket *rtp.Packet
 	probes := len(tailProbes) // sent since sentAt
 	countStart := time.Now()
 	tally := func() {
@@ -338,14 +340,11 @@ func (p *pipeline) run() {
 		if !changed && (f.Pending || (enc != nil && !p.keyframe.Load() && (p.link == nil || !p.link.recovering()))) {
 			counts.Unchanged++
 			// A receiver only notices loss when a later packet arrives, so
-			// follow the last frame with empty packets: if it was lost, it is
-			// requested again instead of staying missing until the next change.
-			if p.link == nil && probes < len(tailProbes) && time.Since(sentAt) >= tailProbes[probes] {
+			// repeat the last one: if the frame was lost, the rest is requested
+			// again instead of staying missing until the next change.
+			if lastPacket != nil && probes < len(tailProbes) && time.Since(sentAt) >= tailProbes[probes] {
 				probes++
-				for _, pkt := range packetizer.GeneratePadding(1) {
-					pkt.Timestamp, pkt.Header.PaddingSize = sentTS, 1
-					_ = p.track.WriteRTP(pkt)
-				}
+				_ = p.track.WriteRTP(lastPacket) // see tailProbe
 			}
 			timer.Reset(0)
 			continue
@@ -461,6 +460,7 @@ func (p *pipeline) run() {
 				pkt.Timestamp = ts
 				pkt.Marker = pkt.Marker && last
 				_ = p.track.WriteRTP(pkt)
+				lastPacket = pkt
 			}
 			sending += time.Since(started)
 		}
@@ -505,7 +505,10 @@ func (p *pipeline) run() {
 			counts.sq += d * d
 		}
 		lastStamp, lastSent = stamp, stamp
-		sentAt, sentTS, probes = time.Now(), ts, 0
+		if lastPacket != nil {
+			lastPacket.Payload = slices.Clone(lastPacket.Payload) // may be the encoder's memory
+		}
+		sentAt, probes = time.Now(), 0
 
 		ew, eh := enc.Size()
 		p.statsMu.Lock()

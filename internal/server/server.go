@@ -270,6 +270,8 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	if err != nil {
 		return nil, nil, err
 	}
+	network := &sync.Map{}
+	ir.Add(tailProbe{network: network})
 	ir.Add(videoFeedbackFactory{feedback})
 	router := &feedbackRouter{}
 	pacer := newVideoPacer(maxBps)
@@ -324,6 +326,7 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	if err := webrtc.ConfigureTWCCSender(m, ir); err != nil {
 		return nil, nil, err
 	}
+	ir.Add(tailProbe{network: network, outer: true})
 	// Without congestion control nothing would keep the pace up with the
 	// encoder, and a data channel carries no RTP video.
 	if !cfg.linkChannel && os.Getenv("URDP_NO_CC") == "" {
