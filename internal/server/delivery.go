@@ -23,22 +23,15 @@ type deliverySample struct {
 	queue   time.Duration
 }
 
-// deliveryWindow is the least time a sample covers.
-const deliveryWindow = 500 * time.Millisecond
-
 type deliveryMonitor struct {
 	mu                                 sync.Mutex
 	video                              uint32
 	sample                             deliverySample
-	lossAt                             time.Time // when feedback last showed congestion loss
+	loss                               lossWindow
 	start, firstArrival, latestArrival time.Time
 	baseSend, baseArrival              time.Time
 	low                                time.Duration
 	packets, lost, bytes               int
-	// Losses sent after the current window. They open the next one, but only
-	// a packet that arrived can close a window.
-	nextLost  int
-	nextStart time.Time
 }
 
 func (b *repairBWE) WriteRTCP(pkts []rtcp.Packet, a interceptor.Attributes) error {
@@ -54,12 +47,11 @@ func (d *deliveryMonitor) snapshot() deliverySample {
 	return d.sample
 }
 
-// lastLoss is when feedback last showed congestion loss. Unlike a sample, it
-// doesn't take a later update of the screen to learn of it.
+// lastLoss is when feedback last showed congestion loss.
 func (d *deliveryMonitor) lastLoss() time.Time {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.lossAt
+	return d.loss.seen
 }
 
 // TWCC can skip packets when an entire feedback message is lost. Count
@@ -76,56 +68,27 @@ func coveredByFeedback(seq uint16, pkts []rtcp.Packet) bool {
 func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	// Loss is evidence only when this report adds to it.
-	changed, nextChanged := false, false
-	check := func() {
-		if n := d.packets + d.lost; changed && lossy(n, float64(d.lost)/float64(n)) {
-			d.lossAt = report.Arrival
-		}
-		changed = false
-	}
-	defer func() {
-		check()
-		if nextChanged && lossy(d.nextLost, 1) { // nothing sent since arrived
-			d.lossAt = report.Arrival
-		}
-	}()
+	d.loss.observe(report, pkts, d.video)
 	for _, p := range report.PacketReports {
 		if !p.IsTWCC || p.SSRC != d.video {
 			continue
 		}
 		if !p.Arrived {
 			if !d.start.IsZero() && coveredByFeedback(p.TWCCSequenceNumber, pkts) {
-				if p.Departure.Sub(d.start) < deliveryWindow {
-					d.lost++
-					changed = true
-				} else {
-					if d.nextLost == 0 || p.Departure.Sub(d.nextStart) > 2*time.Second {
-						d.nextLost, d.nextStart = 0, p.Departure
-					}
-					d.nextLost++
-					nextChanged = true
-				}
+				d.lost++
 			}
 			continue
 		}
 		if p.Arrival.IsZero() {
 			continue
 		}
-		if d.nextLost > 0 && p.Departure.Sub(d.nextStart) >= deliveryWindow {
-			// Too long ago to share a window with this packet.
-			d.lost += d.nextLost
-			d.nextLost, nextChanged = 0, false
-		}
 		// Compare elapsed times, not absolute sender and receiver clocks.
 		// Rebase after idle gaps or a TWCC reference time wrap.
 		if d.start.IsZero() || p.Departure.Sub(d.start) > 2*time.Second ||
 			p.Arrival.Sub(d.latestArrival).Abs() > 2*time.Second {
-			check() // the end of the last burst, if this report covers it
 			d.baseSend, d.baseArrival = p.Departure, p.Arrival
 			d.start, d.firstArrival, d.latestArrival = p.Departure, p.Arrival, p.Arrival
-			d.packets, d.bytes, d.lost, d.low = 0, 0, d.nextLost, 0
-			d.nextLost, nextChanged = 0, false
+			d.packets, d.bytes, d.lost, d.low = 0, 0, 0, 0
 			d.sample = deliverySample{}
 		}
 		transit := p.Arrival.Sub(d.baseArrival) - p.Departure.Sub(d.baseSend)
@@ -139,8 +102,7 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 		if p.Arrival.After(d.latestArrival) {
 			d.latestArrival = p.Arrival
 		}
-		if elapsed := p.Departure.Sub(d.start); elapsed >= deliveryWindow {
-			check()
+		if elapsed := p.Departure.Sub(d.start); elapsed >= 500*time.Millisecond {
 			// Use the longer interval so a batch that arrives all at once
 			// cannot manufacture bandwidth. Exclude the new frame's bytes.
 			span := max(elapsed, d.latestArrival.Sub(d.firstArrival))
@@ -152,10 +114,8 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 			// Allow slow clock drift and changes to the path baseline.
 			d.baseArrival = d.baseArrival.Add(min(d.low, elapsed/200))
 			d.start, d.firstArrival = p.Departure, d.latestArrival
-			d.packets, d.bytes, d.lost, d.low = 0, 0, d.nextLost, transit
-			d.nextLost, nextChanged = 0, false
+			d.packets, d.bytes, d.lost, d.low = 0, 0, 0, transit
 		}
-		changed = true
 		d.packets++
 		d.bytes += p.Size
 	}
