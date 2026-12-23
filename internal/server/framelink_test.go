@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"os/exec"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,11 +74,19 @@ func (v *jsViewer) call(m map[string]any) (r jsReply) {
 }
 
 // simConn queues datagrams for a simulated path.
-type simConn struct{ send func([]byte) }
+type simConn struct {
+	send    func([]byte)
+	backlog *atomic.Int64
+}
 
-func (c simConn) Send(b []byte) error        { c.send(b); return nil }
-func (simConn) Window() (int, time.Duration) { return 0, 0 }
-func (simConn) Close() error                 { return nil }
+func (c simConn) Send(b []byte) error { c.send(b); return nil }
+func (c simConn) Backlog() int {
+	if c.backlog == nil {
+		return 0
+	}
+	return int(c.backlog.Load())
+}
+func (simConn) Close() error { return nil }
 
 type simPacket struct {
 	at   time.Duration
@@ -119,7 +128,7 @@ func TestFrameLinkRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			l.now = func() time.Time { return start.Add(now) }
-			l.attach(simConn{func(b []byte) {
+			l.attach(simConn{send: func(b []byte) {
 				if !lost() {
 					down = append(down, simPacket{now + tc.oneWay, b})
 				}
@@ -170,6 +179,9 @@ func TestFrameLinkRecovery(t *testing.T) {
 				}
 				if now%(8*time.Millisecond) == 0 {
 					if r := viewer.call(map[string]any{"feedback": true, "now": now.Seconds() * 1000}); r.Feedback != nil && !lost() {
+						if len(r.Feedback) > linkPayload {
+							t.Fatalf("%d-byte feedback", len(r.Feedback))
+						}
 						up = append(up, simPacket{now + tc.oneWay, r.Feedback})
 					}
 				}
@@ -209,7 +221,7 @@ func TestFrameLinkParity(t *testing.T) {
 			for i := range data {
 				data[i] = byte(rng.Uint32())
 			}
-			shards, parity, err := frameShards(1, true, nil, 0, data, 0.1)
+			shards, parity, err := frameShards(1, true, nil, 1, 0, data, 0.1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -246,7 +258,7 @@ func TestFrameLinkDecoderReset(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	l.now = func() time.Time { return now }
 	var sent [][]byte
-	l.attach(simConn{func(b []byte) { sent = append(sent, b) }})
+	l.attach(simConn{send: func(b []byte) { sent = append(sent, b) }})
 	step := func(reset bool) (keys int, frames int) {
 		_, key := l.plan(true, false)
 		if err := l.send([]byte("frame"), key, now); err != nil {
@@ -313,18 +325,154 @@ func TestReferenceSlots(t *testing.T) {
 	}
 }
 
-func TestFeedbackParsing(t *testing.T) {
+// linkFuzz drives a link with what a viewer controls: any feedback, at any
+// point of the stream.
+func linkFuzz(ops []byte) {
 	l, _ := newFrameLink(5_000_000)
-	l.attach(simConn{func([]byte) {}})
+	now := time.Unix(1_700_000_000, 0)
+	l.now = func() time.Time { return now }
+	l.attach(simConn{send: func([]byte) {}})
+	take := func(n int) []byte {
+		b := make([]byte, n)
+		ops = ops[copy(b, ops):]
+		return b
+	}
+	for len(ops) > 0 {
+		switch op := take(1)[0]; op % 8 {
+		case 0, 1:
+			if l.ready() {
+				_, key := l.plan(op&8 != 0, op&16 != 0)
+				_ = l.send(make([]byte, int(op)*40+1), key, now)
+			}
+		case 2:
+			now = now.Add(time.Duration(op) * time.Millisecond)
+			l.tick()
+		case 3: // raw
+			_ = l.receive(take(int(op)))
+		default: // plausible, so it gets past the checks
+			b := take(feedbackHeader)
+			b[0] = msgFeedback
+			if l.seq > 0 {
+				binary.LittleEndian.PutUint16(b[2:], uint16(l.seq)-uint16(b[2])%64)
+			}
+			received := l.next - 1 - min(l.next-1, uint32(b[4]%8))
+			binary.LittleEndian.PutUint32(b[4:], received)
+			binary.LittleEndian.PutUint32(b[8:], received-min(received, uint32(b[8]%4)))
+			n, m := int(b[26]%64), int(b[28]%10)
+			b[26], b[27], b[28] = byte(n), 0, byte(m)
+			b = append(b, take(2*n)...)
+			for range m {
+				e := take(5)
+				binary.LittleEndian.PutUint32(e, l.next-uint32(e[0]%16))
+				b = append(append(b, e...), take(2*int(e[4]))...)
+			}
+			_ = l.receive(b)
+		}
+		linkEstimator{l.bwe, l}.GetTargetBitrate()
+	}
+}
+
+func FuzzLinkFeedback(f *testing.F) {
+	f.Add([]byte{4})
+	f.Fuzz(func(_ *testing.T, ops []byte) { linkFuzz(ops) })
+}
+
+// A quick run of the fuzzer on every test run.
+func TestHostileFeedback(t *testing.T) {
+	linkFuzz([]byte{4}) // before the first frame
 	rng := rand.New(rand.NewPCG(7, 8))
-	for range 20_000 {
-		b := make([]byte, rng.IntN(80))
+	for range 300 {
+		b := make([]byte, 4000)
 		for i := range b {
 			b[i] = byte(rng.Uint32())
 		}
-		if len(b) > 24 {
-			b[0], b[22], b[23], b[24] = msgFeedback, b[22]%20, 0, b[24]%5
+		linkFuzz(b)
+	}
+}
+
+func sendFrames(t *testing.T, l *frameLink, sizes ...int) {
+	t.Helper()
+	for _, n := range sizes {
+		_, key := l.plan(true, false)
+		if err := l.send(make([]byte, n), key, l.now()); err != nil {
+			t.Fatal(err)
 		}
-		_ = l.receive(b) // must not panic
+	}
+}
+
+// What a slow path or viewer hasn't taken yet must stay bounded.
+func TestLinkBackpressure(t *testing.T) {
+	l, _ := newFrameLink(5_000_000)
+	var backlog atomic.Int64
+	l.attach(simConn{func(b []byte) { backlog.Add(int64(len(b))) }, &backlog})
+	sendFrames(t, l, 10_000)
+	if !l.ready() {
+		t.Error("held back by an ordinary frame")
+	}
+	sendFrames(t, l, 2_000_000)
+	if n := backlog.Load(); n > maxBacklog+maxDatagram {
+		t.Errorf("%d bytes queued", n)
+	}
+	if l.ready() || !l.recovering() {
+		t.Error("gave a frame up without holding capture and recovering")
+	}
+	backlog.Store(0)
+	l.lastFB = time.Now()
+	if !l.ready() {
+		t.Error("didn't resume")
+	}
+	// A viewer whose decoder is behind holds capture, but not for good.
+	now := time.Now()
+	l.now = func() time.Time { return now }
+	b := make([]byte, feedbackHeader)
+	b[0], b[29] = msgFeedback, maxDecodeQueue+1
+	if err := l.receive(b); err != nil || l.ready() {
+		t.Error("captured for a decoder that is behind", err)
+	}
+	now = now.Add(260 * time.Millisecond)
+	if !l.ready() {
+		t.Error("stuck on an old report")
+	}
+}
+
+// Frames the viewer received but didn't decode can't be predicted from.
+func TestLinkUsesDecodedFramesOnly(t *testing.T) {
+	l, _ := newFrameLink(5_000_000)
+	l.attach(simConn{send: func([]byte) {}})
+	sendFrames(t, l, 100, 100)
+	b := make([]byte, feedbackHeader)
+	b[0] = msgFeedback
+	b[4] = 2
+	if err := l.receive(b); err != nil {
+		t.Fatal(err)
+	}
+	l.needRecovery = true
+	if _, key := l.plan(true, false); !key {
+		t.Error("recovered from a frame that wasn't decoded")
+	}
+	b[8] = 1
+	if err := l.receive(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, key := l.plan(true, false); key || l.bases[0] != 1 {
+		t.Error("didn't recover from the decoded frame", key, l.bases)
+	}
+}
+
+// A frame that can't be sent leaves no trace, and the next is a keyframe.
+func TestLinkRejectedFrame(t *testing.T) {
+	l, _ := newFrameLink(5_000_000)
+	l.attach(simConn{send: func([]byte) {}})
+	sendFrames(t, l, 100)
+	l.plan(true, false)
+	refs := l.refs
+	if err := l.send(make([]byte, linkPayload*maxShards+1), false, time.Now()); err == nil {
+		t.Fatal("accepted an oversized frame")
+	}
+	if l.next != 2 || l.refs != refs || len(l.frames) != 1 {
+		t.Error("state changed for a rejected frame")
+	}
+	if _, key := l.plan(true, false); !key {
+		t.Error("no keyframe afterwards")
 	}
 }

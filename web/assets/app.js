@@ -28,7 +28,7 @@ function playAudio() {
 }
 enableAudio.onclick = playAudio;
 let pc, input, move, pads, padButtons, micSender, camSender;
-// ?transport=wt or dc receives video outside WebRTC (experimental). Any
+// ?transport=dc receives video outside WebRTC (experimental). Any
 // failure to open it falls back to WebRTC for the rest of the visit.
 let transport = new URLSearchParams(location.search).get('transport') ?? '';
 if (transport === 'webrtc') transport = '';
@@ -47,7 +47,7 @@ function toast(msg) {
 async function connect() {
   link?.close();
   link = undefined;
-  const reason = transport && unsupported(transport);
+  const reason = transport && (unsupported(transport) || (smooth && 'The playback buffer needs WebRTC.'));
   if (reason) fallBack(reason);
   const conn = pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
   try {
@@ -72,11 +72,17 @@ async function negotiate(pc) {
     if (track) sender.replaceTrack(track);
   }
   if (transport) {
-    const view = link = new FrameLinkView(pc, transport, (message, opened) => {
-      if (link !== view) return;
-      if (!opened) fallBack(message);
-      if (pc === window.urdpPC) reconnect();
-    });
+    let view;
+    try {
+      view = link = new FrameLinkView(pc, transport, (message, retry) => {
+        if (link !== view) return;
+        if (!retry) fallBack(message);
+        if (pc === window.urdpPC) reconnect();
+      });
+    } catch (e) {
+      fallBack('Could not start the video worker.');
+      throw e;
+    }
     video.srcObject = view.stream;
     video.play().catch(() => {});
   }
@@ -175,6 +181,10 @@ async function negotiate(pc) {
     throw new Error(message);
   }
   const answer = await res.json();
+  if (transport && !answer.link) { // a host from before this existed
+    fallBack('The host only sends video over WebRTC.');
+    throw new Error('transport not supported');
+  }
   await pc.setRemoteDescription(answer);
   if (answer.link) link?.start(answer.link);
   if (codecWarning) notify(codecWarning);

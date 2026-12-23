@@ -12,6 +12,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     out.frames = rx.receive(new Uint8Array(Buffer.from(m.packet, 'base64')), m.now)
       .map((f) => ({ id: f.id, key: f.key, refs: f.refs, data: Buffer.from(f.data).toString('base64') }));
   }
+  for (const f of out.frames) rx.confirm(f.id);
   if (m.reset) rx.decoderReset();
   if (m.feedback) {
     const b = rx.feedback(m.now);

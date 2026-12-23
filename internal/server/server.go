@@ -60,9 +60,6 @@ type Config struct {
 	// DSCP marks stream packets with this class on hosts that support it;
 	// 0 leaves them unmarked. See DefaultDSCP.
 	DSCP int
-	// LinkAddr is the UDP address for WebTransport viewers, opened when one
-	// first connects; "" picks a free port.
-	LinkAddr string
 	// linkChannel tunes the peer connection to carry video in a data
 	// channel.
 	linkChannel bool
@@ -92,7 +89,6 @@ type Server struct {
 	mu        sync.Mutex
 	pipelines map[string]*pipeline
 	streams   map[string]*stream
-	links     linkServer
 
 	injOnce sync.Once
 	inj     input.Injector
@@ -154,7 +150,6 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, mux: http.NewServeMux(), pipelines: map[string]*pipeline{}, streams: map[string]*stream{}}
-	s.links.allowed = s.allowedRequest
 
 	h := agent.Handler(agent.Deps{
 		OpenSource:   cfg.OpenSource,
@@ -542,17 +537,16 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		}
 		answer, err = s.controller(offer)
 	} else {
-		var req *linkRequest
-		switch t := q.Get("transport"); t {
+		var decodes []string
+		switch q.Get("transport") {
 		case "":
-		case transportQUIC, transportChannel:
-			req = &linkRequest{transport: t, decodes: strings.Split(q.Get("decodes"), ","), host: r.Host}
-			req.local, _ = r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+		case transportChannel:
+			decodes = strings.Split(q.Get("decodes"), ",")
 		default:
 			http.Error(w, "unknown transport", http.StatusBadRequest)
 			return
 		}
-		answer, link, err = s.negotiate(strings.Trim(q.Get("source"), "/"), offer, q.Get("codec"), q.Get("cc") == "loss-v2", req)
+		answer, link, err = s.negotiate(strings.Trim(q.Get("source"), "/"), offer, q.Get("codec"), q.Get("cc") == "loss-v2", decodes)
 	}
 	if errors.Is(err, capture.ErrNotFound) {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -569,36 +563,26 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 }
 
 // negotiate builds a peer connection for source id and returns the
-// complete answer (non-trickle: candidates are embedded in the SDP). With
-// req, video goes through a frame link instead of a WebRTC track.
-func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string, useV2 bool, req *linkRequest) (*webrtc.SessionDescription, *linkAnswer, error) {
+// complete answer (non-trickle: candidates are embedded in the SDP). If
+// decodes is set, video goes through a frame link instead of a WebRTC
+// track, in one of the codecs it names.
+func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string, useV2 bool, decodes []string) (*webrtc.SessionDescription, *linkAnswer, error) {
 	cfg := s.cfg
 	var link *frameLink
 	var linkInfo *linkAnswer
 	var c encoder.Codec
-	if req == nil {
+	if decodes == nil {
 		c = s.chooseCodec(offer.SDP, codec)
 	} else {
 		var err error
-		if c, err = s.linkCodec(codec, req.decodes); err != nil {
+		if c, err = s.linkCodec(codec, decodes); err != nil {
 			return nil, nil, err
 		}
 		if link, err = newFrameLink(cfg.Encoder.BitrateKbps * 1000); err != nil {
 			return nil, nil, err
 		}
-		linkInfo = &linkAnswer{}
-		if req.transport == transportQUIC {
-			if linkInfo, err = s.links.issue(cfg.LinkAddr, cfg.DSCP, link, req.host); err != nil {
-				return nil, nil, err
-			}
-			// The name localhost can resolve to an address family -addr
-			// doesn't listen on, and QUIC won't try the other one.
-			if a, ok := req.local.(*net.TCPAddr); ok && a.IP.IsLoopback() {
-				linkInfo.Host = a.IP.String()
-			}
-		}
-		linkInfo.Codec = string(c)
-		cfg.linkChannel = req.transport == transportChannel
+		linkInfo = &linkAnswer{Codec: string(c)}
+		cfg.linkChannel = true
 	}
 	p, err := s.acquire(id, c, link)
 	if err != nil {
@@ -669,7 +653,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	sess.pads = &gamepads{open: s.cfg.OpenGamepad, notify: sess.notify, rumble: sess.rumble}
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		if dc.Label() == videoChannelLabel {
-			if link != nil && req.transport == transportChannel {
+			if link != nil {
 				link.attachChannel(dc)
 			}
 			return

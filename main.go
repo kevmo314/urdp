@@ -118,7 +118,6 @@ func main() {
 		Settings:  hostSettings,
 		Encoder:   encoder.Options{FPS: *fps, BitrateKbps: *bitrate, KeyintSeconds: *keyint, Backend: *backend},
 		AudioKbps: *audioKbps,
-		LinkAddr:  *addr,
 	}
 	if *stun != "" {
 		cfg.ICEServers = []webrtc.ICEServer{{URLs: strings.Split(*stun, ",")}}

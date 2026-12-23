@@ -2,7 +2,9 @@
 // datagrams, decides what may be decoded, and tells the host what arrived.
 // No browser APIs here, so scripts/framelink.test.mjs can run it in Node.
 
-const HEADER = 26, MAX_SHARDS = 16384, HISTORY = 128;
+const HEADER = 28, MAX_SHARDS = 16384, MAX_PAYLOAD = 1200, HISTORY = 128;
+// Feedback fits one packet: what's missing first, then arrival times.
+const FEEDBACK_HEADER = 32, MAX_FEEDBACK = 1100, MAX_MISSING = 400;
 export const FRAME = 1, FEEDBACK = 2;
 
 // GF(256) with the polynomial and Cauchy matrix of klauspost/reedsolomon.
@@ -62,8 +64,11 @@ export class FrameReceiver {
   constructor() {
     this.frames = new Map();
     this.newest = 0; // latest frame handed to the decoder
+    this.decoded = 0; // latest frame the decoder returned
+    this.shown = new Set(); // recent frames it returned
+    this.recovery = 0; // frames before this one were given up on
     this.highest = 0; // latest frame seen
-    this.fed = new Set();
+    this.fed = new Set(); // frames handed to the decoder
     this.needKey = false;
     this.gap = false;
     this.arrivals = new Map(); // transport sequence number → 100µs clock
@@ -90,11 +95,12 @@ export class FrameReceiver {
     // A later frame has begun: if an earlier one is incomplete, say so now.
     this.gap = id > this.highest && this.newest < this.highest;
     this.highest = Math.max(this.highest, id);
+    this.recovery = Math.max(this.recovery, id - v.getUint16(26, true));
     if (id <= this.newest) return [];
     let f = this.frames.get(id);
     if (!f) {
       const n = v.getUint16(14, true), length = v.getUint32(16, true), k = buf[24], blocks = buf[25];
-      if (!n || !blocks || blocks > n || n + k * blocks > MAX_SHARDS || length > n * buf.length * 2) return [];
+      if (!n || !blocks || blocks > n || n + k * blocks > MAX_SHARDS || !length || length > n * MAX_PAYLOAD) return [];
       f = {
         id, key: !!(buf[1] & 1), ts: v.getUint32(8, true), n, k, blocks, length, first: now, count: 0,
         size: 0, shards: new Array(n + k * blocks), refs: [20, 22].map((o) => v.getUint16(o, true)).filter(Boolean).map((d) => id - d),
@@ -145,6 +151,7 @@ export class FrameReceiver {
       if (f.key) {
         this.needKey = false;
         this.fed.clear(); // it replaces every reference
+        this.shown.clear();
         this.stats.keyframes++;
         this.stats.keyBytes += f.length;
       }
@@ -160,20 +167,31 @@ export class FrameReceiver {
     return out;
   }
 
+  // The decoder returned a frame: only now may the host rely on it.
+  confirm(id) {
+    if (!this.fed.has(id)) return; // from before a keyframe or reset
+    this.decoded = Math.max(this.decoded, id);
+    this.shown.add(id);
+    if (this.shown.size > 256) for (const old of this.shown) { this.shown.delete(old); if (this.shown.size <= 128) break; }
+  }
+
   // The decoder failed: nothing is usable until a keyframe.
   decoderReset() {
     this.needKey = true;
+    this.decoded = 0;
     this.fed.clear();
+    this.shown.clear();
   }
 
   // Frames that won't complete by themselves: something sent later has
   // arrived. An empty list asks for the whole frame.
   missing() {
     const out = [];
-    for (let id = this.newest + 1; id <= this.highest && out.length < 8; id++) {
+    let room = MAX_MISSING;
+    for (let id = Math.max(this.newest + 1, this.recovery); id <= this.highest && out.length < 8 && room >= 7; id++) {
       const f = this.frames.get(id);
       if (f?.data) continue;
-      if (!f) { out.push({ id, indexes: [] }); continue; }
+      if (!f) { out.push({ id, indexes: [] }); room -= 5; continue; }
       if (id === this.highest && f.last < f.shards.length - 1) continue;
       const indexes = [];
       for (let b = 0; b < f.blocks; b++) {
@@ -183,33 +201,38 @@ export class FrameReceiver {
         for (let j = 0; j < f.k; j++) if (f.shards[f.n + j * f.blocks + b]) parity++;
         indexes.push(...lost.slice(parity)); // the parity covers the others
       }
-      if (indexes.length) out.push({ id, indexes: indexes.slice(0, 64) });
+      if (!indexes.length) continue;
+      out.push({ id, indexes: indexes.slice(0, Math.min(64, (room - 5) >> 1)) });
+      room -= 5 + 2 * out.at(-1).indexes.length;
     }
     return out;
   }
 
-  // Builds one feedback datagram, or null if nothing has arrived yet. It
-  // repeats what the previous one covered, in case that was lost.
-  feedback(now) {
+  // Builds one feedback datagram, or null if nothing has arrived yet; queue
+  // is how many frames await decoding. It repeats what the previous one covered, in case that was lost.
+  feedback(now, queue = 0) {
     if (this.top < 0) return null;
     const clock = Math.round(now * 10);
-    const start = Math.max(this.reported[0], this.top - 399);
+    const missing = this.missing();
+    const size = missing.reduce((s, m) => s + 5 + 2 * m.indexes.length, FEEDBACK_HEADER);
+    const start = Math.max(this.reported[0], this.top + 1 - ((MAX_FEEDBACK - size) >> 1)), n = this.top - start + 1;
     this.reported = [this.reported[1], this.top + 1];
-    const n = this.top - start + 1, missing = this.newest || this.highest ? this.missing() : [];
     if (missing.length) this.stats.requests++;
-    const buf = new Uint8Array(28 + 2 * n + missing.reduce((s, m) => s + 5 + 2 * m.indexes.length, 0));
+    const buf = new Uint8Array(size + 2 * n);
     const v = new DataView(buf.buffer);
     buf[0] = FEEDBACK;
     buf[1] = this.needKey ? 1 : 0;
     v.setUint16(2, start & 0xffff, true);
     v.setUint32(4, this.newest, true);
-    for (let i = 0; i < 64; i++) if (this.fed.has(this.newest - 1 - i)) buf[8 + (i >> 3)] |= 1 << (i & 7);
+    v.setUint32(8, this.decoded, true);
+    for (let i = 0; i < 64; i++) if (this.shown.has(this.decoded - 1 - i)) buf[12 + (i >> 3)] |= 1 << (i & 7);
     const latest = this.arrivals.get(this.top);
-    v.setUint32(16, clock, true);
-    v.setUint16(20, Math.min(0xffff, Math.max(0, clock - latest)), true);
-    v.setUint16(22, n, true);
-    buf[24] = missing.length;
-    let at = 28;
+    v.setUint32(20, clock, true);
+    v.setUint16(24, Math.min(0xffff, Math.max(0, clock - (latest ?? clock))), true);
+    v.setUint16(26, n, true);
+    buf[28] = missing.length;
+    buf[29] = Math.min(255, queue);
+    let at = FEEDBACK_HEADER;
     for (let s = start; s <= this.top; s++, at += 2) {
       const t = this.arrivals.get(s);
       v.setUint16(at, t === undefined ? 0xffff : Math.min(0xfffe, Math.max(0, clock - t)), true);

@@ -103,9 +103,6 @@ func (p *pipeline) targetKbps(sentBps int) int {
 			sample = b.deliverySnapshot()
 		}
 		target = min(target, v.rc.withDelivery(time.Now(), sample, v.bwe.GetTargetBitrate(), sentBps, st["usage"] == "overuse", loss))
-		if b, ok := v.bwe.(interface{ limitBps() int }); ok {
-			target = max(minBitrate, min(target, b.limitBps()))
-		}
 	}
 	return target / 1000
 }
@@ -463,10 +460,12 @@ func (p *pipeline) encodeLink(enc encoder.Encoder, f *capture.Frame, pts int64, 
 		return err
 	}
 	started := time.Now()
-	*size = len(data)
-	// A send error means the viewer is gone; its session cleans up.
-	_ = p.link.send(data, isKey, stamp)
-	*sending = time.Since(started)
+	if err := p.link.send(data, isKey, stamp); errors.Is(err, errLinkClosed) {
+		return nil // the viewer left; its session cleans up
+	} else if err != nil {
+		return err
+	}
+	*size, *sending = len(data), time.Since(started)
 	return nil
 }
 
