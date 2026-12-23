@@ -14,11 +14,11 @@ import (
 // and which networks often police.
 const DefaultDSCP = 34
 
-// markedNet marks the UDP sockets ICE opens. It returns them unwrapped:
-// pion has faster paths for a plain *net.UDPConn.
+// markedNet marks the UDP sockets ICE opens and sizes their send buffers. It
+// returns them unwrapped: pion has faster paths for a plain *net.UDPConn.
 type markedNet struct {
 	*stdnet.Net
-	dscp int
+	dscp int // 0 leaves them unmarked
 }
 
 func newMarkedNet(dscp int) (transport.Net, error) {
@@ -29,6 +29,13 @@ func newMarkedNet(dscp int) (transport.Net, error) {
 	return &markedNet{n, dscp}, nil
 }
 
+func (n *markedNet) prepare(c *net.UDPConn) {
+	if n.dscp > 0 {
+		setDSCP(c, n.dscp)
+	}
+	growSendBuffer(c)
+}
+
 func (n *markedNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPConn, error) {
 	c, err := net.ListenUDP(network, addr)
 	if err != nil {
@@ -36,7 +43,7 @@ func (n *markedNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPC
 	}
 	// Leave mDNS alone.
 	if addr == nil || !addr.IP.IsMulticast() {
-		setDSCP(c, n.dscp)
+		n.prepare(c)
 	}
 	return c, nil
 }
@@ -45,7 +52,7 @@ func (n *markedNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPC
 func (n *markedNet) ListenPacket(network, addr string) (net.PacketConn, error) {
 	c, err := n.Net.ListenPacket(network, addr)
 	if u, ok := c.(*net.UDPConn); ok && err == nil {
-		setDSCP(u, n.dscp)
+		n.prepare(u)
 	}
 	return c, err
 }
@@ -56,6 +63,6 @@ func (n *markedNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transpor
 	if err != nil {
 		return nil, err
 	}
-	setDSCP(c, n.dscp)
+	n.prepare(c)
 	return c, nil
 }

@@ -341,8 +341,8 @@ func peerSettings(cfg Config) webrtc.SettingEngine {
 	if len(cfg.NAT1To1IPs) > 0 {
 		se.SetNAT1To1IPs(cfg.NAT1To1IPs, webrtc.ICECandidateTypeHost)
 	}
-	if canMark && cfg.DSCP > 0 {
-		// Without it pion uses its own unmarked network.
+	if canMark {
+		// Without it pion uses its own network, with default sockets.
 		if n, err := newMarkedNet(cfg.DSCP); err == nil {
 			se.SetNet(n)
 		}
@@ -665,20 +665,14 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
 			connected.Store(true)
+			sess.restartingSince.Store(0)
+			s.pauseCompanions(sess, false)
 		case webrtc.PeerConnectionStateDisconnected:
 			// The viewer can't lift a key now, and may come back to this
 			// same session.
 			sess.stream.restarted()
 			sess.pads.center()
-		}
-		// Stop directing input to an invisible desktop during ICE recovery.
-		if st == webrtc.PeerConnectionStateDisconnected || st == webrtc.PeerConnectionStateConnected {
-			s.cursorMu.Lock()
-			if paused := st == webrtc.PeerConnectionStateDisconnected; sess.cursorPaused != paused {
-				sess.cursorPaused = paused
-				s.updateCompanions()
-			}
-			s.cursorMu.Unlock()
+			s.pauseCompanions(sess, true)
 		}
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
@@ -740,7 +734,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	if err != nil {
 		return fail(err)
 	}
-	return &viewerAnswer{*answer, sess.restartToken, linkInfo}, nil
+	return &viewerAnswer{SessionDescription: *answer, Restart: sess.restartToken, Link: linkInfo}, nil
 }
 
 func answerOffer(pc *webrtc.PeerConnection, offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {

@@ -55,16 +55,16 @@ async function connect() {
   const conn = pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
   // A newer attempt may start while this one waits. It then owns link and
   // transport, so this one may only clean up after itself.
-  const attempt = { transport, current: () => conn === pc };
+  const run = { transport, current: () => conn === pc };
   try {
-    await negotiate(conn, attempt);
+    await negotiate(conn, run);
   } catch (e) {
     // First, or closing the connection looks like the link failing.
-    attempt.view?.close();
-    if (link === attempt.view) link = undefined;
+    run.view?.close();
+    if (link === run.view) link = undefined;
     conn.close();
-    if (!attempt.current()) return;
-    if (attempt.transport && !transport) return reconnect(); // fell back
+    if (!run.current()) return;
+    if (run.transport && !transport) return reconnect(); // fell back
     throw e;
   }
 }
@@ -75,9 +75,9 @@ function offerSDP(sdp) {
   return smooth ? sdp.replace(/^a=extmap:\d+ http:\/\/www\.webrtc\.org\/experiments\/rtp-hdrext\/playout-delay\r?\n/gm, '') : sdp;
 }
 
-async function negotiate(pc, attempt) {
-  const { transport } = attempt;
-  const check = () => { if (!attempt.current()) throw new Error('superseded'); };
+async function negotiate(pc, run) {
+  const { transport } = run;
+  const check = () => { if (!run.current()) throw new Error('superseded'); };
   const receivers = (transport ? ['audio'] : ['video', 'audio']).map(kind => pc.addTransceiver(kind, { direction: 'recvonly' }).receiver);
   recorder.attach(pc, receivers, reconnect);
   // The viewer's mic and camera, sent to the host's virtual devices. They
@@ -93,9 +93,9 @@ async function negotiate(pc, attempt) {
   if (transport) {
     let view;
     try {
-      view = link = attempt.view = new FrameLinkView(pc, transport, (message, retry) => {
+      view = link = run.view = new FrameLinkView(pc, transport, (message, retry) => {
         if (link !== view) return;
-        attempt.failed = message;
+        run.failed = message;
         if (!retry) fallBack(message);
         if (pc === window.urdpPC) reconnect();
       });
@@ -108,6 +108,7 @@ async function negotiate(pc, attempt) {
   }
   padError = undefined;
   ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
+  gamepads.bind(pads, padButtons);
   statsChannel = pc.createDataChannel('stats', { ordered: false, maxRetransmits: 0, priority: 'very-low' });
   const channels = inputChannels(pc, () => {
     // Closing the connection closes the channels too. Only recover from losing
@@ -167,22 +168,26 @@ async function negotiate(pc, attempt) {
       playAudio();
     }
   };
-  let restartToken, wasConnected = false, restarting = false;
+  let restartToken, wasConnected = false, restarting = false, attempt = 0;
   // Keep the session, and everything on it, when only the network path
   // changed. Fall back to a new one if the host already dropped it.
   const current = () => gate.hidden && pc === window.urdpPC && pc.connectionState !== 'closed';
   const recover = async () => {
-    if (restarting) return;
+    if (restarting || !current()) return;
     restarting = true;
     channels.sender.suspend();
     let ok = false;
     try {
       interrupted();
-      ok = await restartICE(pc, restartToken, { offerSDP, current });
+      ok = await restartICE(pc, restartToken, { offerSDP, current, nextAttempt: () => ++attempt });
     } catch (e) { console.warn('ICE restart:', e); }
+    if (!ok) {
+      if (current()) await reconnect(); // replaces pc
+      return;
+    }
     restarting = false;
-    if (ok) channels.sender.resume();
-    if (current() && !ok) await reconnect();
+    if (current()) gamepads.restart = attempt;
+    channels.sender.resume();
   };
   pc.onconnectionstatechange = () => {
     const s = pc.connectionState;
@@ -237,9 +242,9 @@ async function negotiate(pc, attempt) {
   restartToken = answer.restart;
   await pc.setRemoteDescription(answer);
   check();
-  if (attempt.failed) throw new Error(attempt.failed);
+  if (run.failed) throw new Error(run.failed);
   try {
-    if (answer.link) attempt.view?.start(answer.link);
+    if (answer.link) run.view?.start(answer.link);
   } catch (e) {
     fallBack('Could not start the video output.');
     throw e;

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -33,6 +34,14 @@ type session struct {
 
 	restartToken string // see viewerAnswer
 	restartMu    sync.Mutex
+	// Guarded by restartMu: the last restart applied.
+	lastRestart        time.Time
+	lastAttempt        uint32
+	restartAnswer      *webrtc.SessionDescription
+	restartCredentials iceCredentials
+	// When the first restart since the viewer was last connected came, in
+	// Unix ms, or 0.
+	restartingSince atomic.Int64
 
 	mu   sync.Mutex
 	disp *input.Dispatcher
