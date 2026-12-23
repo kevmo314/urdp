@@ -23,26 +23,33 @@ func TestMarkedNet(t *testing.T) {
 		{"udp6", net.IPv6loopback, unix.IPPROTO_IPV6, unix.IPV6_TCLASS},
 	} {
 		t.Run(tc.network, func(t *testing.T) {
-			c, err := n.ListenUDP(tc.network, &net.UDPAddr{IP: tc.ip})
+			l, err := n.ListenUDP(tc.network, &net.UDPAddr{IP: tc.ip})
 			if err != nil {
 				t.Skip(err)
 			}
-			defer c.Close()
-			// Pion's fast paths depend on the concrete type.
-			u, ok := c.(*net.UDPConn)
-			if !ok {
-				t.Fatalf("got %T", c)
-			}
-			raw, err := u.SyscallConn()
+			defer l.Close()
+			d, err := n.DialUDP(tc.network, nil, l.LocalAddr().(*net.UDPAddr))
 			if err != nil {
 				t.Fatal(err)
 			}
-			var got int
-			if cerr := raw.Control(func(fd uintptr) { got, err = unix.GetsockoptInt(int(fd), tc.level, tc.opt) }); cerr != nil || err != nil {
-				t.Fatal(cerr, err)
-			}
-			if got != DefaultDSCP<<2 {
-				t.Errorf("traffic class %#x, want %#x", got, DefaultDSCP<<2)
+			defer d.Close()
+			for name, c := range map[string]any{"listen": l, "dial": d} {
+				// Pion's fast paths depend on the concrete type.
+				u, ok := c.(*net.UDPConn)
+				if !ok {
+					t.Fatalf("%s: got %T", name, c)
+				}
+				raw, err := u.SyscallConn()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got int
+				if cerr := raw.Control(func(fd uintptr) { got, err = unix.GetsockoptInt(int(fd), tc.level, tc.opt) }); cerr != nil || err != nil {
+					t.Fatal(cerr, err)
+				}
+				if got != DefaultDSCP<<2 {
+					t.Errorf("%s: traffic class %#x, want %#x", name, got, DefaultDSCP<<2)
+				}
 			}
 		})
 	}
