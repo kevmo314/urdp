@@ -90,10 +90,10 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 			s.stream.opened()
 		})
 		dc.OnClose(func() {
+			s.stream.end() // first: the cursor lock can be held for long
 			if s.server != nil {
 				s.server.removeCursorSession(s)
 			}
-			s.stream.end()
 		})
 		dc.OnMessage(func(m webrtc.DataChannelMessage) {
 			var event input.Event

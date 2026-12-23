@@ -71,7 +71,6 @@ func (s *session) restart(offer webrtc.SessionDescription) (*webrtc.SessionDescr
 	if s.pc.CurrentRemoteDescription() == nil {
 		return nil, errors.New("session is still connecting")
 	}
-	// Nothing that happens to a key while the path is down arrives.
-	s.release()
+	s.stream.restarted()
 	return answerOffer(s.pc, offer)
 }

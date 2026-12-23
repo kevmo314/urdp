@@ -525,3 +525,86 @@ func TestInputChannelLoss(t *testing.T) {
 		})
 	}
 }
+
+// The viewer repeats the S of a Ctrl+S after the host let go of Ctrl.
+func TestRestartSkipsOlderInput(t *testing.T) {
+	h := newStreamHarness(true)
+	h.packet(t, `{"p":1,"s":1,"e":[{"t":"kd","c":"Ctrl"}]}`)
+	h.restarted()
+	h.restarted() // the viewer may need several attempts
+	h.onReliable(input.Event{Type: "paste-text", ID: 1, Code: "x"})
+	if ack := h.packet(t, `{"p":2,"s":2,"e":[{"t":"kd","c":"S"},{"t":"paste","id":1}]}`); ack != `{"p":2,"ack":3}` {
+		t.Errorf("ack %q", ack)
+	}
+	h.packet(t, `{"p":3,"s":4,"e":[{"t":"reset"},{"t":"kd","c":"B"}]}`)
+	h.expect(t, "kdCtrl", "release", "release", "reset", "kdB")
+	if len(h.pastes) != 0 {
+		t.Error("kept a skipped paste")
+	}
+	// A request that's handled after the reset can't block input for good.
+	h.restarted()
+	h.skipUntil = time.Now()
+	h.packet(t, `{"p":4,"s":6,"e":[{"t":"kd","c":"C"}]}`)
+	if h.log[len(h.log)-1] != "kdC" {
+		t.Error("still skipping")
+	}
+	// Viewers that use only the reliable channel send no reset for this.
+	old := newStreamHarness(false)
+	old.restarted()
+	old.onReliable(input.Event{Type: "kd", Code: "A"})
+	old.expect(t, "release", "kdA")
+}
+
+// Another viewer's slow request can hold the cursor lock when this one's
+// session or reliable channel goes away.
+func TestInputEndsBeforeCursorLock(t *testing.T) {
+	inj := &keyInjector{&fakeInjector{}, make(chan string, 16)}
+	s, ts := newTestServer(t, inj.fakeInjector, func(c *Config) {
+		c.NewInjector = func() (input.Injector, error) { return inj, nil }
+	})
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	control, err := pc.CreateDataChannel("input", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control.OnOpen(func() { _ = control.SendText(`{"t":"kd","c":"KeyA"}`) })
+	if err := connectPeer(pc, ts.URL+"/api/offer?source=test"); err != nil {
+		t.Fatal(err)
+	}
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case got := <-inj.events:
+			if got != want {
+				t.Fatalf("key %s, want %s", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no key %s", want)
+		}
+	}
+	expect("down")
+	s.cursorMu.Lock()
+	defer s.cursorMu.Unlock()
+	_ = control.Close()
+	expect("up")
+}
+
+func TestCompanionAfterCleanup(t *testing.T) {
+	s, _ := newTestServer(t, &fakeInjector{})
+	c := &companion{}
+	c.stream = &inputStream{mu: &s.cursorMu, release: c.release}
+	if !c.stream.addReliable(&fakeChannel{}) {
+		t.Fatal("refused the channel")
+	}
+	c.stream.end() // cleanup, before the handler goes on
+	if s.addCompanion(c, nil) || len(s.companions) != 0 {
+		t.Error("registered a companion that's gone")
+	}
+}
