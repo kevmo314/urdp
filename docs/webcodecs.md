@@ -1,6 +1,6 @@
 # Video outside WebRTC (experimental)
 
-`?transport=dc` sends video in our own datagram format and decodes it with WebCodecs in a worker. The datagrams use an unordered data channel without retransmissions on the page's WebRTC connection, so there is no extra port. Audio, input, gamepads, clipboard, microphone and camera stay on that connection as usual.
+`?transport=dc` sends video in our own datagram format and decodes it with WebCodecs in a worker. The datagrams use an unordered data channel that retransmits at most once, on the page's WebRTC connection, so there is no extra port. Audio, input, gamepads, clipboard, microphone and camera stay on that connection as usual.
 
 The point is control over both ends. After a loss, a browser's WebRTC receiver waits for a retransmission or a keyframe. Here the viewer reports which frames it decoded, and the host predicts the next frame from one of those.
 
@@ -63,9 +63,9 @@ Only libvpx VP9 (Linux) can choose references so far, so it's the default codec 
 
 The GCC + Loss V2 estimator runs on the feedback. Arrival times use the viewer's clock, restarted from the host's if it's more than a second from where it should be. SCTP's own congestion window halves on any loss, so its minimum is raised to 4 MiB and the estimator decides instead.
 
-The host doesn't capture while more than about a round trip of video is unacknowledged, while more than 3 frames wait for the viewer's decoder, or after feedback stops. At most 1 MiB is ever outstanding in the data channel, which also bounds how long clipboard and cursor messages can wait behind video. A frame that can't be sent within half a second is given up, and the next one is a recovery frame.
+The host doesn't capture while the oldest unacknowledged packet has waited 150 ms longer than the path's lowest recent round trip, while more than 3 frames wait for the viewer's decoder, or after feedback stops. Frames, repairs and probes together keep at most 1 MiB outstanding in the data channel, which also bounds how long clipboard and cursor messages can wait behind video. A frame that can't be sent within half a second is given up, and the next one is a recovery frame. Keyframes a viewer causes, however it asks, are at least 200 ms apart.
 
-On a link far slower than the bitrate cap this does worse than WebRTC: tested at 4 Mbps with a 20 Mbps cap, it stayed at the lowest bitrate with over a second of latency. Part of the cause is that pion repeats a FORWARD-TSN for every SACK, which floods the link with small packets.
+The channel allows one SCTP retransmission instead of none. With none, pion counts every packet as abandoned as soon as it's sent and answers each acknowledgement with a FORWARD-TSN. The browser acknowledges those at once, and that echo can fill a slow link.
 
 ## Why not WebTransport
 
