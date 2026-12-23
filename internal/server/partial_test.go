@@ -21,6 +21,7 @@ import (
 type idleSource struct {
 	ready chan struct{}
 	frame *capture.Frame
+	step  time.Duration // how much the reported time drifts per capture
 	first sync.Once
 }
 
@@ -28,6 +29,7 @@ func (s *idleSource) Capture(time.Duration) (*capture.Frame, bool, error) {
 	<-s.ready
 	changed := false
 	s.first.Do(func() { s.frame.Time, changed = time.Now(), true })
+	s.frame.Time = s.frame.Time.Add(s.step)
 	return s.frame, changed, nil
 }
 func (s *idleSource) Bounds() image.Rectangle { return image.Rect(0, 0, 64, 64) }
@@ -92,9 +94,15 @@ func (s *rtpSink) WriteRTP(h *rtp.Header, p []byte) (int, error) {
 // timestamp with the keyframe that replaces it: with no marker and no
 // sequence gap between them, a receiver would join the two.
 func TestPartialFrameKeepsItsTimestamp(t *testing.T) {
+	t.Run("same time", func(t *testing.T) { testPartialFrame(t, 0) })
+	// Less than one tick of the 90 kHz RTP clock later.
+	t.Run("same tick", func(t *testing.T) { testPartialFrame(t, time.Nanosecond) })
+}
+
+func testPartialFrame(t *testing.T, step time.Duration) {
 	partialOpens.Store(0)
 	registerPartial()
-	src := &idleSource{ready: make(chan struct{}), frame: &capture.Frame{Pix: make([]byte, 64*64*4), Stride: 256, Width: 64, Height: 64}}
+	src := &idleSource{step: step, ready: make(chan struct{}), frame: &capture.Frame{Pix: make([]byte, 64*64*4), Stride: 256, Width: 64, Height: 64}}
 	p, err := newPipeline("test", encoder.H264, src, encoder.Options{FPS: 60, BitrateKbps: 1000, Backend: "test-partial"})
 	if err != nil {
 		t.Fatal(err)

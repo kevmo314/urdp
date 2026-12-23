@@ -70,6 +70,16 @@ func TestFrameFEC(t *testing.T) {
 	if _, r := count(); r != 6 {
 		t.Fatalf("at 10%% loss: %d repair packets, want 6", r)
 	}
+	// A frame abandoned partway has no marker. The next frame's repair
+	// packets must not cover it: ceil(10*0.3)=3, not 6 for all 20.
+	for range 10 {
+		w.Write(&rtp.Header{Version: 2, SSRC: media, SequenceNumber: seq, Timestamp: 500, PayloadType: 102}, make([]byte, 1000), nil)
+		seq++
+	}
+	send(10, 600)
+	if m, r := count(); m != 20 || r != 3 {
+		t.Fatalf("after a partial frame: %d media, %d repair; want 20, 3", m, r)
+	}
 }
 
 func TestFECCount(t *testing.T) {

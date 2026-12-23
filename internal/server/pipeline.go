@@ -210,7 +210,7 @@ func (p *pipeline) run() {
 		}
 	}
 	var counts, rates frameCounts
-	var lastStamp, deadline time.Time
+	var lastStamp, lastSent, deadline time.Time // lastStamp includes frames that failed partway
 	countStart := time.Now()
 	tally := func() {
 		if elapsed := time.Since(countStart); elapsed >= time.Second {
@@ -355,12 +355,12 @@ func (p *pipeline) run() {
 
 		// Stamp the frame with when it was on screen when the source says
 		// (the grab can lag that by up to an interval of pacing), kept
-		// increasing.
+		// increasing by enough that no two frames share an RTP timestamp.
 		stamp := t0
 		if !f.Time.IsZero() && f.Time.Before(t0) && t0.Sub(f.Time) < time.Second {
 			stamp = f.Time
 		}
-		if !stamp.After(lastStamp) {
+		if stamp.Sub(lastStamp) < time.Millisecond {
 			stamp = lastStamp.Add(time.Millisecond)
 		}
 		ts := tsBase + uint32(stamp.Sub(start)*90000/time.Second)
@@ -409,12 +409,12 @@ func (p *pipeline) run() {
 		}
 		counts.Sent++
 		sentBytes += size
-		if !lastStamp.IsZero() && counts.Sent > 1 {
-			d := float64(stamp.Sub(lastStamp).Microseconds()) / 1000
+		if !lastSent.IsZero() && counts.Sent > 1 {
+			d := float64(stamp.Sub(lastSent).Microseconds()) / 1000
 			counts.sum += d
 			counts.sq += d * d
 		}
-		lastStamp = stamp
+		lastStamp, lastSent = stamp, stamp
 
 		ew, eh := enc.Size()
 		p.statsMu.Lock()
