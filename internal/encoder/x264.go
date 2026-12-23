@@ -7,6 +7,7 @@ package encoder
 #cgo pkg-config: x264
 #cgo CFLAGS: -O3
 #cgo windows LDFLAGS: -static
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,13 +40,62 @@ static void bgra_to_i420(const uint8_t *restrict src, int stride, int w, int h,
 // so how long it occupies the link, at some cost to keyframe quality.
 static int vbv_buffer(int kbps) { return kbps / 10; }
 
+// One finished NAL. x264 runs its slices in parallel, so they arrive from
+// several threads in any order; enc_next hands them out in stream order.
+typedef struct {
+	uint8_t *buf;
+	int cap, size, first, last; // macroblock range; first < 0 for headers
+} nalu;
+
+#define MAX_NALUS 64
+
 typedef struct {
 	x264_t *h;
 	x264_picture_t in, out;
 	int64_t pts;
+	// Sliced output, when enabled at open.
+	int mbs;
+	pthread_mutex_t mu;
+	pthread_cond_t cond;
+	nalu q[MAX_NALUS];
+	int n, header, next_mb; // queued; next to hand out
+	int failed, done;
 } enc;
 
-static enc *enc_open(int w, int h, int fps, int kbps, int keyint, int threads) {
+// x264 calls this on the thread that finished the NAL. The escaping it does
+// here would otherwise happen serially after the whole frame.
+static void on_nalu(x264_t *h, x264_nal_t *nal, void *opaque) {
+	enc *e = opaque;
+	int vcl = nal->i_type >= NAL_SLICE && nal->i_type <= NAL_SLICE_IDR;
+	pthread_mutex_lock(&e->mu);
+	nalu *s = e->n < MAX_NALUS ? &e->q[e->n] : NULL;
+	int need = nal->i_payload * 3 / 2 + 5 + 64; // per x264_nal_encode
+	if (s && s->cap < need) {
+		free(s->buf);
+		s->buf = malloc(need);
+		s->cap = s->buf ? need : 0;
+	}
+	if (!s || !s->buf) {
+		e->failed = 1;
+		pthread_cond_signal(&e->cond);
+		pthread_mutex_unlock(&e->mu);
+		return;
+	}
+	e->n++;
+	s->size = 0; // not ready yet
+	pthread_mutex_unlock(&e->mu);
+
+	x264_nal_encode(h, s->buf, nal);
+
+	pthread_mutex_lock(&e->mu);
+	s->first = vcl ? nal->i_first_mb : -1;
+	s->last = nal->i_last_mb;
+	s->size = nal->i_payload;
+	pthread_cond_signal(&e->cond);
+	pthread_mutex_unlock(&e->mu);
+}
+
+static enc *enc_open(int w, int h, int fps, int kbps, int keyint, int threads, int sliced) {
 	x264_param_t p;
 	if (x264_param_default_preset(&p, "ultrafast", "zerolatency") < 0) return NULL;
 	p.i_width = w;
@@ -76,7 +126,11 @@ static enc *enc_open(int w, int h, int fps, int kbps, int keyint, int threads) {
 	p.vui.i_transfer = 1;
 	p.vui.i_colmatrix = 1;
 	if (x264_param_apply_profile(&p, "baseline") < 0) return NULL;
+	if (sliced) p.nalu_process = on_nalu;
 	enc *e = calloc(1, sizeof(enc));
+	pthread_mutex_init(&e->mu, NULL);
+	pthread_cond_init(&e->cond, NULL);
+	e->mbs = ((w + 15) / 16) * ((h + 15) / 16);
 	e->h = x264_encoder_open(&p);
 	if (!e->h) { free(e); return NULL; }
 	if (x264_picture_alloc(&e->in, X264_CSP_I420, w, h) < 0) { x264_encoder_close(e->h); free(e); return NULL; }
@@ -86,6 +140,9 @@ static enc *enc_open(int w, int h, int fps, int kbps, int keyint, int threads) {
 static void enc_close(enc *e) {
 	x264_picture_clean(&e->in);
 	x264_encoder_close(e->h);
+	for (int i = 0; i < MAX_NALUS; i++) free(e->q[i].buf);
+	pthread_cond_destroy(&e->cond);
+	pthread_mutex_destroy(&e->mu);
 	free(e);
 }
 
@@ -120,6 +177,52 @@ static int enc_encode(enc *e, int64_t pts_ms, int idr, uint8_t **out) {
 	return size;
 }
 
+static void enc_begin(enc *e) {
+	e->n = e->header = e->next_mb = e->failed = e->done = 0;
+	e->in.opaque = e;
+}
+
+// Encodes the frame, feeding enc_next on another thread.
+static int enc_encode_sliced(enc *e, int64_t pts_ms, int idr) {
+	uint8_t *unused;
+	int size = enc_encode(e, pts_ms, idr, &unused);
+	pthread_mutex_lock(&e->mu);
+	e->done = 1;
+	pthread_cond_signal(&e->cond);
+	pthread_mutex_unlock(&e->mu);
+	return size;
+}
+
+// Waits for the next NAL in stream order: headers as produced, then slices
+// by position. Returns its size, 0 after the frame's last slice, or <0 if the
+// frame will not complete.
+static int enc_next(enc *e, uint8_t **out, int *last) {
+	int size = -1;
+	pthread_mutex_lock(&e->mu);
+	for (;;) {
+		if (e->next_mb == e->mbs) { size = 0; break; }
+		nalu *s = NULL;
+		// Headers precede every slice and come from one thread.
+		if (e->header < e->n && e->q[e->header].size && e->q[e->header].first < 0) {
+			s = &e->q[e->header++];
+		} else {
+			for (int i = e->header; i < e->n && !s; i++)
+				if (e->q[i].size && e->q[i].first == e->next_mb) s = &e->q[i];
+			if (s) e->next_mb = s->last + 1;
+		}
+		if (s && !e->failed) {
+			*out = s->buf;
+			*last = e->next_mb == e->mbs;
+			size = s->size;
+			break;
+		}
+		if (e->failed || e->done) break;
+		pthread_cond_wait(&e->cond, &e->mu);
+	}
+	pthread_mutex_unlock(&e->mu);
+	return size;
+}
+
 static int enc_set_bitrate(enc *e, int kbps) {
 	x264_param_t p;
 	x264_encoder_parameters(e->h, &p);
@@ -134,6 +237,7 @@ import "C"
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"runtime"
 	"sync"
@@ -154,22 +258,30 @@ type x264Encoder struct {
 	// primed is set once the input picture holds a complete frame, after
 	// which frames with dirty rectangles only need those converted.
 	primed bool
+	sliced bool
+	size   int // of the last frame, in bytes
 	buf    []byte
 }
 
+// inlineSize is the frame size below which overlapping encoding with sending
+// saves less than waking another thread costs.
+const inlineSize = 16 << 10
+
 // newX264 creates an encoder for w x h frames. Dimensions are rounded
 // down to even values as required by 4:2:0 chroma subsampling.
-func newX264(w, h int, o Options) (*x264Encoder, error) {
+func newX264(w, h int, o Options) (*x264Encoder, error) { return openX264(w, h, o, true) }
+
+func openX264(w, h int, o Options, sliced bool) (*x264Encoder, error) {
 	w, h, o, err := normalize(w, h, o)
 	if err != nil {
 		return nil, err
 	}
 	threads := min(runtime.NumCPU(), 6)
-	e := C.enc_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(o.FPS*o.KeyintSeconds), C.int(threads))
+	e := C.enc_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(o.FPS*o.KeyintSeconds), C.int(threads), cbool(sliced))
 	if e == nil {
 		return nil, errors.New("encoder: x264_encoder_open failed")
 	}
-	return &x264Encoder{e: e, w: w, h: h, opts: o}, nil
+	return &x264Encoder{e: e, w: w, h: h, opts: o, sliced: sliced}, nil
 }
 
 // SetBitrate changes the VBV ceiling on the fly, e.g. in response to
@@ -190,17 +302,16 @@ func (e *x264Encoder) Size() (int, int) { return e.w, e.h }
 // remain valid until the next call. keyframe forces an IDR frame. A nil
 // result with no error means the encoder produced no output for f.
 func (e *x264Encoder) Encode(f *capture.Frame, ptsMs int64, keyframe bool) ([]byte, bool, error) {
-	if f.Width < e.w || f.Height < e.h {
-		return nil, false, errors.New("encoder: frame smaller than encoder")
+	if e.sliced {
+		e.buf = e.buf[:0]
+		key, err := e.EncodeSlices(f, ptsMs, keyframe, func(nal []byte, _ bool) { e.buf = append(e.buf, nal...) })
+		if err != nil {
+			return nil, false, err
+		}
+		return e.buf, key, nil
 	}
-	if len(f.Pix) < f.Stride*(e.h-1)+e.w*4 {
-		return nil, false, errors.New("encoder: frame has no CPU pixels")
-	}
-	if e.primed && f.Dirty != nil {
-		e.convertDirty(f)
-	} else {
-		e.convert(f)
-		e.primed = true
+	if err := e.prepare(f); err != nil {
+		return nil, false, err
 	}
 	var out *C.uint8_t
 	n := C.enc_encode(e.e, C.int64_t(ptsMs), cbool(keyframe), &out)
@@ -212,6 +323,57 @@ func (e *x264Encoder) Encode(f *capture.Frame, ptsMs int64, keyframe bool) ([]by
 	}
 	e.buf = append(e.buf[:0], unsafe.Slice((*byte)(unsafe.Pointer(out)), int(n))...)
 	return e.buf, C.enc_last_idr(e.e) != 0, nil
+}
+
+// EncodeSlices is Encode, but hands each NAL unit to emit as soon as it and
+// everything before it is done, while later slices are still encoding. The
+// data is valid only during the call. If it fails after emitting part of a
+// frame, the encoder must be reopened: its next frame would refer to one the
+// viewer never got.
+func (e *x264Encoder) EncodeSlices(f *capture.Frame, ptsMs int64, keyframe bool, emit func([]byte, bool)) (bool, error) {
+	if err := e.prepare(f); err != nil {
+		return false, err
+	}
+	C.enc_begin(e.e)
+	encoded := make(chan C.int, 1)
+	encode := func() { encoded <- C.enc_encode_sliced(e.e, C.int64_t(ptsMs), cbool(keyframe)) }
+	if keyframe || e.size >= inlineSize {
+		go encode()
+	} else {
+		encode()
+	}
+	e.size = 0
+	n := C.int(0)
+	for {
+		var out *C.uint8_t
+		var last C.int
+		if n = C.enc_next(e.e, &out, &last); n <= 0 {
+			break
+		}
+		e.size += int(n)
+		emit(unsafe.Slice((*byte)(unsafe.Pointer(out)), int(n)), last != 0)
+	}
+	if r := <-encoded; r < 0 || n < 0 {
+		return false, fmt.Errorf("%w: x264_encoder_encode failed", ErrReopen)
+	}
+	return C.enc_last_idr(e.e) != 0, nil
+}
+
+// prepare checks f and converts it into the encoder's input picture.
+func (e *x264Encoder) prepare(f *capture.Frame) error {
+	if f.Width < e.w || f.Height < e.h {
+		return errors.New("encoder: frame smaller than encoder")
+	}
+	if len(f.Pix) < f.Stride*(e.h-1)+e.w*4 {
+		return errors.New("encoder: frame has no CPU pixels")
+	}
+	if e.primed && f.Dirty != nil {
+		e.convertDirty(f)
+	} else {
+		e.convert(f)
+		e.primed = true
+	}
+	return nil
 }
 
 // convert fills the encoder's input picture from f, splitting the rows
