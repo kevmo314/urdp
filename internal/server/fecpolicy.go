@@ -19,8 +19,8 @@ type linkQuality struct {
 	burst      float64 // mean length of a run of losses
 	rtt, queue time.Duration
 	capBps     int  // what the encoder may send; 0 if unknown
-	congested  bool // now
-	unstable   bool // now or recently
+	overuse    bool // seen by the bandwidth estimator
+	unstable   bool // congested now or recently
 
 	media, repair float64 // recent bytes
 }
@@ -28,19 +28,21 @@ type linkQuality struct {
 func (d *deliveryMonitor) linkQuality() linkQuality {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.expireQueue(time.Now())
 	return d.link
 }
 
 // budget records the bitrate cap and returns what repair packets leave of it
-// for video. At the configured maximum the network isn't the limit.
-func (d *deliveryMonitor) budget(capBps, limit int, congested, unstable bool) int {
+// for video. At the configured maximum the network isn't known to be the
+// limit, so repair comes on top. Small frames may have as much repair as media.
+func (d *deliveryMonitor) budget(capBps, limit int, overuse, unstable bool) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	l := &d.link
-	l.capBps, l.congested, l.unstable = capBps, congested || l.queue > standingQueue, unstable
+	l.capBps, l.overuse, l.unstable = capBps, overuse, unstable
 	video := capBps
 	if capBps < limit && l.repair > 0 {
-		video = int(float64(capBps) * max(l.media/(l.media+l.repair), 1/(1+fecMax)))
+		video = int(float64(capBps) * max(l.media/(l.media+l.repair), 0.5))
 	}
 	l.media, l.repair = l.media*0.75, l.repair*0.75
 	return max(video, min(capBps, minBitrate))
@@ -82,10 +84,11 @@ type repairLayout struct{ cols, rows int }
 func (l repairLayout) packets() int { return l.cols + l.rows }
 
 // fecLayout decides how repair packets of the given size should protect n
-// media packets. Each one costs the time it occupies the link. It pays for
-// itself by making it less likely that the frame, and every later one, has
-// to wait for a retransmission. So a nearby viewer on a clean link gets no
-// repair packets, and a distant or lossy one gets many.
+// media packets. Each one costs half the time it occupies the link, and pays
+// for itself by making it less likely that the frame, and every later one, has
+// to wait for a retransmission. So a nearby viewer on a clean link gets few or
+// no repair packets, and a distant or lossy one gets many. Congestion overrides
+// that: exactly fecCongested while it lasts, and at least that for a while after.
 func fecLayout(n, size int, link linkQuality) (best repairLayout) {
 	least, most := 0, max(int(math.Ceil(float64(n)*fecMax)), min(n, fecSmall))
 	few := int(math.Ceil(float64(n) * fecCongested))
@@ -94,7 +97,7 @@ func fecLayout(n, size int, link linkQuality) (best repairLayout) {
 		// much longer than the round trip measured without it.
 		least = few
 	}
-	if link.congested {
+	if link.overuse || link.queue > standingQueue {
 		least, most = few, few // more would only cause more loss
 	}
 	// A NACK takes the viewer a few milliseconds on top of the round trip.

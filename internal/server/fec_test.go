@@ -113,7 +113,8 @@ func TestFECLayout(t *testing.T) {
 		{"lossy and far", 40, linkQuality{rtt: 100 * ms, loss: 0.01}, 10, 20},
 		{"one packet", 1, linkQuality{rtt: 100 * ms, loss: 0.01}, 1, 1},
 		{"recently congested", 40, linkQuality{rtt: 2 * ms, unstable: true}, 4, 4},
-		{"congested", 40, linkQuality{rtt: 100 * ms, loss: 0.2, unstable: true, congested: true}, 4, 4},
+		{"congested", 40, linkQuality{rtt: 100 * ms, loss: 0.2, overuse: true}, 4, 4},
+		{"queue since the last rate update", 40, linkQuality{rtt: 100 * ms, loss: 0.2, queue: 30 * ms}, 4, 4},
 	} {
 		c.link.capBps = 20_000_000
 		if got := fecLayout(c.n, 1200, c.link).packets(); got < c.min || got > c.max {
@@ -133,7 +134,7 @@ func TestLinkLoss(t *testing.T) {
 			if i%lossEvery != lossEvery-1 {
 				p.Arrived, p.Arrival = true, arrived.Add(queue)
 			}
-			d.observe(rtpfb.Report{PacketReports: []rtpfb.PacketReport{p}}, []rtcp.Packet{&rtcp.TransportLayerCC{BaseSequenceNumber: seq, PacketStatusCount: 1}})
+			d.observe(rtpfb.Report{Arrival: time.Now(), PacketReports: []rtpfb.PacketReport{p}}, []rtcp.Packet{&rtcp.TransportLayerCC{BaseSequenceNumber: seq, PacketStatusCount: 1}})
 			seq++
 		}
 		return d.linkQuality()
@@ -144,6 +145,25 @@ func TestLinkLoss(t *testing.T) {
 	}
 	if l := feed(1000, 0, 20); l.loss < 0.03 || l.loss > 0.07 {
 		t.Fatalf("5%% loss after the queue drained: %v", l.loss)
+	}
+	if l := feed(1, 80*time.Millisecond, 1000); l.queue == 0 {
+		t.Error("forgot a current queue")
+	}
+	d.queueAt = time.Now().Add(-2 * time.Second)
+	if l := d.linkQuality(); l.queue != 0 {
+		t.Errorf("queue of %v outlived an idle gap", l.queue)
+	}
+	first := deliveryMonitor{}
+	for range 9 {
+		first.countLoss(1)
+	}
+	first.countLoss(0)
+	if got := first.link.burst; got != 2 {
+		t.Errorf("mean burst %v after a first one of 9, want 2", got)
+	}
+	d.link.media, d.link.repair = 5000, 5000 // small frames, one repair packet each
+	if got := d.budget(2_000_000, 20_000_000, false, false); got != 1_000_000 {
+		t.Errorf("%d of a 2M cap left for video, want half", got)
 	}
 	d.link.media, d.link.repair = 8000, 2000
 	if got := d.budget(10_000_000, 20_000_000, false, false); got != 8_000_000 {
