@@ -171,6 +171,39 @@ func TestLinkLoss(t *testing.T) {
 	}
 }
 
+// Video that fills what repair leaves of the cap isn't application limited.
+func TestRepairBudgetNotApplicationLimited(t *testing.T) {
+	const mtu = 1200
+	enc := flexfec.NewFlexEncoder03(FlexFECPayloadType, 2)
+	for _, n := range []int{1, 2, 3} { // packets per frame
+		d := &deliveryMonitor{link: linkQuality{measured: true, loss: 0.03, burst: 1, rtt: 100 * time.Millisecond}}
+		est := &fixedBWE{bps: 1_200_000}
+		v := &viewerRate{bwe: &repairBWE{BandwidthEstimator: est, delivery: d}, rc: newRateControl(minBitrate, 20_000_000)}
+		p := &pipeline{viewers: map[*session]*viewerRate{{}: v}}
+		p.opts.BitrateKbps = 20_000
+		video := p.targetKbps(20_000_000) * 1000
+		for range 20 {
+			for range 15 {
+				group := make([]rtp.Packet, n)
+				for i := range group {
+					group[i] = rtp.Packet{Header: rtp.Header{Version: 2, SSRC: 1, SequenceNumber: uint16(i)}, Payload: make([]byte, mtu)}
+				}
+				protect(enc, group, d, 0)
+			}
+			video = p.targetKbps(video*95/100) * 1000
+		}
+		t.Logf("%d packets per frame: %d of %d left for video", n, video, v.rc.cap)
+		est.bps = 900_000
+		if p.targetKbps(video * 95 / 100); v.rc.cap != est.bps {
+			t.Fatalf("%d packets per frame: cap stayed at %d when the estimate fell to %d", n, v.rc.cap, est.bps)
+		}
+		est.bps = 600_000
+		if p.targetKbps(video / 10); v.rc.cap != 900_000 {
+			t.Errorf("%d packets per frame: an idle screen lowered the cap to %d", n, v.rc.cap)
+		}
+	}
+}
+
 func TestH26xFEC(t *testing.T) {
 	for _, mime := range []string{"video/H264", "video/H265"} {
 		t.Run(mime, func(t *testing.T) {

@@ -53,6 +53,8 @@ type viewerRate struct {
 	bwe  cc.BandwidthEstimator
 	rc   *rateControl
 	path pathCongestion
+
+	budget int // for video, out of rc.cap; 0 before the first
 }
 
 func (p *pipeline) addViewer(s *session, bwe cc.BandwidthEstimator) {
@@ -97,8 +99,13 @@ func (p *pipeline) targetKbps(sentBps int) int {
 	for _, v := range p.viewers {
 		st := v.bwe.GetStats()
 		loss, _ := st["averageLoss"].(float64)
+		// Video that fills its budget fills the cap: repair takes the rest.
+		sent := sentBps
+		if v.budget > 0 {
+			sent = int(float64(sentBps) * float64(v.rc.cap) / float64(v.budget))
+		}
 		if b, ok := v.bwe.(interface{ setApplicationLimited(bool) }); ok {
-			b.setApplicationLimited(float64(sentBps) < appLimitedShare*float64(v.rc.cap))
+			b.setApplicationLimited(float64(sent) < appLimitedShare*float64(v.rc.cap))
 		}
 		// Only excess loss should prevent recovery on a lossy link.
 		if st["lossReady"] == true {
@@ -114,7 +121,7 @@ func (p *pipeline) targetKbps(sentBps int) int {
 			sample = delivery
 		}
 		now, overuse := time.Now(), st["usage"] == "overuse"
-		c := v.rc.withDelivery(now, sample, v.bwe.GetTargetBitrate(), sentBps, overuse, loss)
+		c := v.rc.withDelivery(now, sample, v.bwe.GetTargetBitrate(), sent, overuse, loss)
 		v.path.observe(delivery, overuse, v.rc.cap < limit*9/10)
 		if b, ok := v.bwe.(*repairBWE); ok {
 			c = b.delivery.budget(c, limit, overuse, v.path.active(now))
@@ -122,6 +129,7 @@ func (p *pipeline) targetKbps(sentBps int) int {
 			// the pacer's queue, which congestion control doesn't see.
 			b.setPace(max(v.rc.cap, sentBps))
 		}
+		v.budget = c
 		target = min(target, c)
 	}
 	return target / 1000
