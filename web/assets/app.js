@@ -66,6 +66,7 @@ async function negotiate(pc) {
   }
   padError = undefined;
   ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
+  gamepads.bind(pads, padButtons);
   statsChannel = pc.createDataChannel('stats', { ordered: false, maxRetransmits: 0, priority: 'very-low' });
   const channels = inputChannels(pc, () => {
     // Closing the connection closes the channels too. Only recover from losing
@@ -125,22 +126,26 @@ async function negotiate(pc) {
       playAudio();
     }
   };
-  let restartToken, wasConnected = false, restarting = false;
+  let restartToken, wasConnected = false, restarting = false, attempt = 0;
   // Keep the session, and everything on it, when only the network path
   // changed. Fall back to a new one if the host already dropped it.
   const current = () => gate.hidden && pc === window.urdpPC && pc.connectionState !== 'closed';
   const recover = async () => {
-    if (restarting) return;
+    if (restarting || !current()) return;
     restarting = true;
     channels.sender.suspend();
     let ok = false;
     try {
       interrupted();
-      ok = await restartICE(pc, restartToken, { offerSDP, current });
+      ok = await restartICE(pc, restartToken, { offerSDP, current, nextAttempt: () => ++attempt });
     } catch (e) { console.warn('ICE restart:', e); }
+    if (!ok) {
+      if (current()) await reconnect(); // replaces pc
+      return;
+    }
     restarting = false;
-    if (ok) channels.sender.resume();
-    if (current() && !ok) await reconnect();
+    if (current()) gamepads.restart = attempt;
+    channels.sender.resume();
   };
   pc.onconnectionstatechange = () => {
     const s = pc.connectionState;

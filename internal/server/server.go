@@ -610,20 +610,14 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
 			connected.Store(true)
+			sess.restartingSince.Store(0)
+			s.pauseCompanions(sess, false)
 		case webrtc.PeerConnectionStateDisconnected:
 			// The viewer can't lift a key now, and may come back to this
 			// same session.
 			sess.stream.restarted()
 			sess.pads.center()
-		}
-		// Stop directing input to an invisible desktop during ICE recovery.
-		if st == webrtc.PeerConnectionStateDisconnected || st == webrtc.PeerConnectionStateConnected {
-			s.cursorMu.Lock()
-			if paused := st == webrtc.PeerConnectionStateDisconnected; sess.cursorPaused != paused {
-				sess.cursorPaused = paused
-				s.updateCompanions()
-			}
-			s.cursorMu.Unlock()
+			s.pauseCompanions(sess, true)
 		}
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
@@ -674,7 +668,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	if err != nil {
 		return fail(err)
 	}
-	return &viewerAnswer{*answer, sess.restartToken}, nil
+	return &viewerAnswer{SessionDescription: *answer, Restart: sess.restartToken}, nil
 }
 
 func answerOffer(pc *webrtc.PeerConnection, offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {

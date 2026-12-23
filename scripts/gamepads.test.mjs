@@ -84,3 +84,12 @@ test('analog trigger motion does not flood the reliable channel', () => {
   assert.deepEqual(reliable.map(m => m.b[6]), [0, 0.1, 0.6, 0]);
   assert.equal(sent.length, 7);
 });
+
+test('keeps the restart number of a connection first polled after its restart', () => {
+  const { devices, channel, buttons, pads, poll, sent } = setup();
+  pads.bind(channel, buttons);
+  pads.restart = 1;
+  devices.push(pad(0));
+  poll();
+  assert.equal(sent[0].restart, 1);
+});
