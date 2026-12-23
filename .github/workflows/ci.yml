@@ -72,6 +72,7 @@ jobs:
           for codec in av1 vp9 vp8; do
             DISPLAY=:99 node scripts/e2e.mjs "http://localhost:8000/?probe&codec=$codec" 8 250
           done
+          DISPLAY=:99 node scripts/e2e.mjs "http://localhost:8000/?probe&transport=dc" 8 250
       - name: End-to-end cursor shapes (Chrome)
         run: DISPLAY=:99 node scripts/e2e-cursor.mjs http://localhost:8000/
       - uses: actions/upload-artifact@v4

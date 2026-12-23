@@ -77,6 +77,8 @@ func (b *repairBWE) setApplicationLimited(limited bool) {
 	}
 }
 
+func (b *repairBWE) monitor() *deliveryMonitor { return b.delivery }
+
 func (b *repairBWE) GetStats() map[string]any {
 	stats := b.BandwidthEstimator.GetStats()
 	s := b.delivery.snapshot()

@@ -74,6 +74,21 @@ type Encoder interface {
 	Close()
 }
 
+// References selects reference picture slots for one frame as bit masks:
+// which slots it may predict from, and which it replaces. A keyframe
+// ignores Use and replaces all ReferenceSlots.
+type References struct{ Use, Update uint8 }
+
+const ReferenceSlots = 3
+
+// ReferenceEncoder is optionally implemented by encoders that can predict
+// from a chosen earlier frame, so a stream recovers from loss without a
+// keyframe. Frames may depend on earlier ones only through Use.
+type ReferenceEncoder interface {
+	SupportsReferences() bool
+	EncodeReferences(f *capture.Frame, ptsMs int64, keyframe bool, r References) (data []byte, isKey bool, err error)
+}
+
 // DefaultBufferMs is the rate buffer (VBV) a BufferSizer opens with.
 const DefaultBufferMs = 100
 

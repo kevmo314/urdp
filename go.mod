@@ -5,6 +5,7 @@ go 1.26.2
 toolchain go1.26.12
 
 require (
+	github.com/klauspost/reedsolomon v1.15.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/pion/bwe v0.1.0
 	github.com/pion/ice/v4 v4.4.9
@@ -21,6 +22,7 @@ require (
 require (
 	github.com/google/jsonschema-go v0.4.3 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/pion/datachannel v1.6.4 // indirect
 	github.com/pion/dtls/v3 v3.1.16 // indirect
 	github.com/pion/logging v0.2.4 // indirect

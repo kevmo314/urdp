@@ -22,6 +22,8 @@ import (
 type viewerAnswer struct {
 	webrtc.SessionDescription
 	Restart string `json:"restart,omitempty"`
+	// Link is set for video outside WebRTC.
+	Link *linkAnswer `json:"link,omitempty"`
 	// Attempt numbers a viewer's restart offers, from 1.
 	Attempt uint32 `json:"attempt,omitempty"`
 }

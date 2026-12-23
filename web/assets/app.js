@@ -8,6 +8,7 @@ import { setupMobile } from './mobile.js';
 import { gatheringComplete, gamepadChannels } from './peer.js';
 import { restartICE, watchSilence } from './restart.js';
 import { GamepadForwarder } from './gamepads.js';
+import { FrameLinkView, decodableCodecs, unsupported } from './framelink-view.js';
 import { inputChannels, LostKeys } from './input.js';
 
 const video = document.getElementById('video');
@@ -29,6 +30,17 @@ function playAudio() {
 }
 enableAudio.onclick = playAudio;
 let pc, input, inputSender, move, pads, padButtons, micSender, camSender;
+// ?transport=dc receives video outside WebRTC (experimental). Any
+// failure to open it falls back to WebRTC for the rest of the visit.
+let transport = new URLSearchParams(location.search).get('transport') ?? '';
+if (transport === 'webrtc') transport = '';
+let link, fallback;
+function fallBack(reason) {
+  fallback = `${reason} Using WebRTC.`;
+  console.warn(`transport=${transport}: ${reason}`);
+  notify(fallback);
+  transport = '';
+}
 
 function toast(msg) {
   statusEl.textContent = msg;
@@ -36,11 +48,23 @@ function toast(msg) {
 }
 
 async function connect() {
+  link?.close();
+  link = undefined;
+  const reason = transport && (unsupported(transport) || (smooth && 'The playback buffer needs WebRTC.'));
+  if (reason) fallBack(reason);
   const conn = pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
+  // A newer attempt may start while this one waits. It then owns link and
+  // transport, so this one may only clean up after itself.
+  const run = { transport, current: () => conn === pc };
   try {
-    await negotiate(conn);
+    await negotiate(conn, run);
   } catch (e) {
+    // First, or closing the connection looks like the link failing.
+    run.view?.close();
+    if (link === run.view) link = undefined;
     conn.close();
+    if (!run.current()) return;
+    if (run.transport && !transport) return reconnect(); // fell back
     throw e;
   }
 }
@@ -51,8 +75,10 @@ function offerSDP(sdp) {
   return smooth ? sdp.replace(/^a=extmap:\d+ http:\/\/www\.webrtc\.org\/experiments\/rtp-hdrext\/playout-delay\r?\n/gm, '') : sdp;
 }
 
-async function negotiate(pc) {
-  const receivers = ['video', 'audio'].map(kind => pc.addTransceiver(kind, { direction: 'recvonly' }).receiver);
+async function negotiate(pc, run) {
+  const { transport } = run;
+  const check = () => { if (!run.current()) throw new Error('superseded'); };
+  const receivers = (transport ? ['audio'] : ['video', 'audio']).map(kind => pc.addTransceiver(kind, { direction: 'recvonly' }).receiver);
   recorder.attach(pc, receivers, reconnect);
   // The viewer's mic and camera, sent to the host's virtual devices. They
   // start empty; toggling swaps tracks in without renegotiating.
@@ -63,6 +89,22 @@ async function negotiate(pc) {
   camSender = camTx.sender;
   for (const [sender, track] of [[micSender, micTrack], [camSender, camTrack]]) {
     if (track) sender.replaceTrack(track);
+  }
+  if (transport) {
+    let view;
+    try {
+      view = link = run.view = new FrameLinkView(pc, transport, (message, retry) => {
+        if (link !== view) return;
+        run.failed = message;
+        if (!retry) fallBack(message);
+        if (pc === window.urdpPC) reconnect();
+      });
+    } catch (e) {
+      fallBack('Could not start the video worker.');
+      throw e;
+    }
+    video.srcObject = view.stream;
+    video.play().catch(() => {});
   }
   padError = undefined;
   ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
@@ -154,7 +196,7 @@ async function negotiate(pc) {
       wasConnected = true;
       if (restartToken) watchSilence(pc, { current, lost: recover });
     }
-    if (s === 'connected') toast('');
+    if (s === 'connected' && statusEl.textContent !== fallback) toast('');
     else if (s === 'failed' || s === 'disconnected') toast(`Connection ${s} — reconnecting…`);
     if ((s === 'failed' || s === 'disconnected') && wasConnected && restartToken) return recover();
     // Older host. "disconnected" often heals by itself; give it a moment.
@@ -174,19 +216,39 @@ async function negotiate(pc) {
   const screen = pc.localDescription.sdp.split(/^m=/m).find(section => section.startsWith('video ')) ?? '';
   const offered = [...screen.matchAll(/^a=rtpmap:\d+ ([^/]+)\//gm)].map(m => m[1].toUpperCase());
   const requested = codec.toUpperCase();
-  codecWarning = ['AV1', 'H264', 'H265', 'VP8', 'VP9'].includes(requested) && !offered.includes(requested)
+  codecWarning = !transport && ['AV1', 'H264', 'H265', 'VP8', 'VP9'].includes(requested) && !offered.includes(requested)
     ? `Browser did not offer ${requested}. Using auto.` : '';
   document.getElementById('codec-warning').textContent = codecWarning;
-  const res = await fetch(`/api/offer?source=${encodeURIComponent(source)}&codec=${encodeURIComponent(codec)}&cc=${encodeURIComponent(ccEl.value)}`, {
+  const linkQuery = transport ? `&transport=${transport}&decodes=${await decodableCodecs()}` : '';
+  const res = await fetch(`/api/offer?source=${encodeURIComponent(source)}&codec=${encodeURIComponent(codec)}&cc=${encodeURIComponent(ccEl.value)}${linkQuery}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(pc.localDescription),
   });
+  check();
   if (res.status === 404) return sourceGone();
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    const message = await res.text();
+    check();
+    if (transport) fallBack(message.trim() + '.');
+    throw new Error(message);
+  }
   const answer = await res.json();
+  check();
+  if (transport && !answer.link) { // a host from before this existed
+    fallBack('The host only sends video over WebRTC.');
+    throw new Error('transport not supported');
+  }
   restartToken = answer.restart;
   await pc.setRemoteDescription(answer);
+  check();
+  if (run.failed) throw new Error(run.failed);
+  try {
+    if (answer.link) run.view?.start(answer.link);
+  } catch (e) {
+    fallBack('Could not start the video output.');
+    throw e;
+  }
   if (codecWarning) notify(codecWarning);
 }
 
@@ -218,6 +280,8 @@ async function sourceGone(endedByHost = false) {
   setRelativeMouse(false);
   reset();
   keyboard.close();
+  link?.close();
+  link = undefined;
   pc?.close();
   pc = undefined;
   video.srcObject = null;
@@ -527,10 +591,11 @@ const avgMs = (cur, old, delay, count) => {
 };
 async function updateStats() {
   if (!pc) return;
+  const linkStats = link && await link.stats();
   const r = await pc.getStats();
-  let v, a, pair, playout;
+  let v = linkStats, a, pair, playout;
   r.forEach((s) => {
-    if (s.type === 'inbound-rtp' && s.kind === 'video') v = s;
+    if (s.type === 'inbound-rtp' && s.kind === 'video' && !link) v = s;
     if (s.type === 'inbound-rtp' && s.kind === 'audio') a = s;
     if (s.type === 'media-playout') playout = s;
     if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s;
@@ -590,7 +655,7 @@ async function updateStats() {
     const dDec = v.framesDecoded - prev.framesDecoded;
     const dec = dDec > 0 ? ((v.totalDecodeTime - prev.totalDecodeTime) / dDec) * 1000 : 0;
     const rtt = pair?.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : NaN;
-    const codec = r.get(v.codecId)?.mimeType?.replace('video/', '') ?? '';
+    const codec = r.get(v.codecId)?.mimeType?.replace('video/', '') ?? v.codec ?? '';
     lines.push(`${codec} ${v.frameWidth}×${v.frameHeight} ${fps.toFixed(0)}fps ${mbps.toFixed(1)}Mbps`);
     lines.push(`rtt ${rtt.toFixed(0)}ms  jitbuf ${jb.toFixed(0)}ms  dec ${dec.toFixed(1)}ms  lost ${v.packetsLost}`);
     if (a) lines.push(`audio jitbuf ${audio.jitbuf.toFixed(0)}ms  out ${(Number.isNaN(audio.playout) ? audio.output : audio.playout).toFixed(0)}ms  a/v ${avOffset.toFixed(0)}ms`);

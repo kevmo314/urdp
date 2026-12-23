@@ -45,12 +45,14 @@ const evaluate = (expression) => new Promise((r) => {
 await sleep(1500);
 await evaluate("document.getElementById('start').click()");
 const p50s = [];
+const transport = new URL(url).searchParams.get('transport');
 for (let i = 0; i < +secs; i++) {
   await sleep(1000);
   const stats = await evaluate("document.getElementById('stats').textContent");
   console.log(stats?.replace(/\n/g, ' | '));
   const m = /e2e p50 (\d+)ms/.exec(stats ?? '');
-  if (m) p50s.push(+m[1]);
+  if (transport && /\dfps/.test(stats) && !stats.includes(`/${transport} `)) { console.error(`fell back from transport=${transport}`); await done(1); }
+  if (m && (!transport || stats.includes(`/${transport} `))) p50s.push(+m[1]);
 }
 const width = await evaluate("document.getElementById('video').videoWidth");
 if (!width) { console.error('no video decoded'); await done(1); }
