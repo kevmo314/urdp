@@ -9,6 +9,7 @@ import (
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/cc"
 	"github.com/pion/interceptor/pkg/flexfec"
+	"github.com/pion/interceptor/pkg/rtpfb"
 	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
@@ -36,6 +37,7 @@ type repairBWE struct {
 	delivery deliveryMonitor
 	rtx, fec repairStats
 	router   *feedbackRouter
+	report   atomic.Pointer[func(rtpfb.Report, []rtcp.Packet)]
 }
 
 type repairStats struct {
@@ -69,6 +71,17 @@ func (b *repairBWE) AddStream(info *interceptor.StreamInfo, w interceptor.RTPWri
 	register(info.SSRCRetransmission, info.PayloadTypeRetransmission, &b.rtx)
 	register(info.SSRCForwardErrorCorrection, info.PayloadTypeForwardErrorCorrection, &b.fec)
 	return b.BandwidthEstimator.AddStream(info, w)
+}
+
+// setKeyframes reports which packets reach viewer v to k.
+func (b *repairBWE) setKeyframes(k *keyframes, v *viewerKeyframes) {
+	report := func(r rtpfb.Report, pkts []rtcp.Packet) {
+		b.delivery.mu.Lock()
+		ssrc := b.delivery.video
+		b.delivery.mu.Unlock()
+		k.feedback(v, ssrc, r, pkts)
+	}
+	b.report.Store(&report)
 }
 
 func (b *repairBWE) setApplicationLimited(limited bool) {
@@ -199,6 +212,11 @@ func (f *frameFEC) BindLocalStream(info *interceptor.StreamInfo, writer intercep
 			group = group[:0] // the last frame was abandoned partway
 		}
 		started = true
+		if len(payload) == 0 { // a tail probe has nothing to rebuild
+			nextSeq = h.SequenceNumber + 1
+			mu.Unlock()
+			return n, err
+		}
 		group = append(group, rtp.Packet{Header: h.Clone(), Payload: append([]byte(nil), payload...)})
 		nextSeq = h.SequenceNumber + 1
 		var repair []rtp.Packet

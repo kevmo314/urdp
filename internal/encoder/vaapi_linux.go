@@ -812,6 +812,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"unsafe"
 
@@ -872,7 +873,7 @@ func newVAAPI(c Codec, w, h int, o Options) (*vaapiEncoder, error) {
 		return nil, fmt.Errorf("vaapi %s: %s", dev, C.GoString(&cerr[0]))
 	}
 	log.Printf("encoder: VA-API %s on %s (%s)", c, dev, C.GoString(C.vaenc_info(e)))
-	enc := &vaapiEncoder{e: e, codec: c, pic: NewNV12(w, h), w: w, h: h, keyint: int64(o.FPS * o.KeyintSeconds)}
+	enc := &vaapiEncoder{e: e, codec: c, pic: NewNV12(w, h), w: w, h: h, keyint: o.gop(math.MaxInt64)}
 	if d, ok := o.GPUDevice.(capture.X11Desktop); C.have_dri3 != 0 && ok && d.Width == w && d.Height == h {
 		enc.enableGPU(d.Pixmap(), d.Disable)
 	}

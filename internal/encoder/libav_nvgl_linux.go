@@ -149,7 +149,7 @@ func newSlices(w, h int, o Options) (*sliceEncoder, error) {
 		e.Close()
 		return nil, fmt.Errorf("allocate NVENC resources")
 	}
-	if r := C.slices_open(e.s, ctx, C.int(o.FPS), C.int(o.KeyintSeconds*o.FPS), C.int(o.BitrateKbps)); r != 0 {
+	if r := C.slices_open(e.s, ctx, C.int(o.FPS), C.int(o.gop(maxHardwareGOP)), C.int(o.BitrateKbps)); r != 0 {
 		e.Close()
 		return nil, fmt.Errorf("open slices: %d", r)
 	}

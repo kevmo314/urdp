@@ -34,7 +34,7 @@ func main() {
 		addr       = flag.String("addr", ":8000", "HTTP listen address")
 		fps        = flag.Int("fps", 60, "capture/encode frame rate")
 		bitrate    = flag.Int("bitrate", 20000, "maximum video bitrate in kbps")
-		keyint     = flag.Int("keyint", 30, "seconds between periodic keyframes (they're also sent whenever a viewer reports loss)")
+		keyint     = flag.Int("keyint", 0, "seconds between periodic keyframes; 0 sends them only when a viewer joins or can't repair loss")
 		audioKbps  = flag.Int("audio", 128, "Opus bitrate in kbps (0 disables audio)")
 		stun       = flag.String("stun", "", "comma-separated STUN/TURN URLs, e.g. stun:stun.l.google.com:19302")
 		nat1to1    = flag.String("nat1to1", "", "comma-separated public IPs to advertise as host candidates")

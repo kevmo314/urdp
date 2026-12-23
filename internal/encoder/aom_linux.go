@@ -2,7 +2,7 @@ package encoder
 
 // Software AV1 with libaom in its realtime mode (the one WebRTC uses):
 // speed 10, no lag, no frame dropping, CBR with a 100ms buffer, and
-// keyframes only when asked for (or every KeyintSeconds). Each Encode
+// keyframes only when asked for (or every KeyintSeconds, if set). Each Encode
 // returns one temporal unit in low-overhead OBU format; libaom puts a
 // sequence header OBU in every keyframe.
 
@@ -140,6 +140,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"unsafe"
 
@@ -174,7 +175,7 @@ func newAOM(w, h int, o Options) (*aomEncoder, error) {
 		pic.Free()
 		return nil, fmt.Errorf("encoder: libaom init: %s", C.GoString(cerr))
 	}
-	return &aomEncoder{e: e, pic: pic, w: w, h: h, keyint: int64(o.FPS * o.KeyintSeconds)}, nil
+	return &aomEncoder{e: e, pic: pic, w: w, h: h, keyint: o.gop(math.MaxInt64)}, nil
 }
 
 func (e *aomEncoder) Codec() Codec     { return AV1 }

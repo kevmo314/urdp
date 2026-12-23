@@ -26,8 +26,9 @@ type session struct {
 	cursorClosed bool // protected by server.cursorMu
 	cursorPaused bool // disconnected viewers cannot receive companion input
 
-	p  *pipeline
-	pc *webrtc.PeerConnection
+	p    *pipeline
+	keys viewerKeyframes // guarded by p.keys
+	pc   *webrtc.PeerConnection
 
 	mu   sync.Mutex
 	disp *input.Dispatcher
@@ -127,6 +128,11 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 			}
 			b, _ := json.Marshal(map[string]string{"t": "notice", "dev": "resize", "msg": msg})
 			_ = s.sendLocked(string(b))
+			return
+		}
+		// For browsers whose encoded transforms can't send a PLI themselves.
+		if event.Type == "keyframe" && s.p != nil {
+			s.p.keys.pli(&s.keys, time.Now())
 			return
 		}
 		if s.disp == nil || event.Type == "resize" {

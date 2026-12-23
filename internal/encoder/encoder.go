@@ -46,8 +46,8 @@ func ParseCodec(s string) (Codec, error) {
 type Options struct {
 	FPS         int
 	BitrateKbps int // rate ceiling (VBV/HRD max)
-	// KeyintSeconds is the periodic keyframe interval; keyframes are also
-	// produced on demand when the receiver reports loss (PLI).
+	// KeyintSeconds is the periodic keyframe interval; 0 sends keyframes
+	// only on demand (a viewer joins or reports loss it couldn't repair).
 	KeyintSeconds int
 	// Backend restricts the choice to the named backend ("x264", ...);
 	// "software" or "hardware" restrict by kind; "" picks automatically.
@@ -207,8 +207,18 @@ func normalize(w, h int, o Options) (int, int, Options, error) {
 	if o.BitrateKbps <= 0 {
 		o.BitrateKbps = 10000
 	}
-	if o.KeyintSeconds <= 0 {
-		o.KeyintSeconds = 5
-	}
 	return w, h, o, nil
+}
+
+// maxHardwareGOP stands in for "no periodic keyframes" where the driver
+// counts frames itself: Quick Sync keeps the length in 16 bits, and that is
+// 18 minutes at 60 fps.
+const maxHardwareGOP = 1<<16 - 1
+
+// gop is the keyframe interval in frames: max when periodic keyframes are off.
+func (o Options) gop(max int64) int64 {
+	if o.KeyintSeconds <= 0 {
+		return max
+	}
+	return min(max, int64(o.FPS)*int64(o.KeyintSeconds))
 }

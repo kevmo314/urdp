@@ -36,6 +36,9 @@ type deliveryMonitor struct {
 func (b *repairBWE) WriteRTCP(pkts []rtcp.Packet, a interceptor.Attributes) error {
 	if report, ok := a.Get(rtpfb.CCFBAttributesKey).(rtpfb.Report); ok {
 		b.delivery.observe(report, pkts)
+		if f := b.report.Load(); f != nil {
+			(*f)(report, pkts)
+		}
 	}
 	return b.BandwidthEstimator.WriteRTCP(pkts, a)
 }

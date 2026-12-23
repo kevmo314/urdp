@@ -264,7 +264,7 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 	}
 	open := func(gpu bool) (*C.AVCodecContext, error) {
 		ctx := C.alloc_encoder(cstr(name), C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps),
-			C.int(o.FPS*o.KeyintSeconds), C.AV_PIX_FMT_NV12, popts, C.int(len(copts)), &cerr)
+			C.int(o.gop(maxHardwareGOP)), C.AV_PIX_FMT_NV12, popts, C.int(len(copts)), &cerr)
 		runtime.KeepAlive(copts)
 		if ctx == nil {
 			return nil, averr("open "+name, cerr)

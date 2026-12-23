@@ -353,7 +353,7 @@ function notify(msg) {
   setTimeout(() => { if (statusEl.textContent === msg) toast(''); }, 4000);
 }
 const clipboard = setupClipboard(() => input, notify);
-const recorder = setupRecorder(video, notify);
+const recorder = setupRecorder(video, notify, () => send(input, { t: 'keyframe' }));
 function flushMeta() {
   const c = clipboard.flushMeta();
   if (!c) return;

@@ -27,6 +27,7 @@ import (
 	"github.com/pion/interceptor/pkg/cc"
 	"github.com/pion/interceptor/pkg/gcc"
 	"github.com/pion/interceptor/pkg/rtpfb"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 
 	"github.com/kevmo314/urdp/internal/agent"
@@ -439,7 +440,7 @@ func (s *Server) acquire(id string, c encoder.Codec) (*pipeline, error) {
 			delete(s.pipelines, key) // source died; start fresh
 		default:
 			p.refs++
-			p.keyframe.Store(true) // new viewer needs an IDR to start decoding
+			p.keys.request(keyJoin) // new viewer needs an IDR to start decoding
 			return p, nil
 		}
 	}
@@ -555,6 +556,8 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	}
 	sess := &session{p: p, pc: pc, usb: s.cfg.USB, server: s}
 	m := s.trackStream(sess)
+	keys := &sess.keys
+	p.keys.add(keys)
 	closed := make(chan struct{})
 	var closeOnce sync.Once
 	cleanup := func() {
@@ -564,6 +567,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			s.removeCursorSession(sess)
 			sess.pads.close()
 			p.removeViewer(sess)
+			p.keys.remove(keys)
 			s.release(p)
 			_ = pc.Close()
 		})
@@ -574,7 +578,17 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	if err != nil {
 		return fail(err)
 	}
-	go readRTCP(sender, p)
+	go readRTCP(sender, func(pkt rtcp.Packet) {
+		now := time.Now()
+		if isKeyframeRequest(pkt) {
+			p.keys.pli(keys, now)
+		}
+		if rr, ok := pkt.(*rtcp.ReceiverReport); ok {
+			for _, r := range rr.Reports {
+				p.keys.roundTrip(keys, now, r)
+			}
+		}
+	})
 	if at := s.audio(); at != nil {
 		// RED where the browser offers it: lost audio packets are rebuilt
 		// from the redundancy in the next ones instead of concealed.
@@ -590,7 +604,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	}
 
 	if e := bwe(); e != nil && os.Getenv("URDP_NO_CC") == "" {
-		p.addViewer(sess, e)
+		p.addViewer(sess, e, keys)
 	}
 	if inj := s.injector(); inj != nil {
 		sess.disp = &input.Dispatcher{Inj: inj, Bounds: p.src.Bounds, WindowID: p.src.WindowID()}
@@ -622,7 +636,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		case webrtc.PeerConnectionStateConnected:
 			// Only now can this viewer receive anything; an IDR sent
 			// earlier was dropped, and a static screen sends nothing else.
-			p.keyframe.Store(true)
+			p.keys.request(keyJoin)
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
 			sess.release()
 			sess.closeUSB()
@@ -689,21 +703,19 @@ func answerOffer(pc *webrtc.PeerConnection, offer webrtc.SessionDescription) (*w
 	return pc.LocalDescription(), nil
 }
 
-// readRTCP drains RTCP (required for interceptors to run) and turns
-// keyframe requests into IDR frames.
-func readRTCP(sender *webrtc.RTPSender, p *pipeline) {
+// readRTCP drains RTCP (required for interceptors to run) into handle,
+// which may be nil.
+func readRTCP(sender *webrtc.RTPSender, handle func(rtcp.Packet)) {
 	for {
 		pkts, _, err := sender.ReadRTCP()
 		if err != nil {
 			return
 		}
-		if p == nil {
+		if handle == nil {
 			continue
 		}
 		for _, pkt := range pkts {
-			if isKeyframeRequest(pkt) {
-				p.keyframe.Store(true)
-			}
+			handle(pkt)
 		}
 	}
 }

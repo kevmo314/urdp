@@ -2,7 +2,7 @@ package encoder
 
 // Software VP8 and VP9 with libvpx in realtime mode: no lag, no frame
 // dropping, error resilient, CBR with a 100ms buffer, and keyframes only
-// when asked for (or every KeyintSeconds), so each Encode call returns
+// when asked for (or every KeyintSeconds, if set), so each Encode call returns
 // exactly the frame it was given.
 
 /*
@@ -141,6 +141,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"unsafe"
 
@@ -182,7 +183,7 @@ func newVPX(c Codec, w, h int, o Options) (*vpxEncoder, error) {
 		pic.Free()
 		return nil, fmt.Errorf("encoder: libvpx %s init: %s", c, C.GoString(cerr))
 	}
-	return &vpxEncoder{e: e, codec: c, pic: pic, w: w, h: h, keyint: int64(o.FPS * o.KeyintSeconds)}, nil
+	return &vpxEncoder{e: e, codec: c, pic: pic, w: w, h: h, keyint: o.gop(math.MaxInt64)}, nil
 }
 
 func (e *vpxEncoder) Codec() Codec     { return e.codec }

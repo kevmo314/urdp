@@ -280,7 +280,7 @@ func openX264(w, h int, o Options, sliced bool) (*x264Encoder, error) {
 		return nil, err
 	}
 	threads := min(runtime.NumCPU(), 6)
-	e := C.enc_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(o.FPS*o.KeyintSeconds), C.int(threads), cbool(sliced))
+	e := C.enc_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(o.gop(C.X264_KEYINT_MAX_INFINITE)), C.int(threads), cbool(sliced))
 	if e == nil {
 		return nil, errors.New("encoder: x264_encoder_open failed")
 	}

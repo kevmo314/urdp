@@ -47,9 +47,16 @@ self.onrtctransform = ({ transformer }) => {
 
 self.onmessage = async ({ data }) => {
   if (data.start) {
-    session = { ...data, writes: Promise.resolve() };
-    // Periodic keyframes still work when a browser doesn't support PLI.
-    receiver?.sendKeyFrameRequest?.().catch(() => {});
+    const recording = session = { ...data, writes: Promise.resolve() };
+    // The host sends keyframes only on demand, and a request can be lost:
+    // repeat until one arrives. Some browsers can't ask from here.
+    const ask = () => {
+      if (session !== recording || recording.output || recording.stopping) return clearInterval(timer);
+      if (receiver?.sendKeyFrameRequest) receiver.sendKeyFrameRequest().catch(() => {});
+      else self.postMessage({ needKeyframe: true });
+    };
+    const timer = setInterval(ask, 1000);
+    ask();
     return;
   }
   const current = session;

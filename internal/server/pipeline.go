@@ -6,7 +6,6 @@ import (
 	"math"
 	"math/rand/v2"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pion/interceptor/pkg/cc"
@@ -26,10 +25,10 @@ type pipeline struct {
 	track *webrtc.TrackLocalStaticRTP
 	opts  encoder.Options
 
-	keyframe atomic.Bool
-	done     chan struct{} // closed when the capture loop exits
-	stop     chan struct{}
-	refs     int // guarded by Server.mu
+	keys keyframes
+	done chan struct{} // closed when the capture loop exits
+	stop chan struct{}
+	refs int // guarded by Server.mu
 
 	statsMu sync.Mutex
 	stats   pipelineStats
@@ -38,18 +37,27 @@ type pipeline struct {
 	viewers   map[*session]*viewerRate
 }
 
+// tailProbes are how long after the last frame of a burst to probe for its
+// loss: once promptly, and again in case the first probe was lost too.
+var tailProbes = []time.Duration{20 * time.Millisecond, 100 * time.Millisecond}
+
 // minBitrate is the floor congestion control may push the encoder to.
 const minBitrate = 500_000
 
 type viewerRate struct {
-	bwe cc.BandwidthEstimator
-	rc  *rateControl
+	bwe  cc.BandwidthEstimator
+	rc   *rateControl
+	keys *viewerKeyframes
 }
 
-func (p *pipeline) addViewer(s *session, bwe cc.BandwidthEstimator) {
+func (p *pipeline) addViewer(s *session, bwe cc.BandwidthEstimator, keys *viewerKeyframes) {
+	keys.bps = bwe.GetTargetBitrate
+	if b, ok := bwe.(*repairBWE); ok {
+		b.setKeyframes(&p.keys, keys)
+	}
 	p.viewersMu.Lock()
 	defer p.viewersMu.Unlock()
-	p.viewers[s] = &viewerRate{bwe: bwe, rc: newRateControl(minBitrate, p.opts.BitrateKbps*1000)}
+	p.viewers[s] = &viewerRate{bwe: bwe, rc: newRateControl(minBitrate, p.opts.BitrateKbps*1000), keys: keys}
 }
 
 func (p *pipeline) removeViewer(s *session) {
@@ -67,6 +75,7 @@ func (p *pipeline) viewerStats() []map[string]any {
 		st := v.bwe.GetStats()
 		st["targetBitrate"] = v.bwe.GetTargetBitrate()
 		st["cap"] = v.rc.cap
+		p.keys.viewerStats(v.keys, st)
 		s.reportMu.Lock()
 		if s.report != nil {
 			st["viewer"] = s.report
@@ -110,6 +119,7 @@ type pipelineStats struct {
 	SendMs        float64
 	Bytes         int
 	BitrateKbps   int
+	Keyframes     keyframeStats
 	// Per second, over the last second: what happened to each capture.
 	Rates frameCounts
 }
@@ -211,6 +221,9 @@ func (p *pipeline) run() {
 	}
 	var counts, rates frameCounts
 	var lastStamp, lastSent, deadline time.Time // lastStamp includes frames that failed partway
+	var lastSend time.Time                      // when it left; lastSent is a capture time
+	var lastTS uint32
+	probes := len(tailProbes) // sent since lastSend
 	countStart := time.Now()
 	tally := func() {
 		if elapsed := time.Since(countStart); elapsed >= time.Second {
@@ -265,8 +278,18 @@ func (p *pipeline) run() {
 		}
 		// Nothing new on screen: send nothing rather than re-encode an
 		// identical picture, unless a viewer needs a keyframe.
-		if !changed && (f.Pending || (enc != nil && !p.keyframe.Load())) {
+		if !changed && (f.Pending || (enc != nil && p.keys.due(t0) == "")) {
 			counts.Unchanged++
+			// A receiver only notices loss when a later packet arrives, so
+			// follow the last frame with probes: a lost one is then
+			// requested again instead of staying missing until the next change.
+			if probes < len(tailProbes) && time.Since(lastSend) >= tailProbes[probes] {
+				probes++
+				for _, pkt := range packetizer.GeneratePadding(1) {
+					pkt.Timestamp, pkt.PaddingSize = lastTS, 1
+					_ = p.track.WriteRTP(pkt)
+				}
+			}
 			timer.Reset(0)
 			continue
 		}
@@ -289,7 +312,7 @@ func (p *pipeline) run() {
 			log.Printf("source %s: resolution 1/%d (%d kbps for %dx%d)", p.id, next*next, kbps, f.Width*fs, f.Height*fs)
 			scale = next
 			applyCapture()
-			p.keyframe.Store(true)
+			p.keys.request(keyScale)
 			continue // this frame is at the old scale
 		}
 		switch {
@@ -331,7 +354,7 @@ func (p *pipeline) run() {
 			}
 			lastOpenErr = ""
 			pendingFormat = true
-			p.keyframe.Store(true)
+			p.keys.request(keyOpen)
 		}
 		// Right after switching back from GPU output the source may still
 		// hold a GPU-only frame; wait for the next one.
@@ -366,27 +389,36 @@ func (p *pipeline) run() {
 		ts := tsBase + uint32(stamp.Sub(start)*90000/time.Second)
 		size := 0
 		var sending time.Duration
+		pts, key := t0.Sub(start).Milliseconds(), p.keys.take(time.Now())
+		isKey, begun := key != "", false // begun: some of the keyframe was sent
 		emit := func(data []byte, last bool) {
 			started := time.Now()
+			pkts := packetizer.Packetize(data, 0)
+			if isKey && len(pkts) > 0 {
+				p.keys.sending(started, pkts[0].SequenceNumber, pkts[len(pkts)-1].SequenceNumber, len(data), !begun)
+				begun = true // parameter sets alone make no packets
+			}
 			size += len(data)
-			for _, pkt := range packetizer.Packetize(data, 0) {
+			for _, pkt := range pkts {
 				pkt.Timestamp = ts
 				pkt.Marker = pkt.Marker && last
 				_ = p.track.WriteRTP(pkt)
 			}
 			sending += time.Since(started)
 		}
-		pts, key := t0.Sub(start).Milliseconds(), p.keyframe.Swap(false)
 		if slices, ok := enc.(interface {
 			EncodeSlices(*capture.Frame, int64, bool, func([]byte, bool)) (bool, error)
 		}); ok {
-			_, err = slices.EncodeSlices(f, pts, key, emit)
+			isKey, err = slices.EncodeSlices(f, pts, isKey, emit)
 		} else {
 			var data []byte
-			data, _, err = enc.Encode(f, pts, key)
+			data, isKey, err = enc.Encode(f, pts, isKey)
 			if err == nil && len(data) > 0 {
 				emit(data, true)
 			}
+		}
+		if key != "" && (err != nil || size == 0) {
+			p.keys.request(key) // still owed
 		}
 		if err != nil {
 			log.Printf("source %s: encode: %v", p.id, err)
@@ -407,6 +439,10 @@ func (p *pipeline) run() {
 			counts.Empty++
 			continue
 		}
+		if isKey {
+			p.keys.sent(key, size)
+		}
+		lastSend, lastTS, probes = time.Now(), ts, 0
 		counts.Sent++
 		sentBytes += size
 		if !lastSent.IsZero() && counts.Sent > 1 {
@@ -425,6 +461,7 @@ func (p *pipeline) run() {
 			EncodeMs:    float64(encodeTime.Microseconds()) / 1000,
 			Bytes:       size,
 			BitrateKbps: kbps,
+			Keyframes:   p.keys.snapshot(),
 		}
 		p.statsMu.Unlock()
 	}

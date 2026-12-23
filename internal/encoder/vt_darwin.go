@@ -52,8 +52,12 @@ func newVT(codec Codec, w, h int, o Options) (*vtEncoder, error) {
 	if err != nil {
 		return nil, err
 	}
+	keyint := o.KeyintSeconds
+	if keyint <= 0 {
+		keyint = 3600 // VideoToolbox reads 0 as "encoder's choice"
+	}
 	var status C.int
-	p := C.ur_vt_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(o.FPS*o.KeyintSeconds), C.int(o.KeyintSeconds), cbool(codec == H265), &status)
+	p := C.ur_vt_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(o.FPS*keyint), C.int(keyint), cbool(codec == H265), &status)
 	if p == nil {
 		return nil, fmt.Errorf("VideoToolbox open: OSStatus %d", status)
 	}

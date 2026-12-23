@@ -1,4 +1,4 @@
-export function setupRecorder(video, notify) {
+export function setupRecorder(video, notify, requestKeyframe) {
   const record = document.getElementById('record');
   const badge = document.getElementById('record-stop');
   let worker, pc, timer, resolve, done, stopping, failed;
@@ -76,6 +76,7 @@ export function setupRecorder(video, notify) {
         throw error; // The next negotiation will skip the unsupported transforms.
       }
       worker.onmessage = ({ data }) => {
+        if (data.needKeyframe) return requestKeyframe();
         if (!data.started) return finish(data);
         if (stopping) return;
         const start = performance.now();
