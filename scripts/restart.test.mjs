@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { gatheringComplete } from '../web/assets/peer.js';
 import { pathFinder, restartICE, watchSilence } from '../web/assets/restart.js';
 
 class Peer extends EventTarget {
@@ -69,7 +70,7 @@ test('waits for a slow host, repeating the same offer', async (t) => {
   t.mock.method(globalThis, 'fetch', async (url, { body, signal }) => {
     bodies.push(body);
     signals.push(signal);
-    // The host waits up to 5s for STUN.
+    // The host waits a while for STUN.
     await new Promise(resolve => setTimeout(resolve, 5000 - now));
     signal.throwIfAborted();
     return { ok: true, json: async () => ({ type: 'answer', sdp: 'answer' }) };
@@ -165,4 +166,83 @@ test('notices a silent host before the browser does, once', async (t) => {
   current = false;
   await advance(500, false);
   await watching;
+});
+
+// Runs work with mocked timers until it settles, for at most ms.
+async function simulate(t, ms, work) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0, settled = false;
+  t.mock.method(performance, 'now', () => now);
+  const result = work(() => now).finally(() => { settled = true; });
+  while (now < ms && !settled) {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    now += 50;
+    t.mock.timers.tick(50);
+  }
+  assert.ok(settled, `still running after ${ms}ms`);
+  return result;
+}
+
+test('an earlier gathering that ends late does not count', async () => {
+  for (const event of [true, false]) { // whether the state leaves "gathering" in between
+    const pc = new EventTarget();
+    let done = false;
+    const state = async (s) => {
+      pc.iceGatheringState = s;
+      pc.dispatchEvent(new Event('icegatheringstatechange'));
+      await new Promise(setImmediate);
+    };
+    pc.localDescription = { sdp: 'v=0\na=ice-ufrag:u1\na=candidate:1' };
+    pc.iceGatheringState = 'gathering';
+    const gathered = gatheringComplete(pc, 'u10').then(() => { done = true; });
+    if (event) await state('complete');
+    assert.equal(done, false, 'before the offer is set');
+    pc.localDescription = { sdp: 'v=0\na=ice-ufrag:u10' };
+    if (event) {
+      await state('complete');
+      assert.equal(done, false, 'before the new gathering starts');
+      await state('gathering');
+    } else {
+      pc.localDescription.sdp += '\na=candidate:2';
+    }
+    await state('complete');
+    assert.equal(done, true);
+    await gathered;
+  }
+});
+
+test('a pair the browser drops is not a sign of life', async (t) => {
+  let lostAt;
+  await simulate(t, 6000, (now) => {
+    const pair = (id, n) => [id, { type: 'candidate-pair', id, bytesReceived: n }];
+    const pc = { getStats: async () => new Map(now() < 2000 ? [pair('a', 5), pair('b', 9)] : [pair('a', 5)]) };
+    return watchSilence(pc, { current: () => lostAt === undefined, lost: async () => { lostAt = now(); } });
+  });
+  assert.ok(lostAt <= 3600, `noticed after ${lostAt}ms`);
+});
+
+test('stops asking once the viewer has moved on', async (t) => {
+  const pc = new Peer();
+  let current = true, asked = 0;
+  t.mock.method(globalThis, 'fetch', () => { asked++; current = false; return new Promise(() => {}); });
+  assert.equal(await simulate(t, 4000, () => restartICE(pc, 'secret', { ...options, current: () => current })), false);
+  assert.equal(asked, 1);
+  assert.equal(pc.answer, undefined);
+});
+
+test('a path from an earlier attempt that comes up late does not count', async (t) => {
+  const pc = new Peer();
+  let polls = 0, later = 0;
+  // This browser doesn't say which restart a pair belongs to. The first
+  // attempt's pair works only after the 30 polls it gets.
+  pc.getStats = async () => {
+    if (pc.offers === 1) polls++;
+    if (pc.offers === 2) later++;
+    const id = later > 5 ? 'second' : later || polls > 30 ? 'first' : undefined;
+    return id ? stats([id, { state: 'succeeded', nominated: true, bytesReceived: 1 }]) : new Map();
+  };
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ type: 'answer', sdp: 'answer' }) }));
+  assert.equal(await simulate(t, 9000, () => restartICE(pc, 'secret', options)), true);
+  assert.equal(pc.offers, 2);
+  assert.equal(later, 6);
 });

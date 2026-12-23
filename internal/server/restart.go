@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -34,6 +35,12 @@ const (
 )
 
 var errRestartTooSoon = errors.New("restarting too often")
+
+// RFC 8839 section 5.4. Pion can't send checks with a longer ufrag.
+var (
+	validUfrag = regexp.MustCompile(`^[A-Za-z0-9+/]{4,256}$`)
+	validPwd   = regexp.MustCompile(`^[A-Za-z0-9+/]{22,256}$`)
+)
 
 // readOffer decodes a JSON request. Requiring JSON forces a CORS preflight
 // for cross-origin callers, which we never approve.
@@ -134,6 +141,20 @@ func (s *session) restart(ctx context.Context, offer viewerAnswer) (*webrtc.Sess
 	return answer, nil
 }
 
+// pathChanged follows the connection state. Pion reports states from separate
+// goroutines, so a report can be late and describe the path before a restart.
+// Restarting ICE clears the selected pair at once.
+func (s *Server) pathChanged(sess *session) {
+	sess.restartMu.Lock()
+	defer sess.restartMu.Unlock()
+	pair, _ := sess.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	connected := pair != nil && sess.pc.ConnectionState() == webrtc.PeerConnectionStateConnected
+	if connected {
+		sess.restartingSince.Store(0)
+	}
+	s.pauseCompanions(sess, !connected)
+}
+
 // pauseCompanions stops companions from controlling a desktop its viewer
 // can't see.
 func (s *Server) pauseCompanions(sess *session, paused bool) {
@@ -168,8 +189,8 @@ func replaceICE(current, offer webrtc.SessionDescription) (next *webrtc.SessionD
 		return
 	}
 	before, after = credentials(to, toMedia), credentials(from, fromMedia)
-	if after.ufrag == "" || after.pwd == "" {
-		err = errors.New("restart has no ICE credentials")
+	if !validUfrag.MatchString(after.ufrag) || !validPwd.MatchString(after.pwd) {
+		err = errors.New("restart has no valid ICE credentials")
 		return
 	}
 	// Leave one copy of each, so that what was checked is what's applied.
