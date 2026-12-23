@@ -143,6 +143,18 @@ func TestStreamAndInput(t *testing.T) {
 	})
 	dcOpen := make(chan struct{})
 	dc.OnOpen(func() { close(dcOpen) })
+	zero, unordered := uint16(0), false
+	fast, err := pc.CreateDataChannel(fastInputLabel, &webrtc.DataChannelInit{Ordered: &unordered, MaxRetransmits: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fastReady, acks := make(chan struct{}), make(chan string, 4)
+	dc.OnMessage(func(m webrtc.DataChannelMessage) {
+		if string(m.Data) == fastInputReady {
+			close(fastReady)
+		}
+	})
+	fast.OnMessage(func(m webrtc.DataChannelMessage) { acks <- string(m.Data) })
 
 	offer, _ := pc.CreateOffer(nil)
 	done := webrtc.GatheringCompletePromise(pc)
@@ -201,6 +213,30 @@ func TestStreamAndInput(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+
+	select {
+	case <-fastReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fast input not offered")
+	}
+	dc.SendText(`{"t":"input-start"}`)
+	for i := range 2 {
+		fast.SendText(`{"p":7,"s":1,"e":[{"t":"kd","c":"KeyC"}]}`)
+		select {
+		case ack := <-acks:
+			// The first can overtake input-start.
+			if ack != `{"p":7,"ack":1}` && (i > 0 || ack != `{"p":7,"ack":0}`) {
+				t.Errorf("ack %s", ack)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("fast input not acknowledged")
+		}
+	}
+	inj.mu.Lock()
+	if n := len(inj.keys); n != 2 { // KeyB above and one KeyC
+		t.Errorf("%d key events, want 2", n)
+	}
+	inj.mu.Unlock()
 
 	s.mu.Lock()
 	viewers := s.pipelines["test@H264"].refs
