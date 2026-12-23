@@ -95,3 +95,27 @@ precondition(PadRumble(["i": 1, "strong": 0, "weak": 65535])?.mixed == 1)
 precondition(PadRumble(["i": 4, "strong": 0, "weak": 1]) == nil)
 precondition(PadRumble(["i": 0, "strong": -1, "weak": 0]) == nil)
 precondition(PadRumble(["i": 0, "strong": 0, "weak": 65536]) == nil)
+
+// Unacknowledged events repeat, in order, after the reliable messages they follow.
+var inputs = InputQueue()
+func packet(_ now: Double) -> [String: Any] {
+    try! JSONSerialization.jsonObject(with: inputs.next(at: now)!) as! [String: Any]
+}
+precondition(inputs.stamp(["t": "copy"])["n"] as? Int == 1)
+inputs.push(["t": "kd", "c": "KeyA"])
+inputs.push(["t": "ku", "c": "KeyA"])
+var p = packet(1)
+var e = p["e"] as! [[String: Any]]
+precondition(p["p"] as? Int == 1 && p["s"] as? Int == 1 && e.count == 2 && e[0]["n"] as? Int == 1 && e[1]["n"] == nil)
+precondition(inputs.stamp(["t": "resize"])["n"] == nil && inputs.stamp(["t": "resize"])["f"] as? Int == 2)
+precondition(inputs.resendDelay(at: 1) == 0.025 && inputs.resendDelay(at: 2) == 0.1)
+precondition(!inputs.ack(["p": 1, "ack": 1], at: 1.02) && inputs.pending && inputs.rtt < 0.1)
+p = packet(1.03)
+precondition(p["s"] as? Int == 2 && (p["e"] as! [[String: Any]]).count == 1)
+precondition(!inputs.ack(["p": 2, "ack": 2], at: 1.05) && !inputs.pending && inputs.next(at: 2) == nil)
+for _ in 0..<257 { inputs.push(["t": "kd", "c": "KeyB"]) }
+p = packet(3)
+precondition(p["s"] as? Int == 259 && (p["e"] as! [[String: Any]])[0]["n"] as? Int == 1)
+for _ in 0..<100 { inputs.push(["t": "ku", "c": "KeyB"]) }
+let bounded = inputs.next(at: 3)!
+precondition(bounded.count < 1200 && inputs.ack(["p": 4, "ack": 270], at: 3.1))

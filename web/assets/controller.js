@@ -1,5 +1,6 @@
 import { setupCompanion } from './companion.js';
 import { GamepadForwarder } from './gamepads.js';
+import { inputChannels } from './input.js';
 import { gatheringComplete, gamepadChannels } from './peer.js';
 
 const companion = setupCompanion();
@@ -55,8 +56,8 @@ async function connect() {
   status.textContent = 'Connecting…';
   const pc = peer = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
   const { buttons, motion } = gamepadChannels(pc);
-  const input = pc.createDataChannel('input', { ordered: true, priority: 'high' });
-  companion(input);
+  const { input, sender } = inputChannels(pc);
+  companion(input, sender);
   input.onclose = () => reconnect('Input channel closed.');
   const pads = new GamepadForwarder();
   let error, polling = false;

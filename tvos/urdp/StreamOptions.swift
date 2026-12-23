@@ -151,3 +151,81 @@ struct PadRumble {
         weak = Float(h) / 65535
     }
 }
+
+/// Keys, buttons and wheel events on the lossy "input-fast" channel. Every
+/// packet repeats the events the host hasn't acknowledged. This is the same
+/// protocol as web/assets/input.js, which explains it. Main queue only.
+struct InputQueue {
+    static let fast: Set<String> = ["kd", "ku", "d", "u", "w", "text", "reset"]
+    static let maxPacket = 1100, maxQueue = 256
+
+    private var queue = [(seq: Int, json: String, sent: Double?)]()
+    private var sequence = 0, ordinal = 0, barrier = 0, packet = 0
+    private var sentAt = [Int: Double]()
+    private(set) var rtt = 0.1
+    var pending: Bool { !queue.isEmpty }
+
+    /// Place a reliable message among the fast events.
+    mutating func stamp(_ message: [String: Any]) -> [String: Any] {
+        var m = message
+        if m["t"] as? String != "resize" && m["t"] as? String != "caret" {
+            ordinal += 1
+            m["n"] = ordinal
+        }
+        if pending { m["f"] = sequence }
+        return m
+    }
+
+    mutating func push(_ message: [String: Any]) {
+        if queue.count >= Self.maxQueue {
+            // The host sees the gap in the sequence and releases what's held.
+            queue.removeAll()
+            barrier = 0
+        }
+        var m = message
+        if barrier != ordinal {
+            m["n"] = ordinal
+            barrier = ordinal
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: m) else { return }
+        sequence += 1
+        queue.append((sequence, String(decoding: data, as: UTF8.self), nil))
+    }
+
+    mutating func next(at now: Double) -> Data? {
+        guard let first = queue.first else { return nil }
+        var events = [String](), size = 0
+        for i in queue.indices {
+            let count = queue[i].json.utf8.count
+            if size > 0 && size + count > Self.maxPacket { break }
+            size += count + 1
+            events.append(queue[i].json)
+            if queue[i].sent == nil { queue[i].sent = now }
+        }
+        packet += 1
+        sentAt = sentAt.filter { now - $0.value < 5 }
+        sentAt[packet] = now
+        return Data("{\"p\":\(packet),\"s\":\(first.seq),\"e\":[\(events.joined(separator: ","))]}".utf8)
+    }
+
+    /// Seconds until the next copy. Slows down once the path looks dead.
+    func resendDelay(at now: Double) -> Double {
+        now - (queue.first?.sent ?? now) > 2 * rtt + 0.1 ? 0.1 : min(0.025, max(0.008, rtt / 4))
+    }
+
+    /// Returns true if events that didn't fit should be sent now.
+    mutating func ack(_ message: [String: Any], at now: Double) -> Bool {
+        guard let id = message["p"] as? Int, let acked = message["ack"] as? Int else { return false }
+        if let sent = sentAt[id] {
+            rtt += (now - sent - rtt) / 4
+            sentAt = sentAt.filter { $0.key > id }
+        }
+        let unsent = queue.contains { $0.sent == nil }
+        let before = queue.count
+        queue.removeAll { $0.seq <= acked }
+        return unsent && pending && queue.count < before
+    }
+
+    /// The host may or may not have applied these; it releases what's held.
+    mutating func close() { queue.removeAll() }
+}

@@ -185,6 +185,17 @@ func TestControllerOnly(t *testing.T) {
 	expect("ctrl down")
 	send(`{"t":"reset"}`)
 	expect("ctrl up")
+	// The fast channel controls the same target.
+	fast, err := pc.CreateDataChannel(fastInputLabel, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectCursor(t, messages, fastInputReady)
+	if err := fast.SendText(`{"p":1,"s":1,"e":[{"t":"target","c":""},{"t":"kd","c":"ControlLeft"},{"t":"reset"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	expect("ctrl down")
+	expect("ctrl up")
 	send(`{"t":"target","c":""}`)
 	send(`{"t":"d","x":0.75,"y":0.25,"b":2}`)
 	expect("right down")

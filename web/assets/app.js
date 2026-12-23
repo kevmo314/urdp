@@ -7,6 +7,7 @@ import { setupHUD } from './hud.js';
 import { setupMobile } from './mobile.js';
 import { gatheringComplete, gamepadChannels } from './peer.js';
 import { GamepadForwarder } from './gamepads.js';
+import { inputChannels } from './input.js';
 
 const video = document.getElementById('video');
 const gate = document.getElementById('gate');
@@ -26,7 +27,7 @@ function playAudio() {
   });
 }
 enableAudio.onclick = playAudio;
-let pc, input, move, pads, padButtons, micSender, camSender;
+let pc, input, inputSender, move, pads, padButtons, micSender, camSender;
 
 function toast(msg) {
   statusEl.textContent = msg;
@@ -59,7 +60,8 @@ async function negotiate(pc) {
   padError = undefined;
   ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
   statsChannel = pc.createDataChannel('stats', { ordered: false, maxRetransmits: 0, priority: 'very-low' });
-  input = pc.createDataChannel('input', { ordered: true, priority: 'high' });
+  const channels = inputChannels(pc);
+  ({ input, sender: inputSender } = channels);
   input.onopen = () => scheduleResize(true);
   move = pc.createDataChannel('move', { ordered: false, maxRetransmits: 0, priority: 'medium' });
   move.bufferedAmountLowThreshold = 0;
@@ -70,6 +72,7 @@ async function negotiate(pc) {
   video.style.cursor = 'default';
   input.onmessage = async (e) => {
     const m = JSON.parse(e.data);
+    if (m.t === 'input-ready') return channels.sender.ready();
     if (m.t === 'clipboard' || m.t === 'clipboard-error') return clipboard.receive(e.target, m);
     if (m.t === 'caret' && e.target === input) mobile?.caret(m.c);
     if (m.t === 'ended') sourceGone(m.reason === 'host');
@@ -211,7 +214,9 @@ async function reconnect() {
 
 // ---- input ----
 
+// Input picks its own channel; see input.js.
 function send(ch, msg) {
+  if (ch && ch === input) return inputSender.send(msg);
   if (ch?.readyState === 'open') ch.send(JSON.stringify(msg));
 }
 
@@ -352,7 +357,7 @@ function notify(msg) {
   toast(msg);
   setTimeout(() => { if (statusEl.textContent === msg) toast(''); }, 4000);
 }
-const clipboard = setupClipboard(() => input, notify);
+const clipboard = setupClipboard(() => input, notify, m => inputSender.stamp(m));
 const recorder = setupRecorder(video, notify);
 function flushMeta() {
   const c = clipboard.flushMeta();

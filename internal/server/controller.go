@@ -22,6 +22,10 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 	sess := &session{pc: pc}
 	sess.pads = &gamepads{open: s.cfg.OpenGamepad, notify: sess.notify, rumble: sess.rumble}
 	pointer := &companion{}
+	pointer.order = &inputOrder{
+		apply:   func(e input.Event) { s.applyCompanion(pointer, e) },
+		release: pointer.release,
+	}
 	var once sync.Once
 	cleanup := func() {
 		once.Do(func() {
@@ -59,16 +63,39 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 				pointer.dc = dc
 				s.companions[pointer] = true
 				s.updateCompanions()
+				pointer.announceFast()
 			})
 			dc.OnMessage(func(m webrtc.DataChannelMessage) {
-				var e input.Event
+				var e orderedEvent
 				if len(m.Data) > 1024 || json.Unmarshal(m.Data, &e) != nil {
 					return
 				}
 				s.cursorMu.Lock()
 				defer s.cursorMu.Unlock()
 				if !pointer.closed && pointer.dc == dc {
-					s.applyCompanion(pointer, e)
+					pointer.order.reliable(e)
+				}
+			})
+			dc.OnClose(func() { go cleanup() })
+			return
+		case fastInputLabel:
+			dc.OnOpen(func() {
+				s.cursorMu.Lock()
+				defer s.cursorMu.Unlock()
+				if !pointer.closed && pointer.fast == nil {
+					pointer.fast = dc
+					pointer.announceFast()
+				}
+			})
+			dc.OnMessage(func(m webrtc.DataChannelMessage) {
+				s.cursorMu.Lock()
+				defer s.cursorMu.Unlock()
+				if pointer.closed || pointer.fast != dc {
+					return
+				}
+				if ack, err := pointer.order.fast(m.Data); err == nil {
+					data, _ := json.Marshal(ack)
+					_ = dc.SendText(string(data))
 				}
 			})
 			dc.OnClose(func() { go cleanup() })
@@ -102,6 +129,15 @@ type companion struct {
 	closed bool
 	target *pipeline
 	disp   *input.Dispatcher
+
+	fast  *webrtc.DataChannel
+	order *inputOrder
+}
+
+func (c *companion) announceFast() {
+	if c.dc != nil && c.fast != nil {
+		_ = c.dc.SendText(fastInputReady)
+	}
 }
 
 func (c *companion) release() {

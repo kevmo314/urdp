@@ -37,6 +37,9 @@ final class Session: NSObject {
     private(set) var move: LKRTCDataChannel?
     private(set) var pads: LKRTCDataChannel?
     private var buttons: LKRTCDataChannel?
+    private var fast: LKRTCDataChannel?
+    private var inputQueue = InputQueue()
+    private var fastReady = false, resendScheduled = false
     private(set) var statsChannel: LKRTCDataChannel?
     private var senders = (0..<4).map { PadSender(index: $0) }
     private var gathered: CheckedContinuation<Void, Never>?
@@ -82,6 +85,8 @@ final class Session: NSObject {
             pc.addTransceiver(of: .video, init: recv)
             pc.addTransceiver(of: .audio, init: recv)
             input = pc.dataChannel(forLabel: "input", configuration: reliable)
+            fast = pc.dataChannel(forLabel: "input-fast", configuration: lossy)
+            fast?.delegate = self
             move = pc.dataChannel(forLabel: "move", configuration: lossy)
             statsChannel = pc.dataChannel(forLabel: "stats", configuration: lossy)
             input?.delegate = self
@@ -135,6 +140,8 @@ final class Session: NSObject {
         pads?.delegate = nil
         buttons?.delegate = nil
         input?.delegate = nil
+        fast?.delegate = nil
+        inputQueue.close()
         move?.delegate = nil
         pc?.close()
         pc = nil
@@ -143,10 +150,35 @@ final class Session: NSObject {
 
     // MARK: sending
 
+    /// Input picks its own channel: fast once the host has announced that it
+    /// reads it, which older hosts never do.
     func send(_ channel: LKRTCDataChannel?, _ message: [String: Any]) {
+        var message = message
+        if let channel, channel === input {
+            if fastReady, fast?.readyState == .open, InputQueue.fast.contains(message["t"] as? String ?? "") {
+                inputQueue.push(message)
+                flushInput()
+                return
+            }
+            message = inputQueue.stamp(message)
+        }
         guard let channel, channel.readyState == .open,
               let data = try? JSONSerialization.data(withJSONObject: message) else { return }
         channel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
+    }
+
+    private func flushInput() {
+        guard let fast, fast.readyState == .open, inputQueue.pending else { return }
+        let now = CACurrentMediaTime()
+        if fast.bufferedAmount < UInt64(2 * InputQueue.maxPacket), let data = inputQueue.next(at: now) {
+            fast.sendData(LKRTCDataBuffer(data: data, isBinary: false))
+        }
+        guard !resendScheduled else { return }
+        resendScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + inputQueue.resendDelay(at: now)) { [weak self] in
+            self?.resendScheduled = false
+            self?.flushInput()
+        }
     }
 
     var padTiming = PadTiming()
@@ -254,6 +286,12 @@ extension Session: LKRTCDataChannelDelegate {
         if dataChannel === input, dataChannel.readyState == .open {
             DispatchQueue.main.async { self.delegate?.sessionInputOpened(self) }
         }
+        if dataChannel === fast, dataChannel.readyState == .closed {
+            DispatchQueue.main.async {
+                self.fastReady = false
+                self.inputQueue.close()
+            }
+        }
     }
 
     func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {
@@ -265,8 +303,18 @@ extension Session: LKRTCDataChannelDelegate {
                 return
             }
         }
+        if dataChannel === fast {
+            let received = CACurrentMediaTime()
+            guard let msg = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
+            DispatchQueue.main.async { if self.inputQueue.ack(msg, at: received) { self.flushInput() } }
+            return
+        }
         guard dataChannel === input || (source.kind == .controller && dataChannel === buttons),
               let obj = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
+        if obj["t"] as? String == "input-ready" {
+            DispatchQueue.main.async { self.fastReady = true }
+            return
+        }
         DispatchQueue.main.async { self.delegate?.session(self, didReceiveControl: obj) }
     }
 
