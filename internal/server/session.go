@@ -38,6 +38,9 @@ type session struct {
 
 	order *inputOrder // guarded by mu, as is fast
 	fast  *webrtc.DataChannel
+	// announced is set once the viewer was told about fast. Both channels'
+	// open callbacks can find both open.
+	announced bool
 
 	// USB passthrough (usb.go); usb is nil unless running with -usb.
 	usb        usbip.Attacher
@@ -155,7 +158,9 @@ func (s *session) announceFast() {
 			return
 		}
 	}
-	_ = s.sendLocked(fastInputReady)
+	if !s.announced {
+		s.announced = s.sendLocked(fastInputReady) == nil
+	}
 }
 
 // applyControlLocked handles a message from the viewer's control channels,
