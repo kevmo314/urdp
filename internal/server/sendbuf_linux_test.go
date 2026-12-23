@@ -42,9 +42,13 @@ func TestSendBufferOnlyGrows(t *testing.T) {
 // own. Needs unprivileged user namespaces.
 func TestVanishedViewerDoesNotBlockSends(t *testing.T) {
 	const inside = "URDP_TEST_VANISHED"
-	if os.Getenv(inside) == "" {
+	namespace, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Skip(err)
+	}
+	if outer := os.Getenv(inside); outer == "" || outer == namespace {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestVanishedViewerDoesNotBlockSends$", "-test.v")
-		cmd.Env = append(os.Environ(), inside+"=1")
+		cmd.Env = append(os.Environ(), inside+"="+namespace)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET,
 			UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
