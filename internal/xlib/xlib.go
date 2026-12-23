@@ -7,7 +7,7 @@ package xlib
 /*
 #cgo pkg-config: x11 xext
 #include <X11/Xlib.h>
-#include <X11/extensions/XShm.h>
+#include <X11/extensions/Xge.h>
 
 static int ignore_errors(Display *d, XErrorEvent *e) { return 0; }
 
@@ -17,11 +17,13 @@ static void xlib_init(void) {
 	XSetErrorHandler(ignore_errors);
 }
 
-// Using any extension registers the display with libXext.
+// This registers the display with libXext even if the server lacks XGE. Querying
+// another extension only does so if the server has that one.
 static int xlib_pin(void) {
 	Display *d = XOpenDisplay(NULL);
 	if (!d) return 0;
-	XShmQueryExtension(d);
+	int event, error;
+	XGEQueryExtension(d, &event, &error);
 	return 1;
 }
 */

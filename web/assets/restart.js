@@ -1,4 +1,4 @@
-import { gatheringComplete } from './peer.js';
+import { gatheringComplete, iceUfrag } from './peer.js';
 
 // The host drops a session 9s after the last packet it gets from us.
 const SESSION_MS = 9000;
@@ -15,17 +15,23 @@ const received = (s) => (s.bytesReceived || 0) + (s.requestsReceived || 0) + (s.
 // watchSilence calls lost when nothing arrives from the host on any path.
 // Browsers take 5s or more to report that as "disconnected".
 export async function watchSilence(pc, { current, lost }) {
-  let last, seen;
+  let last, seen = new Map();
   while (current()) {
-    let n = 0;
-    (await pc.getStats()).forEach((s) => { if (s.type === 'candidate-pair') n += received(s); });
+    // Compare each pair by itself: the browser drops pairs, and their counts.
+    const counts = new Map();
+    let arrived = false;
+    (await pc.getStats()).forEach((s) => {
+      if (s.type !== 'candidate-pair') return;
+      counts.set(s.id, received(s));
+      if (received(s) > (seen.get(s.id) ?? 0)) arrived = true;
+    });
     if (!current()) return;
-    if (n !== seen) {
-      seen = n;
+    seen = counts;
+    if (arrived || last === undefined) {
       last = performance.now();
     } else if (performance.now() - last > SILENCE_MS) {
       await lost();
-      seen = undefined;
+      last = undefined;
     }
     await sleep(500);
   }
@@ -52,7 +58,7 @@ export function pathFinder(pc, ufrag, old) {
 
 // post repeats a request until the host answers one, and throws once all of
 // them have failed. The host applies a repeated offer only once.
-async function post(body, end) {
+async function post(body, end, current) {
   const abort = new AbortController();
   const ask = async () => {
     const res = await fetch('/api/restart', {
@@ -66,7 +72,7 @@ async function post(body, end) {
   };
   const asks = [];
   try {
-    while (performance.now() < end) {
+    while (current() && performance.now() < end) {
       asks.push(ask());
       const res = await Promise.race([Promise.any(asks), sleep(Math.min(REPEAT_MS, end - performance.now()))]);
       if (res) return res.answer;
@@ -82,25 +88,26 @@ async function post(body, end) {
 // the network is down. It resolves to false once the session can't be saved.
 export async function restartICE(pc, token, { offerSDP, current, nextAttempt }) {
   const end = performance.now() + SESSION_MS;
-  const old = new Set();
-  (await pc.getStats()).forEach((s) => { if (s.type === 'candidate-pair') old.add(s.id); });
   while (current() && performance.now() < end) {
+    const old = new Set();
+    (await pc.getStats()).forEach((s) => { if (s.type === 'candidate-pair') old.add(s.id); });
     const offer = await pc.createOffer({ iceRestart: true });
-    const gathered = gatheringComplete(pc, true);
+    const ufrag = iceUfrag(offer.sdp);
+    const gathered = gatheringComplete(pc, ufrag);
     await pc.setLocalDescription({ type: 'offer', sdp: offerSDP(offer.sdp) });
     await gathered;
     if (!current()) return false;
     const { type, sdp } = pc.localDescription;
     let answer;
     try {
-      answer = await post(JSON.stringify({ type, sdp, restart: token, attempt: nextAttempt() }), end);
+      answer = await post(JSON.stringify({ type, sdp, restart: token, attempt: nextAttempt() }), end, current);
     } catch {
       await sleep(250); // no route to the host yet
       continue;
     }
-    if (!answer) return false;
+    if (!answer || !current()) return false;
     await pc.setRemoteDescription(answer);
-    const connected = pathFinder(pc, /^a=ice-ufrag:(\S+)/m.exec(sdp)?.[1], old);
+    const connected = pathFinder(pc, ufrag, old);
     for (let i = 0; i < 30 && current(); i++) {
       await sleep(100);
       if (await connected()) return true;
