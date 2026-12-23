@@ -161,6 +161,8 @@ struct InputQueue {
     static let batch = 0.002, motion = 0.008, maxWheel = 2000.0, stall = 10.0
     static let maxQueue = 50000, maxPastes = 8 // the host's limit
     static let generationStep = 1000
+    /// Numbers in acknowledgements. The limit leaves room for generationStep.
+    static let valid = 0...(1 << 52)
     enum Ack { case nothing, progress, restarted }
 
     private struct Item {
@@ -190,6 +192,7 @@ struct InputQueue {
         sentAt.removeAll()
         sequence = 0
         sentSequence = 0
+        lastSend = -.infinity // send the next event at once
         full = false
     }
 
@@ -310,8 +313,9 @@ struct InputQueue {
     /// Reports whether that acknowledged something new, or the host has let go
     /// of everything held and moved to a new generation.
     mutating func ack(_ message: [String: Any], at now: Double) -> Ack {
-        guard let id = message["p"] as? Int, let acked = message["ack"] as? Int else { return .nothing }
-        let current = message["g"] as? Int ?? 0
+        guard let id = message["p"] as? Int, let acked = message["ack"] as? Int,
+              let current = (message["g"] ?? 0) as? Int,
+              [id, acked, current].allSatisfy(Self.valid.contains) else { return .nothing }
         if current > generation {
             restart(current)
             return .restarted

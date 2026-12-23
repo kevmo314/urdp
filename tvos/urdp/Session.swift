@@ -46,7 +46,8 @@ final class Session: NSObject {
     private var flushDue = Double.infinity
     private enum InputState { case reliable, fast, failed }
     private var inputState = InputState.reliable
-    private var inputSuspended = false
+    enum Suspension { case inactive, disconnected }
+    private var suspensions = Set<Suspension>()
     private(set) var statsChannel: LKRTCDataChannel?
     private var senders = (0..<4).map { PadSender(index: $0) }
     private var gathered: CheckedContinuation<Void, Never>?
@@ -164,7 +165,7 @@ final class Session: NSObject {
     /// paste event waits for it on the host.
     func send(_ channel: LKRTCDataChannel?, _ message: [String: Any]) {
         guard let channel, channel.readyState == .open else { return }
-        if channel === input && inputSuspended { return }
+        if channel === input && !suspensions.isEmpty { return }
         guard channel === input, inputState != .reliable else {
             _ = write(channel, message)
             return
@@ -184,18 +185,27 @@ final class Session: NSObject {
         scheduleFlush(at: due, now: now)
     }
 
-    /// Sends nothing while the app isn't active, and drops input that hasn't
-    /// arrived, so that none of it runs later at a different screen.
-    func suspendInput() {
+    /// Sends nothing while the app isn't active or the host can't hear us, and
+    /// drops what's still queued, so that it doesn't run later at a different
+    /// screen. Packets that WebRTC already has can still arrive.
+    func suspendInput(_ reason: Suspension) {
+        restartInput()
+        suspensions.insert(reason)
+    }
+
+    /// The host may have let go of everything meanwhile, so start again.
+    func resumeInput(_ reason: Suspension) {
+        if suspensions.remove(reason) != nil { restartInput() }
+    }
+
+    private func restartInput() {
+        guard suspensions.isEmpty else { return }
         if inputState == .fast {
             cancelFlush()
             inputQueue.restart()
-            send(input, ["t": "reset"])
         }
-        inputSuspended = true
+        send(input, ["t": "reset"])
     }
-
-    func resumeInput() { inputSuspended = false }
 
     private func write(_ channel: LKRTCDataChannel, _ message: [String: Any]) -> Bool {
         guard let data = try? JSONSerialization.data(withJSONObject: message) else { return false }
@@ -385,7 +395,7 @@ extension Session: LKRTCDataChannelDelegate {
                 case .progress: self.flushInput()
                 case .restarted:
                     self.cancelFlush()
-                    self.delegate?.sessionInputRestarted(self)
+                    if self.suspensions.isEmpty { self.delegate?.sessionInputRestarted(self) }
                 }
             }
             return

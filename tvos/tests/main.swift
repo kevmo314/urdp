@@ -229,3 +229,16 @@ precondition(inputs.ack(["p": out[0].id, "g": 1001, "ack": 0], at: 4001.1) == .r
 precondition(!inputs.pending && inputs.generation == 1001)
 precondition(key(4002) == 4002 && flush(4002)[0].first == 1)
 precondition(inputs.ack(["p": out[0].id + 1, "g": 1001, "ack": 1], at: 4002.1) == .progress && !inputs.pending)
+
+// Malformed acknowledgements change nothing, and generations can't overflow.
+inputs = InputQueue()
+precondition(key(1) == 1 && flush(1).count == 1)
+for bad: [String: Any] in [["p": 1], ["p": 1, "ack": -1], ["p": 1, "ack": 0, "g": Int.max], ["p": 1, "ack": 0, "g": -1], ["p": 1, "ack": 1, "g": "x"]] {
+    precondition(inputs.ack(bad, at: 1.1) == .nothing)
+}
+precondition(inputs.pending && inputs.generation == 0)
+precondition(inputs.ack(["p": 1, "ack": 0, "g": 1 << 52], at: 1.1) == .restarted)
+inputs.restart()
+precondition(flush(5).isEmpty && key(5) == 5 && flush(5).count == 1)
+inputs.restart()
+precondition(key(5) == 5) // no batching delay before the first one

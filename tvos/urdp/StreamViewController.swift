@@ -137,14 +137,15 @@ final class StreamViewController: GCEventViewController {
         observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.suspended = true
             self?.updateSelectGestures()
+            self?.session?.suspendInput(.inactive) // before queueing another reset
             self?.releaseAll()
-            self?.session?.suspendInput()
             self?.pendingClipboard = nil
             self?.clipboard = ""
         })
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.suspended = false
-            self?.session?.resumeInput()
+            self?.releaseAll(keepPads: true) // forget keys pressed meanwhile
+            self?.session?.resumeInput(.inactive)
             self?.updateSelectGestures()
         })
         GCController.controllers().forEach(attach)
@@ -911,7 +912,9 @@ extension StreamViewController: SessionDelegate {
     }
 
     func sessionInputRestarted(_ s: Session) {
-        if s === session { releaseAll(keepPads: true) }
+        guard s === session else { return }
+        releaseAll(keepPads: true)
+        resizeWindow()
     }
 
     func session(_ s: Session, didReceive video: LKRTCVideoTrack) {
@@ -926,6 +929,9 @@ extension StreamViewController: SessionDelegate {
         if state != .connected { stopHaptics() }
         switch state {
         case .connected:
+            releaseAll(keepPads: !suspended)
+            s.resumeInput(.disconnected)
+            resizeWindow() // the host may have missed one
             toast(controllerOnly ? "Gamepad Only · " + api.server.name + "\nPress Back to disconnect" : nil)
         case .failed:
             toast("Connection failed — reconnecting…")
@@ -934,6 +940,8 @@ extension StreamViewController: SessionDelegate {
                 self.reconnect()
             }
         case .disconnected:
+            s.suspendInput(.disconnected) // the host lets go of everything too
+            releaseAll(keepPads: !suspended)
             toast("Connection lost — reconnecting…")
             // "disconnected" often heals by itself; give it a moment.
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
