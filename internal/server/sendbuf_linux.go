@@ -25,9 +25,8 @@ var checkSendBuffer sync.Once
 // is full. A socket's default buffer is the same size, so it can fill first.
 // Writes then block, and with them the encoder loop all viewers share.
 func growSendBuffer(c *net.UDPConn) {
-	size := min(sendBuffer, readInt("/proc/sys/net/core/wmem_max"))
-	if sendBufferSize(c) < 2*size { // the host's default may be larger
-		_ = c.SetWriteBuffer(size)
+	if sendBufferSize(c) < grownSize() { // the host's default may be larger
+		_ = c.SetWriteBuffer(sendBuffer)
 	}
 	checkSendBuffer.Do(func() {
 		if size, queue := sendBufferSize(c), neighborQueue(); size > 0 && size <= queue {
@@ -35,6 +34,18 @@ func growSendBuffer(c *net.UDPConn) {
 		}
 	})
 }
+
+// grownSize is what asking for sendBuffer gives on this host, which may cap it
+// below its own default.
+var grownSize = sync.OnceValue(func() int {
+	c, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		return 2 * sendBuffer
+	}
+	defer c.Close()
+	_ = c.SetWriteBuffer(sendBuffer)
+	return sendBufferSize(c)
+})
 
 func sendBufferSize(c *net.UDPConn) (size int) {
 	raw, err := c.SyscallConn()
@@ -49,13 +60,9 @@ func sendBufferSize(c *net.UDPConn) (size int) {
 func neighborQueue() (limit int) {
 	files, _ := filepath.Glob("/proc/sys/net/ipv[46]/neigh/*/unres_qlen_bytes")
 	for _, f := range files {
-		limit = max(limit, readInt(f))
+		b, _ := os.ReadFile(f)
+		n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+		limit = max(limit, n)
 	}
 	return limit
-}
-
-func readInt(file string) int {
-	b, _ := os.ReadFile(file)
-	n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return n
 }

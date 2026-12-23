@@ -42,13 +42,9 @@ func TestSendBufferOnlyGrows(t *testing.T) {
 // own. Needs unprivileged user namespaces.
 func TestVanishedViewerDoesNotBlockSends(t *testing.T) {
 	const inside = "URDP_TEST_VANISHED"
-	namespace, err := os.Readlink("/proc/self/ns/net")
-	if err != nil {
-		t.Skip(err)
-	}
-	if outer := os.Getenv(inside); !strings.HasPrefix(outer, "net:[") || outer == namespace {
+	if os.Getenv(inside) == "" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestVanishedViewerDoesNotBlockSends$", "-test.v")
-		cmd.Env = append(os.Environ(), inside+"="+namespace)
+		cmd.Env = append(os.Environ(), inside+"=1")
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET,
 			UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
@@ -65,6 +61,12 @@ func TestVanishedViewerDoesNotBlockSends(t *testing.T) {
 			t.Fatalf("%v\n%s", err, out)
 		}
 		return
+	}
+	ifaces, err := net.Interfaces()
+	for _, i := range ifaces {
+		if err != nil || i.Flags&net.FlagUp != 0 {
+			t.Fatal("not in a new network namespace: ", i.Name, " is up")
+		}
 	}
 	for _, args := range []string{
 		"link add dev veth0 type veth peer name veth1",
