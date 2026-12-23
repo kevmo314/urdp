@@ -9,6 +9,8 @@ protocol SessionDelegate: AnyObject {
     func session(_ s: Session, didChange state: LKRTCPeerConnectionState)
     func session(_ s: Session, didReceiveControl message: [String: Any])
     func sessionInputOpened(_ s: Session)
+    /// The host has let go of everything held.
+    func sessionInputRestarted(_ s: Session)
     func sessionMoveChannelDrained(_ s: Session)
 }
 
@@ -37,6 +39,15 @@ final class Session: NSObject {
     private(set) var move: LKRTCDataChannel?
     private(set) var pads: LKRTCDataChannel?
     private var buttons: LKRTCDataChannel?
+    private var fast: LKRTCDataChannel?
+    private var inputQueue = InputQueue()
+    private var fastAnnounced = false
+    private var flushTimer: DispatchWorkItem?
+    private var flushDue = Double.infinity
+    private enum InputState { case reliable, fast, failed }
+    private var inputState = InputState.reliable
+    enum Suspension { case inactive, disconnected }
+    private var suspensions = Set<Suspension>()
     private(set) var statsChannel: LKRTCDataChannel?
     private var senders = (0..<4).map { PadSender(index: $0) }
     private var gathered: CheckedContinuation<Void, Never>?
@@ -82,6 +93,8 @@ final class Session: NSObject {
             pc.addTransceiver(of: .video, init: recv)
             pc.addTransceiver(of: .audio, init: recv)
             input = pc.dataChannel(forLabel: "input", configuration: reliable)
+            fast = pc.dataChannel(forLabel: "input-fast", configuration: lossy)
+            fast?.delegate = self
             move = pc.dataChannel(forLabel: "move", configuration: lossy)
             statsChannel = pc.dataChannel(forLabel: "stats", configuration: lossy)
             input?.delegate = self
@@ -135,6 +148,10 @@ final class Session: NSObject {
         pads?.delegate = nil
         buttons?.delegate = nil
         input?.delegate = nil
+        fast?.delegate = nil
+        inputState = .failed
+        cancelFlush()
+        inputQueue.close()
         move?.delegate = nil
         pc?.close()
         pc = nil
@@ -143,10 +160,117 @@ final class Session: NSObject {
 
     // MARK: sending
 
+    /// Input uses the fast channel once the host has announced that it reads
+    /// it, which older hosts never do. Pasted text stays reliable, and the
+    /// paste event waits for it on the host.
     func send(_ channel: LKRTCDataChannel?, _ message: [String: Any]) {
-        guard let channel, channel.readyState == .open,
-              let data = try? JSONSerialization.data(withJSONObject: message) else { return }
-        channel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
+        guard let channel, channel.readyState == .open else { return }
+        if channel === input {
+            if suspensions.isEmpty { sendInput(message) }
+        } else if channel !== move || suspensions.isEmpty {
+            _ = write(channel, message)
+        }
+    }
+
+    private func sendInput(_ message: [String: Any]) {
+        guard let input, input.readyState == .open else { return }
+        guard inputState != .reliable else {
+            _ = write(input, message)
+            return
+        }
+        guard inputState == .fast else { return }
+        var event = message
+        if message["t"] as? String == "paste" {
+            guard inputQueue.canPaste else { return } // the request times out
+            var text = message
+            text["t"] = "paste-text"
+            text["g"] = inputQueue.generation
+            guard write(input, text) else { return failInput() }
+            event["c"] = nil
+        }
+        let now = CACurrentMediaTime()
+        guard let due = inputQueue.push(event, at: now) else { return failInput() }
+        scheduleFlush(at: due, now: now)
+    }
+
+    /// Drops what's still queued, so that it doesn't run later at a different
+    /// screen, and all input until it's resumed. Packets that WebRTC already
+    /// has can still arrive. While the app is inactive, a reset still goes out
+    /// so that the host lets go of held keys. Nothing does while disconnected.
+    func suspendInput(_ reason: Suspension) {
+        suspensions.insert(reason)
+        restartInput()
+    }
+
+    /// The host may have let go of everything meanwhile, so start again.
+    func resumeInput(_ reason: Suspension) {
+        if suspensions.remove(reason) != nil { restartInput() }
+    }
+
+    private func restartInput() {
+        if inputState == .fast {
+            cancelFlush()
+            inputQueue.restart()
+        }
+        if !suspensions.contains(.disconnected) { sendInput(["t": "reset"]) }
+    }
+
+    private func write(_ channel: LKRTCDataChannel, _ message: [String: Any]) -> Bool {
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return false }
+        return channel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
+    }
+
+    /// Input already sent on the reliable channel comes before the stream.
+    private func startFastInput() {
+        guard fastAnnounced, inputState == .reliable, fast?.readyState == .open,
+              let input, input.readyState == .open, write(input, ["t": "input-start"]) else { return }
+        inputState = .fast
+    }
+
+    /// The host drops what it hasn't applied. Reconnect rather than skip it.
+    private func failInput() {
+        guard inputState != .failed else { return }
+        inputState = .failed
+        cancelFlush()
+        inputQueue.close()
+        delegate?.session(self, didChange: .failed)
+    }
+
+    private func cancelFlush() {
+        flushTimer?.cancel()
+        flushTimer = nil
+        flushDue = .infinity
+    }
+
+    /// Brings the next flush forward if needed, but never puts it off.
+    private func scheduleFlush(at due: Double, now: Double) {
+        guard due < flushDue else { return }
+        if due <= now { return flushInput() }
+        cancelFlush()
+        flushDue = due
+        let work = DispatchWorkItem { [weak self] in self?.flushInput() }
+        flushTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.001, due - now), execute: work)
+    }
+
+    private func flushInput() {
+        cancelFlush()
+        guard inputState == .fast, inputQueue.pending else { return }
+        // While suspended there's only a reset to deliver. Resuming sends another
+        // and notices if the channel is gone, so don't reconnect meanwhile.
+        guard let fast, fast.readyState == .open else {
+            if suspensions.isEmpty { failInput() }
+            return
+        }
+        let now = CACurrentMediaTime()
+        let congested = fast.bufferedAmount >= UInt64(2 * InputQueue.maxPacket)
+        guard let next = inputQueue.flush(at: now, congested: congested, send: {
+            fast.sendData(LKRTCDataBuffer(data: $0, isBinary: false))
+        }) else {
+            if suspensions.isEmpty { failInput() }
+            return
+        }
+        scheduleFlush(at: max(next, now + 0.001), now: now)
     }
 
     var padTiming = PadTiming()
@@ -254,6 +378,17 @@ extension Session: LKRTCDataChannelDelegate {
         if dataChannel === input, dataChannel.readyState == .open {
             DispatchQueue.main.async { self.delegate?.sessionInputOpened(self) }
         }
+        if dataChannel === fast {
+            let state = dataChannel.readyState
+            DispatchQueue.main.async {
+                if state == .open { self.startFastInput() }
+                // An old host may refuse the channel. Input stays reliable then.
+                if state == .closed && self.inputState == .fast { self.failInput() }
+            }
+        }
+        if dataChannel === input, dataChannel.readyState == .closed {
+            DispatchQueue.main.async { self.failInput() }
+        }
     }
 
     func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {
@@ -265,8 +400,31 @@ extension Session: LKRTCDataChannelDelegate {
                 return
             }
         }
+        if dataChannel === fast {
+            let received = CACurrentMediaTime()
+            guard let msg = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
+            DispatchQueue.main.async {
+                guard self.inputState == .fast else { return }
+                switch self.inputQueue.ack(msg, at: received) {
+                case .nothing: break
+                // Drops a stale deadline if that was all, and moves the window.
+                case .progress: self.flushInput()
+                case .restarted:
+                    self.cancelFlush()
+                    if self.suspensions.isEmpty { self.delegate?.sessionInputRestarted(self) }
+                }
+            }
+            return
+        }
         guard dataChannel === input || (source.kind == .controller && dataChannel === buttons),
               let obj = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
+        if obj["t"] as? String == "input-ready" {
+            DispatchQueue.main.async {
+                self.fastAnnounced = true
+                self.startFastInput()
+            }
+            return
+        }
         DispatchQueue.main.async { self.delegate?.session(self, didReceiveControl: obj) }
     }
 

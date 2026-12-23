@@ -137,12 +137,14 @@ final class StreamViewController: GCEventViewController {
         observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.suspended = true
             self?.updateSelectGestures()
+            self?.session?.suspendInput(.inactive) // before queueing another reset
             self?.releaseAll()
             self?.pendingClipboard = nil
             self?.clipboard = ""
         })
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.suspended = false
+            self?.resumeInput(.inactive)
             self?.updateSelectGestures()
         })
         GCController.controllers().forEach(attach)
@@ -206,6 +208,7 @@ final class StreamViewController: GCEventViewController {
         let s = Session(api: api, source: source, options: options)
         s.delegate = self
         session = s
+        if suspended { s.suspendInput(.inactive) }
         Task { @MainActor [weak self] in
             guard self?.session === s else { return }
             do {
@@ -336,14 +339,25 @@ final class StreamViewController: GCEventViewController {
 
     private func releaseAll(keepPads: Bool = false) {
         stopHaptics()
+        if controllerOnly || options.forwardPads {
+            for i in padIndex.values { session?.gamepad(i, keepPads ? .neutral : nil, at: CACurrentMediaTime()) }
+        }
+        releaseInput()
+    }
+
+    /// Everything but gamepads, which don't depend on the input stream.
+    private func releaseInput() {
         repeatKey = nil
         pendingMove = nil
         scrolling = false
         leftHeld = false
-        if controllerOnly || options.forwardPads {
-            for i in padIndex.values { session?.gamepad(i, keepPads ? .neutral : nil, at: CACurrentMediaTime()) }
-        }
         session?.send(session?.input, ["t": "reset"])
+    }
+
+    private func resumeInput(_ reason: Session.Suspension) {
+        releaseInput() // forget keys pressed meanwhile
+        session?.resumeInput(reason)
+        resizeWindow() // the host may have missed one
     }
 
     // MARK: cursor shapes
@@ -908,6 +922,12 @@ extension StreamViewController: SessionDelegate {
         if s === session { resizeWindow() }
     }
 
+    func sessionInputRestarted(_ s: Session) {
+        guard s === session else { return }
+        releaseInput()
+        resizeWindow()
+    }
+
     func session(_ s: Session, didReceive video: LKRTCVideoTrack) {
         guard s === session else { return }
         videoTrack = video
@@ -920,6 +940,7 @@ extension StreamViewController: SessionDelegate {
         if state != .connected { stopHaptics() }
         switch state {
         case .connected:
+            resumeInput(.disconnected)
             toast(controllerOnly ? "Gamepad Only · " + api.server.name + "\nPress Back to disconnect" : nil)
         case .failed:
             toast("Connection failed — reconnecting…")
@@ -928,6 +949,8 @@ extension StreamViewController: SessionDelegate {
                 self.reconnect()
             }
         case .disconnected:
+            s.suspendInput(.disconnected) // the host lets go of everything too
+            releaseInput()
             toast("Connection lost — reconnecting…")
             // "disconnected" often heals by itself; give it a moment.
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in

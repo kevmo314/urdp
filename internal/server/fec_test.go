@@ -3,9 +3,12 @@ package server
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/flexfec"
+	"github.com/pion/interceptor/pkg/rtpfb"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 )
 
@@ -18,7 +21,9 @@ func (c *packetLog) Write(h *rtp.Header, _ []byte, _ interceptor.Attributes) (in
 
 func TestFrameFEC(t *testing.T) {
 	const media, repair = 1111, 2222
-	f, _ := frameFECFactory{}.NewInterceptor("")
+	// A nearby viewer whose link was recently congested gets the minimum of 10%.
+	d := &deliveryMonitor{link: linkQuality{capBps: 20_000_000, rtt: time.Millisecond, unstable: true}}
+	f, _ := frameFECFactory{d}.NewInterceptor("")
 	out := &packetLog{}
 	w := f.BindLocalStream(&interceptor.StreamInfo{
 		SSRC: media, MimeType: "video/VP9", PayloadTypeForwardErrorCorrection: FlexFECPayloadType, SSRCForwardErrorCorrection: repair,
@@ -74,40 +79,82 @@ func TestFrameFEC(t *testing.T) {
 	if m, r := count(); m != 1 || r != 0 {
 		t.Fatalf("retransmission: %d media, %d repair; want 1, 0", m, r)
 	}
-	// Loss raises the overhead: at 10% loss, 20 packets get ceil(20*0.3)=6.
+	// Without transport-cc, loss in receiver reports raises the overhead.
 	f.(*frameFEC).loss[media].loss = 0.10
 	send(20, 400)
-	if _, r := count(); r != 6 {
-		t.Fatalf("at 10%% loss: %d repair packets, want 6", r)
+	if _, r := count(); r <= 2 {
+		t.Fatalf("at 10%% loss: %d repair packets, want more than 2", r)
 	}
+	send(10, 450)
+	_, alone := count()
 	// A frame abandoned partway has no marker. The next frame's repair
-	// packets must not cover it: ceil(10*0.3)=3, not 6 for all 20.
+	// packets must not cover it, so it gets as many as it would alone.
 	for range 10 {
 		w.Write(&rtp.Header{Version: 2, SSRC: media, SequenceNumber: seq, Timestamp: 500, PayloadType: 102}, make([]byte, 1000), nil)
 		seq++
 	}
 	send(10, 600)
-	if m, r := count(); m != 20 || r != 3 {
-		t.Fatalf("after a partial frame: %d media, %d repair; want 20, 3", m, r)
+	if m, r := count(); m != 20 || r != alone {
+		t.Fatalf("after a partial frame: %d media, %d repair; want 20, %d", m, r, alone)
 	}
 }
 
-func TestFECCount(t *testing.T) {
+func TestFECLayout(t *testing.T) {
+	const ms = time.Millisecond
 	for _, c := range []struct {
-		n    int
-		loss float64
-		want uint32
-	}{{1, 0, 1}, {10, 0, 1}, {48, 0, 5}, {48, 0.05, 10}, {48, 0.5, 24}} {
-		if got := fecCount(c.n, c.loss); got != c.want {
-			t.Errorf("fecCount(%d, %g) = %d, want %d", c.n, c.loss, got, c.want)
+		name     string
+		n        int
+		link     linkQuality
+		min, max int
+	}{
+		{"clean and near", 40, linkQuality{rtt: 2 * ms}, 0, 1},
+		{"clean and far", 40, linkQuality{rtt: 100 * ms}, 1, 3},
+		{"lossy and near", 40, linkQuality{rtt: 2 * ms, loss: 0.01}, 1, 3},
+		{"lossy and far", 40, linkQuality{rtt: 100 * ms, loss: 0.01}, 10, 20},
+		{"one packet", 1, linkQuality{rtt: 100 * ms, loss: 0.01}, 1, 1},
+		{"recently congested", 40, linkQuality{rtt: 2 * ms, unstable: true}, 4, 4},
+		{"congested", 40, linkQuality{rtt: 100 * ms, loss: 0.2, unstable: true, congested: true}, 4, 4},
+	} {
+		c.link.capBps = 20_000_000
+		if got := fecLayout(c.n, 1200, c.link).packets(); got < c.min || got > c.max {
+			t.Errorf("%s: %d repair packets for %d, want %d to %d", c.name, got, c.n, c.min, c.max)
 		}
+	}
+}
+
+// Losses while a queue stands are overflow, not a reason to send more.
+func TestLinkLoss(t *testing.T) {
+	d := deliveryMonitor{video: 1}
+	sent, arrived, seq := time.Unix(1800000000, 0), time.Time{}.Add(time.Hour), uint16(0)
+	feed := func(n int, queue time.Duration, lossEvery int) linkQuality {
+		for i := range n {
+			sent, arrived = sent.Add(time.Millisecond), arrived.Add(time.Millisecond)
+			p := rtpfb.PacketReport{IsTWCC: true, SSRC: 1, TWCCSequenceNumber: seq, Departure: sent}
+			if i%lossEvery != lossEvery-1 {
+				p.Arrived, p.Arrival = true, arrived.Add(queue)
+			}
+			d.observe(rtpfb.Report{PacketReports: []rtpfb.PacketReport{p}}, []rtcp.Packet{&rtcp.TransportLayerCC{BaseSequenceNumber: seq, PacketStatusCount: 1}})
+			seq++
+		}
+		return d.linkQuality()
+	}
+	feed(500, 0, 1000)
+	if l := feed(500, 80*time.Millisecond, 5); l.loss != 0 {
+		t.Fatalf("overflow counted as %v loss", l.loss)
+	}
+	if l := feed(1000, 0, 20); l.loss < 0.03 || l.loss > 0.07 {
+		t.Fatalf("5%% loss after the queue drained: %v", l.loss)
+	}
+	d.link.media, d.link.repair = 8000, 2000
+	if got := d.budget(10_000_000, 20_000_000, false, false); got != 8_000_000 {
+		t.Errorf("%d of a 10M cap left for video, want 8M", got)
 	}
 }
 
 func TestH26xFEC(t *testing.T) {
 	for _, mime := range []string{"video/H264", "video/H265"} {
 		t.Run(mime, func(t *testing.T) {
-			f, _ := frameFECFactory{}.NewInterceptor("")
+			f, _ := frameFECFactory{&deliveryMonitor{link: linkQuality{unstable: true}}}.NewInterceptor("")
 			info := &interceptor.StreamInfo{SSRC: 1, MimeType: mime}
 			out := &packetLog{}
 			if f.BindLocalStream(info, out) != out {

@@ -9,10 +9,10 @@ export function setupCompanion() {
   const status = document.getElementById('input-status');
   const touch = new Trackpad();
   const buttons = new Set(), keys = new Set();
-  let channel, active = false, pending = false, capturing = false;
+  let channel, sender, active = false, pending = false, capturing = false;
   const locked = () => document.pointerLockElement === pad;
   function send(event) {
-    if (channel?.readyState === 'open') channel.send(JSON.stringify(event));
+    sender?.send(event);
   }
   function draw() {
     pad.classList.toggle('active', active);
@@ -93,8 +93,8 @@ export function setupCompanion() {
     e.preventDefault();
     send({ t: 'ku', c: e.code });
   };
-  // Coalesce motion on the reliable channel. Buttons carry their position
-  // so a delayed move cannot overtake a click or a release.
+  // Coalesce motion while the reliable channel is backed up. Buttons carry
+  // their position so a delayed move cannot overtake a click or a release.
   function flush() {
     if (!pending || channel?.bufferedAmount >= 256) return;
     pending = false;
@@ -156,16 +156,18 @@ export function setupCompanion() {
   };
   pad.onpointercancel = stop;
   pad.onclick = e => { if (!active && e.detail === 0) start(false); };
-  return dc => {
+  return (dc, input) => {
     stop();
     targets([]);
     status.textContent = '';
     channel = dc;
+    sender = input;
     if (!dc) return;
     dc.onbufferedamountlow = flush;
     dc.onmessage = e => {
       if (channel !== dc) return;
       const msg = JSON.parse(e.data);
+      if (msg.t === 'input-ready') sender.ready();
       if (msg.t === 'targets') targets(msg.ids);
       if (msg.t === 'notice') { stop(); status.textContent = msg.msg; }
     };

@@ -55,7 +55,9 @@ func TestPacedChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	ir := &interceptor.Registry{}
-	ir.Add(frameFECFactory{})
+	delivery := &deliveryMonitor{}
+	delivery.link = linkQuality{measured: true, loss: 0.05, burst: 1, rtt: 40 * time.Millisecond, capBps: 5_000_000}
+	ir.Add(frameFECFactory{delivery})
 	ir.Add(nacks)
 	ir.Add(newVideoPacer(1_000_000)) // sends at 2.5 Mbit/s
 	chain, err := ir.Build("viewer")
@@ -157,7 +159,7 @@ func TestPacerKeepsUpWithEncoder(t *testing.T) {
 	defer i.Close()
 	p := &pipeline{viewers: map[*session]*viewerRate{}}
 	p.opts.BitrateKbps = minBitrate / 1000
-	p.addViewer(nil, &repairBWE{BandwidthEstimator: &fixedBWE{bps: minBitrate}, pacer: pacer})
+	p.addViewer(nil, &repairBWE{BandwidthEstimator: &fixedBWE{bps: minBitrate}, delivery: &deliveryMonitor{}, pacer: pacer})
 	p.targetKbps(encoder)
 
 	var delay atomic.Int64 // of the last packet sent
