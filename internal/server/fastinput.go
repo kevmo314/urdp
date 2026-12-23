@@ -72,7 +72,9 @@ type inputChannel interface {
 // because the viewer may be cut off, it moves to the next one, drops
 // everything from older ones and says so in its acknowledgements. A viewer
 // that hears of a newer generation, or starts a newer one itself, discards
-// what it hasn't seen applied and starts again at sequence 1.
+// what it hasn't seen applied and starts again at sequence 1. Until the host
+// has noticed an interruption itself or heard of one, packets sent before it
+// still apply.
 //
 // Pion reports what happens to the two channels from separate goroutines, in
 // any order. All of it is serialized by mu, the owner's lock:
