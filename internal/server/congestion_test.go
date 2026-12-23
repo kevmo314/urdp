@@ -245,3 +245,42 @@ func TestLossWindowRandom(t *testing.T) {
 		t.Errorf("one-sided test: %d reports with loss, %d without", marked, unmarked)
 	}
 }
+
+// The video and audio RTCP readers share the monitor, so a report can be
+// observed after a later one. It must not join that one's window, nor make
+// loss seen since look older.
+func TestLossWindowReversed(t *testing.T) {
+	start := time.Now()
+	burst := func(s float64, n, lost int) (time.Time, []rtpfb.PacketReport) {
+		at := start.Add(time.Duration(s * float64(time.Second)))
+		var pkts []rtpfb.PacketReport
+		for i := range n {
+			pkts = append(pkts, rtpfb.PacketReport{
+				IsTWCC: true, SSRC: 1, Size: 1000, TWCCSequenceNumber: uint16(int(s)*1000 + i),
+				Arrived: i >= lost, Departure: at, Arrival: at,
+			})
+		}
+		return at, pkts
+	}
+	for _, tc := range []struct {
+		name                       string
+		laterN, laterLost, n, lost int
+		want                       float64
+	}{
+		{"loss diluted by the later window", 200, 0, 40, 10, 1},
+		{"too few packets in either", 10, 2, 10, 0, 0},
+		{"loss in both", 40, 10, 40, 10, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := deliveryMonitor{video: 1} // no window yet
+			at, pkts := burst(6, tc.laterN, tc.laterLost)
+			reportLoss(&d, at, pkts)
+			at, pkts = burst(1, tc.n, tc.lost)
+			reportLoss(&d, at, pkts)
+			got := d.lastLoss()
+			if tc.want == 0 && !got.IsZero() || tc.want != 0 && !got.Equal(start.Add(time.Duration(tc.want*float64(time.Second)))) {
+				t.Errorf("loss seen at %v, want %vs", got.Sub(start), tc.want)
+			}
+		})
+	}
+}
