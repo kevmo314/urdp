@@ -610,20 +610,19 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
 			connected.Store(true)
-			sess.restartingSince.Store(0)
-			s.pauseCompanions(sess, false)
 		case webrtc.PeerConnectionStateDisconnected:
 			// The viewer can't lift a key now, and may come back to this
 			// same session.
 			sess.stream.restarted()
 			sess.pads.center()
-			s.pauseCompanions(sess, true)
+			s.pathChanged(sess)
 		}
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
 			// Only now can this viewer receive anything; an IDR sent
 			// earlier was dropped, and a static screen sends nothing else.
 			p.keyframe.Store(true)
+			s.pathChanged(sess)
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
 			sess.stream.end()
 			sess.closeUSB()
@@ -671,6 +670,10 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	return &viewerAnswer{SessionDescription: *answer, Restart: sess.restartToken}, nil
 }
 
+// gatherTimeout leaves a viewer that restarts ICE time to connect before the
+// session ends.
+const gatherTimeout = 3 * time.Second
+
 func answerOffer(pc *webrtc.PeerConnection, offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {
 	if err := pc.SetRemoteDescription(offer); err != nil {
 		return nil, err
@@ -685,10 +688,14 @@ func answerOffer(pc *webrtc.PeerConnection, offer webrtc.SessionDescription) (*w
 	}
 	select {
 	case <-gathered:
-	case <-time.After(5 * time.Second):
-		return nil, errors.New("ICE gathering timed out")
+	case <-time.After(gatherTimeout):
+		// A STUN server isn't answering. The other candidates may do.
 	}
-	return pc.LocalDescription(), nil
+	local := pc.LocalDescription()
+	if local == nil || !strings.Contains(local.SDP, "\na=candidate:") {
+		return nil, errors.New("no ICE candidates")
+	}
+	return local, nil
 }
 
 // readRTCP drains RTCP (required for interceptors to run) and turns

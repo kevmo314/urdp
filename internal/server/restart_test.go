@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -235,6 +236,17 @@ func TestRestartOnlyChangesICE(t *testing.T) {
 	refuse("only unused credentials changed", same[:i]+"a=ice-pwd:0123456789012345678901234\r\n"+candidate(1)+same[i+strings.Index(same[i:], "\r\n")+2:])
 	refuse("no credentials", regexp.MustCompile(`a=ice-(ufrag|pwd):\S+\r\n`).ReplaceAllString(sdp, ""))
 	refuse("no password", regexp.MustCompile(`a=ice-pwd:\S+\r\n`).ReplaceAllString(sdp, ""))
+	for what, bad := range map[string]string{
+		"short ufrag":     "a=ice-ufrag:abc\r\n",
+		"long ufrag":      "a=ice-ufrag:" + strings.Repeat("a", 257) + "\r\n",
+		"bad ufrag":       "a=ice-ufrag:abcd:efgh\r\n",
+		"short password":  "a=ice-pwd:" + strings.Repeat("a", 21) + "\r\n",
+		"long password":   "a=ice-pwd:" + strings.Repeat("a", 257) + "\r\n",
+		"spaced password": "a=ice-pwd:" + strings.Repeat("a ", 20) + "\r\n",
+	} {
+		name, _, _ := strings.Cut(bad, ":")
+		refuse(what, regexp.MustCompile(name+`:\S+\r\n`).ReplaceAllString(sdp, bad))
+	}
 	video := sdp[strings.Index(sdp, "m=video"):]
 	if end := strings.Index(video[1:], "m="); end >= 0 {
 		video = video[:end+1]
@@ -330,6 +342,11 @@ func TestRestartLetsGo(t *testing.T) {
 	}
 	v.keys("KeyA", "KeyA")
 	held(0)
+	// The old path's last report comes late.
+	v.s.pathChanged(v.session())
+	if v.session().restartingSince.Load() == 0 {
+		t.Error("the old path ended the restart")
+	}
 	v.s.cursorMu.Lock()
 	paused := v.session().cursorPaused
 	v.s.cursorMu.Unlock()
@@ -346,4 +363,29 @@ func TestRestartLetsGo(t *testing.T) {
 		defer v.s.cursorMu.Unlock()
 		return !v.session().cursorPaused
 	})
+}
+
+// A STUN server that stops answering must not cost the viewer its session.
+func TestRestartWithDeadSTUN(t *testing.T) {
+	stun, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stun.Close()
+	v := newRestartViewer(t, func(c *Config) {
+		c.ICEServers = []webrtc.ICEServer{{URLs: []string{"stun:" + stun.LocalAddr().String()}}}
+	})
+	start := time.Now()
+	status, answer := v.restart(v.offer(true), 1)
+	if status != http.StatusOK {
+		t.Fatalf("restart: %d", status)
+	}
+	if d := time.Since(start); d > gatherTimeout+time.Second {
+		t.Errorf("answered after %v", d)
+	}
+	v.answer(answer)
+	sess := v.session()
+	waitFor(t, "connection", func() bool { return sess.restartingSince.Load() == 0 })
+	v.send(v.dc, `{"t":"kd","c":"KeyA"}`)
+	v.keys("KeyA")
 }
