@@ -271,6 +271,7 @@ For a single display or window, the pipeline switches ScreenCaptureKit to IOSurf
 - The answer SDP includes all candidates, so no trickle-ICE signaling is needed. For LAN use no STUN/TURN is required. For NAT traversal, use `-stun stun:stun.l.google.com:19302`.
 - The server also advertises loopback candidates. A browser on the same host can then connect even where host-IP UDP is firewalled, for example WSL2 mirrored networking.
 - Behind 1:1 NAT (cloud VMs, containers), use `-nat1to1 <public-ip>`.
+- Linux and macOS hosts mark stream packets with DSCP AF41 (interactive video), which can put them in a higher-priority Wi-Fi or router queue. Many internet paths ignore or clear the mark. Use `-dscp 0` to disable it or `-dscp <0-63>` to choose another class. Windows hosts don't mark packets.
 
 ## Security
 
