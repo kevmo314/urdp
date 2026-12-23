@@ -36,9 +36,9 @@ static void bgra_to_i420(const uint8_t *restrict src, int stride, int w, int h,
 	}
 }
 
-// A 100ms VBV buffer bounds how big a burst (e.g. a keyframe) can be, and
-// so how long it occupies the link, at some cost to keyframe quality.
-static int vbv_buffer(int kbps) { return kbps / 10; }
+// The VBV buffer bounds how big a burst (e.g. a keyframe) can be, and so how
+// long it occupies the link, at some cost to keyframe quality.
+static int vbv_buffer(int kbps, int ms) { return (int)((int64_t)kbps * ms / 1000); }
 
 // One finished NAL. x264 runs its slices in parallel, so they arrive from
 // several threads in any order; enc_next hands them out in stream order.
@@ -95,7 +95,7 @@ static void on_nalu(x264_t *h, x264_nal_t *nal, void *opaque) {
 	pthread_mutex_unlock(&e->mu);
 }
 
-static enc *enc_open(int w, int h, int fps, int kbps, int keyint, int threads, int sliced) {
+static enc *enc_open(int w, int h, int fps, int kbps, int buffer_ms, int keyint, int threads, int sliced) {
 	x264_param_t p;
 	if (x264_param_default_preset(&p, "ultrafast", "zerolatency") < 0) return NULL;
 	p.i_width = w;
@@ -120,7 +120,7 @@ static enc *enc_open(int w, int h, int fps, int kbps, int keyint, int threads, i
 	p.rc.i_rc_method = X264_RC_CRF;
 	p.rc.f_rf_constant = 23;
 	p.rc.i_vbv_max_bitrate = kbps;
-	p.rc.i_vbv_buffer_size = vbv_buffer(kbps);
+	p.rc.i_vbv_buffer_size = vbv_buffer(kbps, buffer_ms);
 	p.vui.b_fullrange = 0;
 	p.vui.i_colorprim = 1;
 	p.vui.i_transfer = 1;
@@ -232,11 +232,11 @@ static int enc_next(enc *e, uint8_t **out, int *last) {
 	return size;
 }
 
-static int enc_set_bitrate(enc *e, int kbps) {
+static int enc_set_rate(enc *e, int kbps, int buffer_ms) {
 	x264_param_t p;
 	x264_encoder_parameters(e->h, &p);
 	p.rc.i_vbv_max_bitrate = kbps;
-	p.rc.i_vbv_buffer_size = vbv_buffer(kbps);
+	p.rc.i_vbv_buffer_size = vbv_buffer(kbps, buffer_ms);
 	return x264_encoder_reconfig(e->h, &p);
 }
 
@@ -264,6 +264,8 @@ type x264Encoder struct {
 	e    *C.enc
 	w, h int
 	opts Options
+	// Current rate ceiling and VBV size.
+	kbps, bufferMs int
 	// primed is set once the input picture holds a complete frame, after
 	// which frames with dirty rectangles only need those converted.
 	primed bool
@@ -288,19 +290,25 @@ func openX264(w, h int, o Options, sliced bool) (*x264Encoder, error) {
 		return nil, err
 	}
 	threads := min(runtime.NumCPU(), 6)
-	e := C.enc_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(o.FPS*o.KeyintSeconds), C.int(threads), cbool(sliced))
+	e := C.enc_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), DefaultBufferMs, C.int(o.FPS*o.KeyintSeconds), C.int(threads), cbool(sliced))
 	if e == nil {
 		return nil, errors.New("encoder: x264_encoder_open failed")
 	}
-	return &x264Encoder{e: e, w: w, h: h, opts: o, sliced: sliced}, nil
+	return &x264Encoder{e: e, w: w, h: h, opts: o, sliced: sliced, kbps: o.BitrateKbps, bufferMs: DefaultBufferMs}, nil
 }
 
 // SetBitrate changes the VBV ceiling on the fly, e.g. in response to
 // congestion control.
-func (e *x264Encoder) SetBitrate(kbps int) error {
-	if C.enc_set_bitrate(e.e, C.int(kbps)) < 0 {
+func (e *x264Encoder) SetBitrate(kbps int) error { return e.setRate(kbps, e.bufferMs) }
+
+// SetBufferMs resizes the VBV buffer.
+func (e *x264Encoder) SetBufferMs(ms int) error { return e.setRate(e.kbps, ms) }
+
+func (e *x264Encoder) setRate(kbps, bufferMs int) error {
+	if C.enc_set_rate(e.e, C.int(kbps), C.int(bufferMs)) < 0 {
 		return errors.New("encoder: x264_encoder_reconfig failed")
 	}
+	e.kbps, e.bufferMs = kbps, bufferMs
 	return nil
 }
 
