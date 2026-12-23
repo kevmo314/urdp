@@ -25,7 +25,9 @@ var checkSendBuffer sync.Once
 // is full. A socket's default buffer is the same size, so it can fill first.
 // Writes then block, and with them the encoder loop all viewers share.
 func growSendBuffer(c *net.UDPConn) {
-	_ = c.SetWriteBuffer(sendBuffer)
+	if sendBufferSize(c) < 2*sendBuffer { // the host's default may be larger
+		_ = c.SetWriteBuffer(sendBuffer)
+	}
 	checkSendBuffer.Do(func() {
 		if size, queue := sendBufferSize(c), neighborQueue(); size > 0 && size <= queue {
 			log.Printf("UDP send buffer is %d bytes, and the kernel queues %d for an unreachable viewer: one that vanishes may freeze others. Lower net.ipv4.neigh.*.unres_qlen_bytes.", size, queue)

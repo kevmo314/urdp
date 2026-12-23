@@ -11,22 +11,30 @@ import (
 	"time"
 )
 
-func TestSendBufferExceedsNeighborQueue(t *testing.T) {
-	queue := neighborQueue()
-	if queue == 0 {
-		t.Skip("no neighbor queue limit")
-	}
+func TestSendBufferOnlyGrows(t *testing.T) {
 	n, err := newMarkedNet(0) // as with -dscp 0
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := n.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	conn, err := n.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	if size := sendBufferSize(c.(*net.UDPConn)); size <= queue {
-		t.Errorf("send buffer %d, want more than the neighbor queue's %d", size, queue)
+	defer conn.Close()
+	c := conn.(*net.UDPConn)
+	size := sendBufferSize(c)
+	if err := c.SetWriteBuffer(4 * sendBuffer); err != nil {
+		t.Fatal(err)
+	}
+	larger := sendBufferSize(c)
+	if larger <= 2*sendBuffer {
+		t.Skipf("net.core.wmem_max allows only %d", larger)
+	}
+	if size < 2*sendBuffer {
+		t.Errorf("send buffer %d, want at least %d", size, 2*sendBuffer)
+	}
+	if growSendBuffer(c); sendBufferSize(c) != larger {
+		t.Errorf("a buffer of %d became %d", larger, sendBufferSize(c))
 	}
 }
 
@@ -76,13 +84,19 @@ func TestVanishedViewerDoesNotBlockSends(t *testing.T) {
 	// Packets of one size rarely fill the buffer to the byte.
 	buf := make([]byte, 1200)
 	var slowest time.Duration
+	queued := 0
 	for start := time.Now(); time.Since(start) < 2*time.Second; {
 		sent := time.Now()
-		_, _ = c.WriteTo(buf[:60+rand.IntN(1140)], &net.UDPAddr{IP: net.IPv4(10, 7, 0, 2), Port: 9})
+		// Once ARP gives up, a send may report the packets dropped before it.
+		w, _ := c.WriteTo(buf[:60+rand.IntN(1140)], &net.UDPAddr{IP: net.IPv4(10, 7, 0, 2), Port: 9})
+		queued += w
 		slowest = max(slowest, time.Since(sent))
 		time.Sleep(time.Millisecond)
 	}
 	if slowest > 250*time.Millisecond {
 		t.Errorf("a send blocked for %v", slowest)
+	}
+	if queue := neighborQueue(); slowest < time.Second && queued <= queue {
+		t.Errorf("only %d bytes sent, too few to fill the queue of %d", queued, queue)
 	}
 }
