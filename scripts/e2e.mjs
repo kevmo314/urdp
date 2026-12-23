@@ -45,15 +45,19 @@ const evaluate = (expression) => new Promise((r) => {
 await sleep(1500);
 await evaluate("document.getElementById('start').click()");
 const p50s = [];
+const transport = new URL(url).searchParams.get('transport');
+let used = !transport;
 for (let i = 0; i < +secs; i++) {
   await sleep(1000);
   const stats = await evaluate("document.getElementById('stats').textContent");
   console.log(stats?.replace(/\n/g, ' | '));
+  used ||= stats?.includes(`/${transport} `);
   const m = /e2e p50 (\d+)ms/.exec(stats ?? '');
   if (m) p50s.push(+m[1]);
 }
 const width = await evaluate("document.getElementById('video').videoWidth");
 if (!width) { console.error('no video decoded'); await done(1); }
+if (!used) { console.error(`fell back from transport=${transport}`); await done(1); }
 if (!p50s.length) { console.error('latency probe produced no samples'); await done(1); }
 const median = p50s.sort((a, b) => a - b)[p50s.length >> 1];
 console.log(`median e2e p50: ${median}ms (ceiling ${maxP50}ms)`);

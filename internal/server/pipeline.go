@@ -21,6 +21,7 @@ import (
 // every viewer through a shared track.
 type pipeline struct {
 	id    string
+	key   string // in Server.pipelines
 	src   capture.Source
 	codec encoder.Codec
 	track *webrtc.TrackLocalStaticRTP
@@ -36,6 +37,9 @@ type pipeline struct {
 
 	viewersMu sync.Mutex
 	viewers   map[*session]*viewerRate
+
+	// link, if set, carries this pipeline's only viewer instead of track.
+	link *frameLink
 }
 
 // minBitrate is the floor congestion control may push the encoder to.
@@ -95,10 +99,13 @@ func (p *pipeline) targetKbps(sentBps int) int {
 			loss = max(0, loss-inherent)
 		}
 		var sample deliverySample
-		if b, ok := v.bwe.(*repairBWE); ok && st["cc"] != "loss-v2" {
-			sample = b.delivery.snapshot()
+		if b, ok := v.bwe.(interface{ deliverySnapshot() deliverySample }); ok && st["cc"] != "loss-v2" {
+			sample = b.deliverySnapshot()
 		}
 		target = min(target, v.rc.withDelivery(time.Now(), sample, v.bwe.GetTargetBitrate(), sentBps, st["usage"] == "overuse", loss))
+		if b, ok := v.bwe.(interface{ limitBps() int }); ok {
+			target = max(minBitrate, min(target, b.limitBps()))
+		}
 	}
 	return target / 1000
 }
@@ -122,7 +129,7 @@ type frameCounts struct {
 	sum, sq                           float64
 }
 
-func newPipeline(id string, c encoder.Codec, src capture.Source, opts encoder.Options) (*pipeline, error) {
+func newPipeline(id string, c encoder.Codec, src capture.Source, opts encoder.Options, link *frameLink) (*pipeline, error) {
 	v := lookupCodec(c)
 	track, err := webrtc.NewTrackLocalStaticRTP(
 		webrtc.RTPCodecCapability{MimeType: v.mime, ClockRate: 90000, SDPFmtpLine: v.fmtp},
@@ -133,7 +140,7 @@ func newPipeline(id string, c encoder.Codec, src capture.Source, opts encoder.Op
 	p := &pipeline{
 		id: id, codec: c, src: src, track: track, opts: opts,
 		done: make(chan struct{}), stop: make(chan struct{}),
-		viewers: map[*session]*viewerRate{},
+		viewers: map[*session]*viewerRate{}, link: link,
 	}
 	go p.run()
 	return p, nil
@@ -249,6 +256,10 @@ func (p *pipeline) run() {
 			applyCapture()
 			pendingFormat = false
 		}
+		if p.link != nil && !p.link.ready() {
+			timer.Reset(2 * time.Millisecond)
+			continue
+		}
 		captureStart := time.Now()
 		f, changed, err := p.src.Capture(interval)
 		t0 := time.Now()
@@ -265,7 +276,7 @@ func (p *pipeline) run() {
 		}
 		// Nothing new on screen: send nothing rather than re-encode an
 		// identical picture, unless a viewer needs a keyframe.
-		if !changed && (f.Pending || (enc != nil && !p.keyframe.Load())) {
+		if !changed && (f.Pending || (enc != nil && !p.keyframe.Load() && (p.link == nil || !p.link.recovering()))) {
 			counts.Unchanged++
 			timer.Reset(0)
 			continue
@@ -377,7 +388,9 @@ func (p *pipeline) run() {
 			sending += time.Since(started)
 		}
 		pts, key := t0.Sub(start).Milliseconds(), p.keyframe.Swap(false)
-		if slices, ok := enc.(interface {
+		if p.link != nil {
+			err = p.encodeLink(enc, f, pts, key, stamp, &size, &sending)
+		} else if slices, ok := enc.(interface {
 			EncodeSlices(*capture.Frame, int64, bool, func([]byte, bool)) (bool, error)
 		}); ok {
 			_, err = slices.EncodeSlices(f, pts, key, emit)
@@ -423,6 +436,33 @@ func (p *pipeline) run() {
 		}
 		p.statsMu.Unlock()
 	}
+}
+
+// encodeLink encodes one frame for the pipeline's frame link and sends it.
+func (p *pipeline) encodeLink(enc encoder.Encoder, f *capture.Frame, pts int64, key bool, stamp time.Time, size *int, sending *time.Duration) error {
+	re, ok := enc.(encoder.ReferenceEncoder)
+	ok = ok && re.SupportsReferences()
+	refs, key := p.link.plan(ok, key)
+	var data []byte
+	var isKey bool
+	var err error
+	if ok {
+		data, isKey, err = re.EncodeReferences(f, pts, key, refs)
+	} else {
+		data, isKey, err = enc.Encode(f, pts, key)
+	}
+	if err != nil || len(data) == 0 {
+		if key {
+			p.keyframe.Store(true)
+		}
+		return err
+	}
+	started := time.Now()
+	*size = len(data)
+	// A send error means the viewer is gone; its session cleans up.
+	_ = p.link.send(data, isKey, stamp)
+	*sending = time.Since(started)
+	return nil
 }
 
 // acceptsGPU reports whether enc encodes capture.Frame.GPU handles directly.

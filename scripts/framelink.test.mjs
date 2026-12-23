@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { FrameReceiver, FRAME } from '../web/assets/framelink.js';
+import { unsupported } from '../web/assets/framelink-view.js';
+
+// The Go tests drive this receiver with the real sender. These cover what
+// needs no sender.
+
+test('explains why a page cannot leave WebRTC', () => {
+  const full = { isSecureContext: true, VideoDecoder: class {}, MediaStreamTrackGenerator: class {}, WebTransport: class {} };
+  assert.equal(unsupported('wt', full), '');
+  assert.equal(unsupported('dc', { ...full, WebTransport: undefined }), '');
+  assert.match(unsupported('wt', { ...full, WebTransport: undefined }), /WebTransport/);
+  assert.match(unsupported('dc', { ...full, isSecureContext: false }), /HTTPS or localhost/);
+  assert.match(unsupported('dc', { ...full, MediaStreamTrackGenerator: undefined }), /WebCodecs/);
+  assert.match(unsupported('tcp', full), /Unknown/);
+});
+
+function packet({ seq, id, key = false, refs = [], index = 0, n = 1, k = 0, payload = [id] }) {
+  const b = new Uint8Array(26 + payload.length), v = new DataView(b.buffer);
+  b[0] = FRAME;
+  b[1] = key ? 1 : 0;
+  v.setUint16(2, seq, true);
+  v.setUint32(4, id, true);
+  v.setUint16(12, index, true);
+  v.setUint16(14, n, true);
+  v.setUint32(16, n * payload.length, true);
+  refs.forEach((r, i) => v.setUint16(20 + 2 * i, id - r, true));
+  b[24] = k;
+  b[25] = 1;
+  b.set(payload, 26);
+  return b;
+}
+const ids = (frames) => frames.map((f) => f.id);
+
+test('holds frames until their references are decoded, and skips on recovery', () => {
+  const rx = new FrameReceiver();
+  assert.deepEqual(ids(rx.receive(packet({ seq: 0, id: 1, key: true }), 0)), [1]);
+  assert.deepEqual(ids(rx.receive(packet({ seq: 2, id: 3, refs: [2] }), 1)), []);
+  assert.deepEqual(rx.missing(), [{ id: 2, indexes: [] }]);
+  // Predicted from frame 1: usable at once, and nothing is missing any more.
+  assert.deepEqual(ids(rx.receive(packet({ seq: 3, id: 4, refs: [1] }), 2)), [4]);
+  assert.deepEqual(rx.missing(), []);
+  // Frame 2 turning up late must not go back in time.
+  assert.deepEqual(ids(rx.receive(packet({ seq: 4, id: 2, refs: [1] }), 3)), []);
+  assert.equal(rx.stats.skipped, 2);
+});
+
+test('releases held frames in order once a retransmission arrives', () => {
+  const rx = new FrameReceiver();
+  rx.receive(packet({ seq: 0, id: 1, key: true }), 0);
+  rx.receive(packet({ seq: 2, id: 3, refs: [2] }), 0);
+  rx.receive(packet({ seq: 3, id: 4, refs: [3] }), 0);
+  assert.deepEqual(ids(rx.receive(packet({ seq: 4, id: 2, refs: [1] }), 0)), [2, 3, 4]);
+});
+
+test('reports packets across sequence number wraparound', () => {
+  const rx = new FrameReceiver();
+  rx.receive(packet({ seq: 65534, id: 1, key: true }), 10);
+  rx.receive(packet({ seq: 1, id: 2, refs: [1] }), 12);
+  const v = new DataView(rx.feedback(13).buffer);
+  assert.equal(v.getUint16(2, true), 65534);
+  assert.equal(v.getUint16(22, true), 4);
+  assert.deepEqual([0, 1, 2, 3].map((i) => v.getUint16(28 + 2 * i, true)), [30, 0xffff, 0xffff, 10]);
+  assert.equal(v.getUint32(4, true), 2);
+});
+
+test('ignores malformed datagrams', () => {
+  const rx = new FrameReceiver();
+  for (const b of [new Uint8Array(0), new Uint8Array(26), packet({ seq: 0, id: 1, n: 0 }), packet({ seq: 0, id: 1, index: 9 })]) {
+    assert.deepEqual(rx.receive(b, 0), []);
+  }
+});

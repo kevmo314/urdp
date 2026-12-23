@@ -7,6 +7,7 @@ import { setupHUD } from './hud.js';
 import { setupMobile } from './mobile.js';
 import { gatheringComplete, gamepadChannels } from './peer.js';
 import { GamepadForwarder } from './gamepads.js';
+import { FrameLinkView, decodableCodecs, unsupported } from './framelink-view.js';
 
 const video = document.getElementById('video');
 const gate = document.getElementById('gate');
@@ -27,6 +28,16 @@ function playAudio() {
 }
 enableAudio.onclick = playAudio;
 let pc, input, move, pads, padButtons, micSender, camSender;
+// ?transport=wt or dc receives video outside WebRTC (experimental). Any
+// failure to open it falls back to WebRTC for the rest of the visit.
+let transport = new URLSearchParams(location.search).get('transport') ?? '';
+if (transport === 'webrtc') transport = '';
+let link;
+function fallBack(reason) {
+  console.warn(`transport=${transport}: ${reason}`);
+  notify(`${reason} Using WebRTC.`);
+  transport = '';
+}
 
 function toast(msg) {
   statusEl.textContent = msg;
@@ -34,6 +45,10 @@ function toast(msg) {
 }
 
 async function connect() {
+  link?.close();
+  link = undefined;
+  const reason = transport && unsupported(transport);
+  if (reason) fallBack(reason);
   const conn = pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
   try {
     await negotiate(conn);
@@ -44,7 +59,7 @@ async function connect() {
 }
 
 async function negotiate(pc) {
-  const receivers = ['video', 'audio'].map(kind => pc.addTransceiver(kind, { direction: 'recvonly' }).receiver);
+  const receivers = (transport ? ['audio'] : ['video', 'audio']).map(kind => pc.addTransceiver(kind, { direction: 'recvonly' }).receiver);
   recorder.attach(pc, receivers, reconnect);
   // The viewer's mic and camera, sent to the host's virtual devices. They
   // start empty; toggling swaps tracks in without renegotiating.
@@ -55,6 +70,15 @@ async function negotiate(pc) {
   camSender = camTx.sender;
   for (const [sender, track] of [[micSender, micTrack], [camSender, camTrack]]) {
     if (track) sender.replaceTrack(track);
+  }
+  if (transport) {
+    const view = link = new FrameLinkView(pc, transport, (message, opened) => {
+      if (link !== view) return;
+      if (!opened) fallBack(message);
+      if (pc === window.urdpPC) reconnect();
+    });
+    video.srcObject = view.stream;
+    video.play().catch(() => {});
   }
   padError = undefined;
   ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
@@ -135,17 +159,24 @@ async function negotiate(pc) {
   const screen = pc.localDescription.sdp.split(/^m=/m).find(section => section.startsWith('video ')) ?? '';
   const offered = [...screen.matchAll(/^a=rtpmap:\d+ ([^/]+)\//gm)].map(m => m[1].toUpperCase());
   const requested = codec.toUpperCase();
-  codecWarning = ['AV1', 'H264', 'H265', 'VP8', 'VP9'].includes(requested) && !offered.includes(requested)
+  codecWarning = !transport && ['AV1', 'H264', 'H265', 'VP8', 'VP9'].includes(requested) && !offered.includes(requested)
     ? `Browser did not offer ${requested}. Using auto.` : '';
   document.getElementById('codec-warning').textContent = codecWarning;
-  const res = await fetch(`/api/offer?source=${encodeURIComponent(source)}&codec=${encodeURIComponent(codec)}&cc=${encodeURIComponent(ccEl.value)}`, {
+  const linkQuery = transport ? `&transport=${transport}&decodes=${await decodableCodecs()}` : '';
+  const res = await fetch(`/api/offer?source=${encodeURIComponent(source)}&codec=${encodeURIComponent(codec)}&cc=${encodeURIComponent(ccEl.value)}${linkQuery}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(pc.localDescription),
   });
   if (res.status === 404) return sourceGone();
-  if (!res.ok) throw new Error(await res.text());
-  await pc.setRemoteDescription(await res.json());
+  if (!res.ok) {
+    const message = await res.text();
+    if (transport) fallBack(message.trim() + '.');
+    throw new Error(message);
+  }
+  const answer = await res.json();
+  await pc.setRemoteDescription(answer);
+  if (answer.link) link?.start(answer.link);
   if (codecWarning) notify(codecWarning);
 }
 
@@ -177,6 +208,8 @@ async function sourceGone(endedByHost = false) {
   setRelativeMouse(false);
   reset();
   keyboard.close();
+  link?.close();
+  link = undefined;
   pc?.close();
   pc = undefined;
   video.srcObject = null;
@@ -473,10 +506,11 @@ const avgMs = (cur, old, delay, count) => {
 };
 async function updateStats() {
   if (!pc) return;
+  const linkStats = link && await link.stats();
   const r = await pc.getStats();
-  let v, a, pair, playout;
+  let v = linkStats, a, pair, playout;
   r.forEach((s) => {
-    if (s.type === 'inbound-rtp' && s.kind === 'video') v = s;
+    if (s.type === 'inbound-rtp' && s.kind === 'video' && !link) v = s;
     if (s.type === 'inbound-rtp' && s.kind === 'audio') a = s;
     if (s.type === 'media-playout') playout = s;
     if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s;
@@ -536,7 +570,7 @@ async function updateStats() {
     const dDec = v.framesDecoded - prev.framesDecoded;
     const dec = dDec > 0 ? ((v.totalDecodeTime - prev.totalDecodeTime) / dDec) * 1000 : 0;
     const rtt = pair?.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : NaN;
-    const codec = r.get(v.codecId)?.mimeType?.replace('video/', '') ?? '';
+    const codec = r.get(v.codecId)?.mimeType?.replace('video/', '') ?? v.codec ?? '';
     lines.push(`${codec} ${v.frameWidth}×${v.frameHeight} ${fps.toFixed(0)}fps ${mbps.toFixed(1)}Mbps`);
     lines.push(`rtt ${rtt.toFixed(0)}ms  jitbuf ${jb.toFixed(0)}ms  dec ${dec.toFixed(1)}ms  lost ${v.packetsLost}`);
     if (a) lines.push(`audio jitbuf ${audio.jitbuf.toFixed(0)}ms  out ${(Number.isNaN(audio.playout) ? audio.output : audio.playout).toFixed(0)}ms  a/v ${avOffset.toFixed(0)}ms`);
