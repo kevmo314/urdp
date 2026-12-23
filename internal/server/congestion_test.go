@@ -109,3 +109,65 @@ func TestPathCongestion(t *testing.T) {
 		}
 	}
 }
+
+// Loss counts once, when feedback reports it, and in the burst it hit.
+func TestLossAttribution(t *testing.T) {
+	const video, repair = 1, 2
+	type burst struct {
+		at          float64
+		ssrc        uint32
+		n           int
+		first, last int // lost at the start and the end
+	}
+	start := time.Now()
+	at := func(s float64) time.Time { return start.Add(time.Duration(s * float64(time.Second))) }
+	for _, tc := range []struct {
+		name   string
+		bursts []burst
+		want   float64 // when loss was last evident, 0 for never
+	}{
+		{"lossy, idle, clean", []burst{{1, video, 40, 0, 10}, {31, video, 40, 0, 0}}, 1},
+		{"lossy, then clean in the next window", []burst{{1, video, 40, 0, 10}, {2.5, video, 40, 0, 0}}, 1},
+		{"lossy, then only repair packets", []burst{{1, video, 40, 0, 10}, {1.2, repair, 40, 0, 0}, {5, repair, 40, 0, 0}}, 1},
+		{"start of a burst", []burst{{1, video, 200, 0, 0}, {4, video, 40, 10, 0}}, 4},
+		{"start of a burst in the next window", []burst{{1, video, 200, 0, 0}, {2.5, video, 40, 10, 0}}, 2.5},
+		{"too little at the start of a burst", []burst{{1, video, 18, 0, 0}, {4, video, 100, 2, 0}}, 0},
+		{"too little at the start of the next window", []burst{{1, video, 18, 0, 0}, {2.5, video, 100, 2, 0}}, 0},
+		{"too little at the start of a big burst", []burst{{1, video, 40, 0, 0}, {4, video, 1000, 25, 0}}, 0},
+		{"whole burst, seen from its repair packets", []burst{{1, video, 40, 0, 0}, {4, video, 40, 40, 0}, {4.01, repair, 5, 0, 0}}, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := deliveryMonitor{video: video}
+			var r rtpfb.Report
+			seq, base := uint16(0), uint16(0)
+			for _, b := range tc.bursts {
+				trailing := []rtpfb.PacketReport{}
+				for i := range b.n {
+					p := rtpfb.PacketReport{
+						IsTWCC: true, SSRC: b.ssrc, Size: 1000, TWCCSequenceNumber: seq,
+						Arrived: i >= b.first && i < b.n-b.last, Departure: at(b.at), Arrival: at(b.at + 0.02),
+					}
+					seq++
+					if i >= b.n-b.last {
+						trailing = append(trailing, p)
+						continue
+					}
+					r.PacketReports = append(r.PacketReports, p)
+				}
+				// Ends with a packet of another stream, so the report covers it all.
+				r.PacketReports = append(append(r.PacketReports, trailing...), rtpfb.PacketReport{IsTWCC: true, SSRC: repair, TWCCSequenceNumber: seq, Arrived: true, Departure: at(b.at), Arrival: at(b.at + 0.02)})
+				seq++
+				r.Arrival = at(b.at)
+				d.observe(r, []rtcp.Packet{&rtcp.TransportLayerCC{BaseSequenceNumber: base, PacketStatusCount: seq - base}})
+				r.PacketReports, base = nil, seq
+			}
+			got := 0.0
+			if l := d.lastLoss(); !l.IsZero() {
+				got = l.Sub(start).Seconds()
+			}
+			if diff := got - tc.want; diff > 0.001 || diff < -0.001 {
+				t.Errorf("loss last evident at %vs, want %vs", got, tc.want)
+			}
+		})
+	}
+}
