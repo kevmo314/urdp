@@ -279,3 +279,22 @@ test('waking from sleep is not a stall, losing the channel is', () => {
   h.fast.dispatchEvent(new Event('close'));
   assert.equal(h.failed, 1);
 });
+
+test('an ICE restart is not a stall, but the host has to answer after it', () => {
+  const h = setup();
+  h.sender.send({ t: 'kd', c: 'KeyA' }); // just before the path is lost
+  h.advance(3000);
+  h.sender.pauseStall(true);
+  h.sender.send({ t: 'reset' });
+  h.advance(9000);
+  assert.equal(h.failed, 0);
+  h.fast.sent = [];
+  h.sender.pauseStall(false);
+  assert.deepEqual(h.fast.sent[0].e.map(e => e.t), ['kd', 'reset']); // at once
+  h.advance(9000);
+  assert.equal(h.failed, 0);
+  h.advance(1200);
+  assert.equal(h.failed, 1);
+  h.sender.pauseStall(false);
+  assert.deepEqual([h.failed, h.timers()], [1, 0]);
+});

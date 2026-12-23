@@ -254,6 +254,16 @@ func (s *session) rumble(i int, r vdev.Rumble) {
 	s.send(string(b))
 }
 
+// center lets go of everything while the viewer is unreachable. Its next
+// update, at most 50ms after it returns, restores what is still held.
+func (g *gamepads) center() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, p := range g.pads {
+		_ = p.Update(vdev.GamepadState{})
+	}
+}
+
 func (g *gamepads) close() {
 	g.mu.Lock()
 	defer g.mu.Unlock()

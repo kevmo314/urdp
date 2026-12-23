@@ -1,8 +1,12 @@
 package server
 
 import (
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/pion/interceptor/pkg/rtpfb"
+	"github.com/pion/rtcp"
 )
 
 func TestPathCongestion(t *testing.T) {
@@ -37,7 +41,7 @@ func TestPathCongestion(t *testing.T) {
 			{"encoder held below its limit", sample(0, 0, 100, 0), false, true, 0, true},
 		} {
 			var c pathCongestion
-			c.observe(at(0), tc.s, tc.overuse, tc.capped, tc.loss)
+			c.observe(tc.s, tc.overuse, tc.capped, tc.loss)
 			if got := c.active(at(0)); got != tc.want {
 				t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 			}
@@ -46,16 +50,16 @@ func TestPathCongestion(t *testing.T) {
 	t.Run("feedback stops while congested", func(t *testing.T) {
 		var c pathCongestion
 		for s := 0.0; s < 30; s += 0.25 { // the same sample, seen again and again
-			c.observe(at(s), sample(0, 40*time.Millisecond, 100, 0.2), true, true, 0.2)
+			c.observe(sample(0, 40*time.Millisecond, 100, 0.2), true, true, 0.2)
 		}
 		check(t, &c, 9.9, true)
 		check(t, &c, 10, false)
 	})
 	t.Run("hold restarts with new evidence", func(t *testing.T) {
 		var c pathCongestion
-		c.observe(at(0), sample(0, 40*time.Millisecond, 100, 0), false, false, 0)
-		c.observe(at(8), sample(8, 40*time.Millisecond, 100, 0), false, false, 0)
-		c.observe(at(9), sample(9, 0, 100, 0), false, false, 0)
+		c.observe(sample(0, 40*time.Millisecond, 100, 0), false, false, 0)
+		c.observe(sample(8, 40*time.Millisecond, 100, 0), false, false, 0)
+		c.observe(sample(9, 0, 100, 0), false, false, 0)
 		check(t, &c, 17.9, true)
 		check(t, &c, 18, false)
 	})
@@ -72,8 +76,36 @@ func TestPathCongestion(t *testing.T) {
 			d := sample(s, 0, 8, 0)
 			d.bps = sent
 			rc.withDelivery(at(s), d, 1_000_000, sent, false, 0)
-			c.observe(at(s), d, false, rc.cap < limit*9/10, 0)
+			c.observe(d, false, rc.cap < limit*9/10, 0)
 			check(t, &c, s, false)
 		}
 	})
+
+	// Each burst's feedback is over before the next frame looks at it, and
+	// no sample completes if they are over two seconds apart.
+	for _, gap := range []float64{1.5, 3} {
+		for _, lost := range []int{0, 1, 10} {
+			t.Run(fmt.Sprintf("%d of 40 packets lost every %vs", lost, gap), func(t *testing.T) {
+				d := deliveryMonitor{video: 1}
+				var c pathCongestion
+				for burst := range 4 {
+					sent := float64(burst) * gap
+					if burst > 0 { // when the frame is about to be encoded
+						c.mark(d.lastLoss())
+						c.observe(d.snapshot(), false, false, 0)
+						check(t, &c, sent, lost == 10)
+					}
+					var r rtpfb.Report
+					r.Arrival = at(sent + 0.05)
+					for i := range 40 {
+						r.PacketReports = append(r.PacketReports, rtpfb.PacketReport{
+							IsTWCC: true, SSRC: 1, Size: 1000, TWCCSequenceNumber: uint16(burst*40 + i),
+							Arrived: i < 20 || i >= 20+lost, Departure: at(sent), Arrival: at(sent + 0.02),
+						})
+					}
+					d.observe(r, []rtcp.Packet{&rtcp.TransportLayerCC{BaseSequenceNumber: uint16(burst * 40), PacketStatusCount: 40}})
+				}
+			})
+		}
+	}
 }

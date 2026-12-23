@@ -97,7 +97,7 @@ export class InputSender {
     if (this.fast.readyState !== 'open') return this.fail();
     const now = this.clock.now(), stalled = now - this.progress;
     // Count tries too, so waking from sleep isn't mistaken for a stall.
-    if (stalled >= STALL_MS && this.tries > 20) return this.fail();
+    if (stalled >= STALL_MS && this.tries > 20 && !this.paused) return this.fail();
     // These packets are tiny, and waiting a round trip to learn of a loss is
     // what makes it felt, so repeat the first well before that. The rest only
     // exist during bulk input: repeat those once an acknowledgement is late.
@@ -192,6 +192,16 @@ export class InputSender {
     } else {
       this.flush(); // the window moved, and an earlier deadline may apply
     }
+  }
+
+  // A stall is expected while the connection looks for a new network path.
+  // Give the host the full time again after that.
+  pauseStall(paused) {
+    this.paused = paused;
+    if (paused) return;
+    this.progress = this.clock.now();
+    this.tries = 0;
+    this.flush();
   }
 
   // The host drops what it hasn't applied and releases what's held.

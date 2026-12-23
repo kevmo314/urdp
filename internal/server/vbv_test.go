@@ -47,12 +47,24 @@ func (e *bufferEncoder) EncodeSlices(f *capture.Frame, pts int64, key bool, emit
 	return e.partialEncoder.EncodeSlices(f, pts, key, emit)
 }
 
+var bufferTests atomic.Int32
+
 // An encoder reopened during congestion starts with the small buffer, and
 // a size the encoder refused isn't reported as applied.
 func TestReopenKeepsBuffer(t *testing.T) {
+	bufferKey := func(keys chan int) int {
+		t.Helper()
+		select {
+		case ms := <-keys:
+			return ms
+		case <-time.After(5 * time.Second):
+			t.Fatal("no keyframe")
+			return 0
+		}
+	}
 	for _, fail := range []bool{false, true} {
 		keys := make(chan int, 100)
-		name := fmt.Sprintf("test-buffer-%v", fail)
+		name := fmt.Sprintf("test-buffer-%d", bufferTests.Add(1)) // the registry outlives the test
 		encoder.Register(encoder.Backend{Name: name, Codec: encoder.H264, New: func(w, h int, _ encoder.Options) (encoder.Encoder, error) {
 			return &bufferEncoder{w: w, h: h, ms: encoder.DefaultBufferMs, keys: keys, fail: fail}, nil
 		}})
@@ -61,11 +73,12 @@ func TestReopenKeepsBuffer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		<-keys // opened
+		defer p.Close()
+		bufferKey(keys) // opened
 		p.addViewer(&session{}, &fixedBWE{bps: 10_000_000})
 		p.viewersMu.Lock()
 		for _, v := range p.viewers {
-			v.path.evidence.Store(time.Now().UnixNano())
+			v.path.mark(time.Now())
 		}
 		p.viewersMu.Unlock()
 		time.Sleep(600 * time.Millisecond)
@@ -77,15 +90,9 @@ func TestReopenKeepsBuffer(t *testing.T) {
 			t.Errorf("fail=%v: reports %dms, want %d", fail, got, want)
 		}
 		src.big.Store(true)
-		select {
-		case ms := <-keys:
-			if ms != want {
-				t.Errorf("fail=%v: reopened encoder's first keyframe used %dms, want %d", fail, ms, want)
-			}
-		case <-time.After(5 * time.Second):
-			t.Error("not reopened")
+		if ms := bufferKey(keys); ms != want {
+			t.Errorf("fail=%v: reopened encoder's first keyframe used %dms, want %d", fail, ms, want)
 		}
-		p.Close()
 	}
 }
 

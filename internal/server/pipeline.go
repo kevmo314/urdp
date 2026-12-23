@@ -38,6 +38,10 @@ type pipeline struct {
 	viewers   map[*session]*viewerRate
 }
 
+// tailProbes are how long after the last frame of a burst to probe for its
+// loss: once promptly, and again in case the first probe was lost too.
+var tailProbes = []time.Duration{20 * time.Millisecond, 100 * time.Millisecond}
+
 // minBitrate is the floor congestion control may push the encoder to.
 const minBitrate = 500_000
 
@@ -100,13 +104,14 @@ func (p *pipeline) targetKbps(sentBps int) int {
 		var delivery, sample deliverySample
 		if b, ok := v.bwe.(*repairBWE); ok {
 			delivery = b.delivery.snapshot()
+			v.path.mark(b.delivery.lastLoss())
 		}
 		if st["cc"] != "loss-v2" { // which weighs delivery itself
 			sample = delivery
 		}
 		now, overuse := time.Now(), st["usage"] == "overuse"
 		target = min(target, v.rc.withDelivery(now, sample, v.bwe.GetTargetBitrate(), sentBps, overuse, loss))
-		v.path.observe(now, delivery, overuse, v.rc.cap < limit*9/10, loss)
+		v.path.observe(delivery, overuse, v.rc.cap < limit*9/10, loss)
 	}
 	return target / 1000
 }
@@ -245,6 +250,9 @@ func (p *pipeline) run() {
 	}
 	var counts, rates frameCounts
 	var lastStamp, lastSent, deadline time.Time // lastStamp includes frames that failed partway
+	var sentAt time.Time                        // when the last frame left; lastSent is its capture time
+	var sentTS uint32
+	probes := len(tailProbes) // sent since sentAt
 	countStart := time.Now()
 	tally := func() {
 		if elapsed := time.Since(countStart); elapsed >= time.Second {
@@ -301,6 +309,16 @@ func (p *pipeline) run() {
 		// identical picture, unless a viewer needs a keyframe.
 		if !changed && (f.Pending || (enc != nil && !p.keyframe.Load())) {
 			counts.Unchanged++
+			// A receiver only notices loss when a later packet arrives, so
+			// follow the last frame with empty packets: if it was lost, it is
+			// requested again instead of staying missing until the next change.
+			if probes < len(tailProbes) && time.Since(sentAt) >= tailProbes[probes] {
+				probes++
+				for _, pkt := range packetizer.GeneratePadding(1) {
+					pkt.Timestamp, pkt.Header.PaddingSize = sentTS, 1
+					_ = p.track.WriteRTP(pkt)
+				}
+			}
 			timer.Reset(0)
 			continue
 		}
@@ -457,6 +475,7 @@ func (p *pipeline) run() {
 			counts.sq += d * d
 		}
 		lastStamp, lastSent = stamp, stamp
+		sentAt, sentTS, probes = time.Now(), ts, 0
 
 		ew, eh := enc.Size()
 		p.statsMu.Lock()

@@ -27,6 +27,7 @@ type deliveryMonitor struct {
 	mu                                 sync.Mutex
 	video                              uint32
 	sample                             deliverySample
+	lossAt                             time.Time // when feedback last showed congestion loss
 	start, firstArrival, latestArrival time.Time
 	baseSend, baseArrival              time.Time
 	low                                time.Duration
@@ -46,6 +47,21 @@ func (d *deliveryMonitor) snapshot() deliverySample {
 	return d.sample
 }
 
+// lastLoss is when feedback last showed congestion loss. Unlike a sample, it
+// doesn't take a later update of the screen to learn of it.
+func (d *deliveryMonitor) lastLoss() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lossAt
+}
+
+// checkLoss judges the packets counted so far. Called with mu held.
+func (d *deliveryMonitor) checkLoss(at time.Time) {
+	if n := d.packets + d.lost; n > 0 && lossy(n, float64(d.lost)/float64(n)) {
+		d.lossAt = at
+	}
+}
+
 // TWCC can skip packets when an entire feedback message is lost. Count
 // missing packets only if they were explicitly covered by this feedback.
 func coveredByFeedback(seq uint16, pkts []rtcp.Packet) bool {
@@ -60,6 +76,7 @@ func coveredByFeedback(seq uint16, pkts []rtcp.Packet) bool {
 func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	defer func() { d.checkLoss(report.Arrival) }()
 	for _, p := range report.PacketReports {
 		if !p.IsTWCC || p.SSRC != d.video {
 			continue
@@ -77,6 +94,7 @@ func (d *deliveryMonitor) observe(report rtpfb.Report, pkts []rtcp.Packet) {
 		// Rebase after idle gaps or a TWCC reference time wrap.
 		if d.start.IsZero() || p.Departure.Sub(d.start) > 2*time.Second ||
 			p.Arrival.Sub(d.latestArrival).Abs() > 2*time.Second {
+			d.checkLoss(report.Arrival) // the end of the last burst, if this report covers it
 			d.baseSend, d.baseArrival = p.Departure, p.Arrival
 			d.start, d.firstArrival, d.latestArrival = p.Departure, p.Arrival, p.Arrival
 			d.packets, d.bytes, d.lost, d.low = 0, 0, 0, 0
