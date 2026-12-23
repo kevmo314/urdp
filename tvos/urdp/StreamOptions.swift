@@ -159,7 +159,9 @@ struct PadRumble {
 struct InputQueue {
     static let maxPacket = 1100, window = 8 * maxPacket
     static let batch = 0.002, motion = 0.008, maxWheel = 2000.0, stall = 10.0
-    static let maxQueue = 50000
+    static let maxQueue = 50000, maxPastes = 8 // the host's limit
+    static let generationStep = 1000
+    enum Ack { case nothing, progress, restarted }
 
     private struct Item {
         let seq: Int
@@ -168,14 +170,28 @@ struct InputQueue {
         var at: Double?
     }
     private var queue = [Item]()
-    private var sequence = 0, packet = 0
+    private(set) var generation = 0
+    private var sequence = 0, sentSequence = 0, packet = 0
     private var sentAt = [Int: Double]()
     private var lastSend = -Double.infinity
     private var progressAt = 0.0
     private var waited = 0.0, checked = 0.0 // time awake without progress
-    private var full = false // the window is; nothing new can be sent yet
+    private var full = false // nothing new can be sent before an ack or the next resend
     private(set) var rtt = 0.1
     var pending: Bool { !queue.isEmpty }
+    var canPaste: Bool { queue.filter { $0.event["t"] as? String == "paste" }.count < Self.maxPastes }
+
+    /// Discards what the host hasn't acknowledged, applied or not. The host
+    /// lets go of everything held when it hears of a newer generation. It may
+    /// move on by several itself while it can't tell us, so stay ahead.
+    mutating func restart(_ next: Int? = nil) {
+        generation = next ?? generation + Self.generationStep
+        queue.removeAll()
+        sentAt.removeAll()
+        sequence = 0
+        sentSequence = 0
+        full = false
+    }
 
     /// Returns when to flush: at once, shortly if more may share a packet, or
     /// not before what's already scheduled if the window is full. Returns nil
@@ -257,7 +273,10 @@ struct InputQueue {
         if waited >= Self.stall { return nil }
         let quick = max(waited > 2 * rtt + 0.1 ? 0.1 : 0, min(0.025, max(0.008, rtt / 4)))
         let late = max(quick, rtt * 1.25 + 0.008)
-        if congested { return now + quick }
+        if congested {
+            full = true
+            return now + quick
+        }
         var next = Double.infinity
         for range in ranges() {
             let first = range.lowerBound == 0
@@ -271,14 +290,16 @@ struct InputQueue {
                 continue
             }
             let events = queue[range].map { $0.json }.joined(separator: ",")
-            let data = Data("{\"p\":\(packet + 1),\"s\":\(queue[range.lowerBound].seq),\"e\":[\(events)]}".utf8)
+            let data = Data("{\"p\":\(packet + 1),\"g\":\(generation),\"s\":\(queue[range.lowerBound].seq),\"e\":[\(events)]}".utf8)
             guard send(data) else {
+                full = true
                 next = now + quick
                 break
             }
             packet += 1
             sentAt[packet] = now
             lastSend = now
+            sentSequence = max(sentSequence, queue[range.upperBound - 1].seq)
             for i in range { queue[i].at = now }
             next = min(next, now + (first ? quick : late))
         }
@@ -286,18 +307,25 @@ struct InputQueue {
         return next
     }
 
-    /// Returns true if that acknowledged something new.
-    mutating func ack(_ message: [String: Any], at now: Double) -> Bool {
-        guard let id = message["p"] as? Int, let acked = message["ack"] as? Int else { return false }
+    /// Reports whether that acknowledged something new, or the host has let go
+    /// of everything held and moved to a new generation.
+    mutating func ack(_ message: [String: Any], at now: Double) -> Ack {
+        guard let id = message["p"] as? Int, let acked = message["ack"] as? Int else { return .nothing }
+        let current = message["g"] as? Int ?? 0
+        if current > generation {
+            restart(current)
+            return .restarted
+        }
+        guard current == generation, acked <= sentSequence else { return .nothing }
         if let sent = sentAt[id] {
-            rtt += (now - sent - rtt) / 4
+            rtt += (min(now - sent, 1) - rtt) / 4 // longer samples come from suspension
             sentAt = sentAt.filter { $0.key > id }
         }
-        guard let first = queue.first, acked >= first.seq else { return false }
+        guard let first = queue.first, acked >= first.seq else { return .nothing }
         queue.removeFirst(min(queue.count, acked - first.seq + 1))
         progress(at: now)
         if queue.isEmpty { full = false }
-        return true
+        return .progress
     }
 
     mutating func close() { queue.removeAll() }

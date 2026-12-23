@@ -138,11 +138,13 @@ final class StreamViewController: GCEventViewController {
             self?.suspended = true
             self?.updateSelectGestures()
             self?.releaseAll()
+            self?.session?.suspendInput()
             self?.pendingClipboard = nil
             self?.clipboard = ""
         })
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.suspended = false
+            self?.session?.resumeInput()
             self?.updateSelectGestures()
         })
         GCController.controllers().forEach(attach)
@@ -906,6 +908,10 @@ final class StreamViewController: GCEventViewController {
 extension StreamViewController: SessionDelegate {
     func sessionInputOpened(_ s: Session) {
         if s === session { resizeWindow() }
+    }
+
+    func sessionInputRestarted(_ s: Session) {
+        if s === session { releaseAll(keepPads: true) }
     }
 
     func session(_ s: Session, didReceive video: LKRTCVideoTrack) {

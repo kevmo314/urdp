@@ -9,6 +9,8 @@ protocol SessionDelegate: AnyObject {
     func session(_ s: Session, didChange state: LKRTCPeerConnectionState)
     func session(_ s: Session, didReceiveControl message: [String: Any])
     func sessionInputOpened(_ s: Session)
+    /// The host has let go of everything held.
+    func sessionInputRestarted(_ s: Session)
     func sessionMoveChannelDrained(_ s: Session)
 }
 
@@ -44,6 +46,7 @@ final class Session: NSObject {
     private var flushDue = Double.infinity
     private enum InputState { case reliable, fast, failed }
     private var inputState = InputState.reliable
+    private var inputSuspended = false
     private(set) var statsChannel: LKRTCDataChannel?
     private var senders = (0..<4).map { PadSender(index: $0) }
     private var gathered: CheckedContinuation<Void, Never>?
@@ -161,6 +164,7 @@ final class Session: NSObject {
     /// paste event waits for it on the host.
     func send(_ channel: LKRTCDataChannel?, _ message: [String: Any]) {
         guard let channel, channel.readyState == .open else { return }
+        if channel === input && inputSuspended { return }
         guard channel === input, inputState != .reliable else {
             _ = write(channel, message)
             return
@@ -168,8 +172,10 @@ final class Session: NSObject {
         guard inputState == .fast else { return }
         var event = message
         if message["t"] as? String == "paste" {
+            guard inputQueue.canPaste else { return } // the request times out
             var text = message
             text["t"] = "paste-text"
+            text["g"] = inputQueue.generation
             guard write(channel, text) else { return failInput() }
             event["c"] = nil
         }
@@ -177,6 +183,19 @@ final class Session: NSObject {
         guard let due = inputQueue.push(event, at: now) else { return failInput() }
         scheduleFlush(at: due, now: now)
     }
+
+    /// Sends nothing while the app isn't active, and drops input that hasn't
+    /// arrived, so that none of it runs later at a different screen.
+    func suspendInput() {
+        if inputState == .fast {
+            cancelFlush()
+            inputQueue.restart()
+            send(input, ["t": "reset"])
+        }
+        inputSuspended = true
+    }
+
+    func resumeInput() { inputSuspended = false }
 
     private func write(_ channel: LKRTCDataChannel, _ message: [String: Any]) -> Bool {
         guard let data = try? JSONSerialization.data(withJSONObject: message) else { return false }
@@ -359,8 +378,15 @@ extension Session: LKRTCDataChannelDelegate {
             let received = CACurrentMediaTime()
             guard let msg = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
             DispatchQueue.main.async {
+                guard self.inputState == .fast else { return }
+                switch self.inputQueue.ack(msg, at: received) {
+                case .nothing: break
                 // Drops a stale deadline if that was all, and moves the window.
-                if self.inputQueue.ack(msg, at: received) { self.flushInput() }
+                case .progress: self.flushInput()
+                case .restarted:
+                    self.cancelFlush()
+                    self.delegate?.sessionInputRestarted(self)
+                }
             }
             return
         }

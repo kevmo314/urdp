@@ -120,22 +120,22 @@ precondition(key(1.0005, "ku") == 1.002)
 out = flush(1.002)
 precondition(out.count == 1 && out[0].first == 1 && out[0].events.count == 2)
 precondition(flush(1.01).isEmpty && due == 1.027)
-precondition(inputs.ack(["p": 1, "ack": 1], at: 1.02) && inputs.pending && inputs.rtt < 0.1)
-precondition(!inputs.ack(["p": 1, "ack": 1], at: 1.02))
+precondition(inputs.ack(["p": 1, "ack": 1], at: 1.02) == .progress && inputs.pending && inputs.rtt < 0.1)
+precondition(inputs.ack(["p": 1, "ack": 1], at: 1.02) == .nothing)
 precondition(flush(1.03).isEmpty) // its acknowledgement may be close behind
 out = flush(1.045)
 precondition(out[0].first == 2 && out[0].events.count == 1)
 // Slower on a dead path, but a new key after that is prompt again.
 _ = flush(2)
 precondition(due == 2.1)
-precondition(inputs.ack(["p": 3, "ack": 2], at: 2.01) && !inputs.pending)
+precondition(inputs.ack(["p": 3, "ack": 2], at: 2.01) == .progress && !inputs.pending)
 precondition(key(2.02) == 2.02)
 precondition(flush(2.02).count == 1 && due! <= 2.0451)
 // A full or failing channel is tried again, with nothing marked as sent.
-precondition(inputs.ack(["p": 5, "ack": 3], at: 2.03) && key(2.1) == 2.1)
+precondition(inputs.ack(["p": 5, "ack": 3], at: 2.03) == .progress && key(2.1) == 2.1)
 precondition(flush(2.1, congested: true).isEmpty && due! < 2.13)
 precondition(flush(2.1, accept: false).isEmpty && due! < 2.13)
-precondition(flush(2.11).count == 1 && inputs.ack(["p": 6, "ack": 4], at: 2.12))
+precondition(flush(2.11).count == 1 && inputs.ack(["p": 6, "ack": 4], at: 2.12) == .progress)
 
 // Wheel motion merges, within what the host applies from one event.
 inputs = InputQueue()
@@ -171,7 +171,7 @@ precondition(typed == (0..<2000).map { String($0) } + ["x"])
 inputs = InputQueue()
 for i in 0..<2000 { _ = inputs.push(["t": "text", "c": String(i)], at: 3) }
 out = flush(3)
-precondition(inputs.ack(["p": 1, "ack": out[1].first - 1], at: 3.1))
+precondition(inputs.ack(["p": 1, "ack": out[1].first - 1], at: 3.1) == .progress)
 precondition(flush(3.1).allSatisfy { $0.first > out.last!.first })
 
 // A stall ends the stream after ten seconds. Waking from sleep and typing
@@ -202,3 +202,30 @@ for (congested, accept) in [(false, true), (true, true), (false, false)] {
 inputs = InputQueue()
 for _ in 0..<InputQueue.maxQueue { precondition(key(1) != nil) }
 precondition(key(1) == nil)
+
+// Congestion doesn't call for a flush per event.
+inputs = InputQueue()
+precondition(key(1) == 1 && flush(1, congested: true).isEmpty)
+precondition(key(1.01) == .infinity && flush(1.03).count == 1)
+
+// Acknowledgements for events never sent don't count, nor do hours of sleep.
+inputs = InputQueue()
+for _ in 0..<5000 { _ = key(1) }
+_ = flush(1)
+precondition(inputs.ack(["p": 1, "ack": 5000], at: 1.1) == .nothing)
+precondition(inputs.ack(["p": 1, "ack": 1], at: 4000) == .progress && inputs.rtt < 0.5)
+
+// Restarting drops everything unacknowledged and starts a new generation,
+// whichever side does it.
+for _ in 0..<InputQueue.maxPastes { _ = inputs.push(["t": "paste", "id": 1], at: 4000) }
+precondition(!inputs.canPaste)
+inputs.restart()
+precondition(inputs.canPaste && !inputs.pending && inputs.generation == 1000)
+precondition(key(4001) == 4001)
+out = flush(4001)
+precondition(out.count == 1 && out[0].first == 1 && out[0].events.count == 1)
+precondition(inputs.ack(["p": out[0].id, "ack": 1], at: 4001.1) == .nothing) // from before
+precondition(inputs.ack(["p": out[0].id, "g": 1001, "ack": 0], at: 4001.1) == .restarted)
+precondition(!inputs.pending && inputs.generation == 1001)
+precondition(key(4002) == 4002 && flush(4002)[0].first == 1)
+precondition(inputs.ack(["p": out[0].id + 1, "g": 1001, "ack": 1], at: 4002.1) == .progress && !inputs.pending)
