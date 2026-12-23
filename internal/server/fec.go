@@ -86,6 +86,9 @@ func (b *repairBWE) GetStats() map[string]any {
 		stats["minQueueMs"] = s.queue.Milliseconds()
 	}
 	stats["rtxNegotiated"], stats["rtxPacketsSent"] = b.rtx.negotiated.Load(), b.rtx.sent.Load()
+	if b.router != nil && b.router.pacer != nil {
+		stats["pacedFrames"] = b.router.pacer.frames.Load()
+	}
 	stats["flexFecNegotiated"], stats["flexFecPacketsSent"] = b.fec.negotiated.Load(), b.fec.sent.Load()
 	return stats
 }

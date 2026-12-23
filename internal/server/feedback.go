@@ -15,6 +15,7 @@ type feedbackRouter struct {
 	mu      sync.Mutex
 	video   uint32
 	buffers map[uint32]*packetio.Buffer
+	pacer   *pacer
 }
 
 func (r *feedbackRouter) setVideo(ssrc uint32) {

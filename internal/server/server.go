@@ -275,8 +275,8 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 			}
 			return &repairBWE{BandwidthEstimator: estimator, router: router}, nil
 		}
-		// No pacer: smoothing packets out would add queueing delay to
-		// every frame, the opposite of what we want on a LAN.
+		// GCC's own pacer would delay every frame. pacer spreads out only
+		// large ones, and only on congested paths.
 		estimator, err := gcc.NewSendSideBWE(
 			gcc.SendSideBWEInitialBitrate(maxBps),
 			gcc.SendSideBWEMinBitrate(minBitrate),
@@ -317,6 +317,15 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	if err := webrtc.ConfigureTWCCSender(m, ir); err != nil {
 		return nil, nil, err
 	}
+	// Outside FEC, NACK and transport-cc, which must see real send times.
+	pace := newPacer(time.Second/time.Duration(max(cfg.Encoder.FPS, 1)), func() int {
+		if bwe == nil {
+			return maxBps
+		}
+		return bwe.GetTargetBitrate()
+	}, congestionSigns(func() cc.BandwidthEstimator { return bwe }, maxBps))
+	router.pacer = pace
+	ir.Add(pacerFactory{pace})
 	ir.Add(playoutDelayFactory{})
 
 	se := peerSettings(cfg)
