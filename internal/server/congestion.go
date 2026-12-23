@@ -13,8 +13,8 @@ const congestionHold = 10 * time.Second
 
 // lossWindow counts the video packets sent within half a second of the first.
 // Feedback reports each packet once, in the order sent, so the first packet
-// sent later starts the next window. Reports themselves can be observed out of
-// order; a much older one gets a window of its own.
+// sent later starts the next window. A report can be observed after a later one,
+// though; packets sent before the window are ignored, and any loss among them.
 type lossWindow struct {
 	start         time.Time
 	packets, lost int
@@ -25,7 +25,7 @@ func (w *lossWindow) observe(r rtpfb.Report, pkts []rtcp.Packet, video uint32) {
 	added := false
 	judge := func() {
 		// One packet lost on a quiet screen is weak evidence.
-		if added && w.packets >= 20 && float64(w.lost) > congestionLoss*float64(w.packets) && r.Arrival.After(w.seen) {
+		if added && w.packets >= 20 && float64(w.lost) > congestionLoss*float64(w.packets) {
 			w.seen = r.Arrival
 		}
 	}
@@ -33,7 +33,10 @@ func (w *lossWindow) observe(r rtpfb.Report, pkts []rtcp.Packet, video uint32) {
 		if !p.IsTWCC || p.SSRC != video || !p.Arrived && !coveredByFeedback(p.TWCCSequenceNumber, pkts) {
 			continue
 		}
-		if p.Departure.Sub(w.start).Abs() >= 500*time.Millisecond {
+		if p.Departure.Before(w.start) {
+			continue
+		}
+		if p.Departure.Sub(w.start) >= 500*time.Millisecond {
 			judge()
 			w.start, w.packets, w.lost = p.Departure, 0, 0
 		}
