@@ -48,9 +48,9 @@ test('holds frames until their references are decoded, and skips on recovery', (
 test('releases held frames in order once a retransmission arrives', () => {
   const rx = new FrameReceiver();
   rx.receive(packet({ seq: 0, id: 1, key: true }), 0);
-  rx.receive(packet({ seq: 2, id: 3, refs: [2] }), 0);
-  rx.receive(packet({ seq: 3, id: 4, refs: [3] }), 0);
-  assert.deepEqual(ids(rx.receive(packet({ seq: 4, id: 2, refs: [1] }), 0)), [2, 3, 4]);
+  rx.receive(packet({ seq: 2, id: 3, refs: [2], recovery: 1 }), 0);
+  rx.receive(packet({ seq: 3, id: 4, refs: [3], recovery: 1 }), 0);
+  assert.deepEqual(ids(rx.receive(packet({ seq: 4, id: 2, refs: [1], recovery: 1 }), 0)), [2, 3, 4]);
 });
 
 test('reports packets across sequence number wraparound', () => {
@@ -112,4 +112,25 @@ test('feedback fits one packet however much is missing', () => {
   assert.ok(b.length <= 1100, `${b.length} bytes`);
   const v = new DataView(b.buffer);
   assert.equal((v.getUint16(2, true) + v.getUint16(26, true)) & 0xffff, seq + 1); // the latest arrivals
+});
+
+test('drops frames that can no longer matter, complete or not', () => {
+  const rx = new FrameReceiver();
+  let seq = 0;
+  rx.receive(packet({ seq: seq++, id: 1, key: true }), 0);
+  for (let id = 2; id < 1000; id++) rx.receive(packet({ seq: seq++, id, n: 9, refs: [id - 1], recovery: 1 }), 0);
+  assert.ok(rx.frames.size <= 130, `${rx.frames.size} frames held`);
+  rx.receive(packet({ seq: seq++, id: 1000, n: 9, refs: [1] }), 0);
+  assert.deepEqual([...rx.frames.keys()], [1000]);
+  rx.receive(packet({ seq: seq++, id: 999, n: 9, index: 1, refs: [998], recovery: 1 }), 0);
+  assert.deepEqual([...rx.frames.keys()], [1000]);
+});
+
+test('holds a bounded amount of data, then asks for a keyframe', () => {
+  const rx = new FrameReceiver(), size = 1100, n = 8000;
+  let seq = 0;
+  rx.receive(packet({ seq: seq++, id: 1, key: true }), 0);
+  for (let id = 2; id < 40; id++) rx.receive(packet({ seq: seq++, id, n, refs: [id - 1], recovery: 1, payload: new Uint8Array(size) }), 0);
+  assert.ok([...rx.frames.values()].reduce((s, f) => s + f.length, 0) <= 64 << 20);
+  assert.equal(rx.needKey, true);
 });

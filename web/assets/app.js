@@ -54,6 +54,9 @@ async function connect() {
   try {
     await negotiate(conn);
   } catch (e) {
+    // First, or closing the connection looks like the link failing.
+    link?.close();
+    link = undefined;
     conn.close();
     throw e;
   }
@@ -212,7 +215,12 @@ async function negotiate(pc) {
   }
   restartToken = answer.restart;
   await pc.setRemoteDescription(answer);
-  if (answer.link) link?.start(answer.link);
+  try {
+    if (answer.link) link?.start(answer.link);
+  } catch (e) {
+    fallBack('Could not start the video output.');
+    throw e;
+  }
   if (codecWarning) notify(codecWarning);
 }
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"os/exec"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -387,6 +388,146 @@ func TestHostileFeedback(t *testing.T) {
 			b[i] = byte(rng.Uint32())
 		}
 		linkFuzz(b)
+	}
+}
+
+// report builds the feedback of a viewer that got every packet up to seq and
+// completed and decoded frame. ages is how long ago each packet arrived.
+func report(frame uint32, clock uint32, base uint64, ages ...uint16) []byte {
+	b := make([]byte, feedbackHeader+2*len(ages))
+	le := binary.LittleEndian
+	b[0] = msgFeedback
+	le.PutUint16(b[2:], uint16(base))
+	le.PutUint32(b[4:], frame)
+	le.PutUint32(b[8:], frame)
+	le.PutUint32(b[20:], clock)
+	le.PutUint16(b[26:], uint16(len(ages)))
+	for i, a := range ages {
+		le.PutUint16(b[feedbackHeader+2*i:], a)
+	}
+	return b
+}
+
+// The estimator keeps packets until the viewer's clock moves on, so a clock
+// that stands still, or goes back, must not be believed for long.
+func TestLinkHostileClock(t *testing.T) {
+	for name, clock := range map[string]func(time.Duration) uint32{
+		"frozen":    func(time.Duration) uint32 { return 1000 },
+		"backwards": func(d time.Duration) uint32 { return uint32(1<<31 - d/(100*time.Microsecond)) },
+		"slow":      func(d time.Duration) uint32 { return uint32(d / (10 * time.Millisecond)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, _ := newFrameLink(20_000_000)
+			start := time.Unix(1_700_000_000, 0)
+			now := start
+			l.now = func() time.Time { return now }
+			l.attach(simConn{send: func([]byte) {}})
+			heap := func() int64 {
+				var m runtime.MemStats
+				runtime.GC()
+				runtime.ReadMemStats(&m)
+				return int64(m.HeapAlloc)
+			}
+			run := func(d time.Duration) {
+				for end := now.Add(d); now.Before(end); now = now.Add(5 * time.Millisecond) {
+					base := l.seq
+					sendFrames(t, l, 12_000)
+					if err := l.receive(report(l.next-1, clock(now.Sub(start)), base, make([]uint16, l.seq-base)...)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			run(20 * time.Second)
+			before := heap()
+			run(60 * time.Second)
+			if grown := heap() - before; grown > 4<<20 {
+				t.Errorf("kept %d more bytes after another minute", grown)
+			}
+			runtime.KeepAlive(l)
+		})
+	}
+}
+
+// Losing parity that a finished frame didn't need must not delay the next
+// change on a still screen, nor the frames after it.
+func TestLinkLostParityAfterLastFrame(t *testing.T) {
+	l, _ := newFrameLink(20_000_000)
+	now := time.Unix(1_700_000_000, 0)
+	l.now = func() time.Time { return now }
+	l.attach(simConn{send: func([]byte) {}})
+	sendFrames(t, l, 5000)
+	if err := l.receive(report(1, 0, 0, make([]uint16, l.seq-1)...)); err != nil { // all but the last
+		t.Fatal(err)
+	}
+	for range 100 {
+		now = now.Add(10 * time.Millisecond)
+		l.tick()
+	}
+	if !l.ready() {
+		t.Error("a change a second later isn't captured")
+	}
+	sendFrames(t, l, 5000)
+	now = now.Add(16 * time.Millisecond)
+	if !l.ready() {
+		t.Error("the frame after it waits for feedback")
+	}
+}
+
+// Repairs count toward the queue limit, however much is asked for.
+func TestLinkRepairBudget(t *testing.T) {
+	l, _ := newFrameLink(20_000_000)
+	now := time.Unix(1_700_000_000, 0)
+	l.now = func() time.Time { return now }
+	var backlog atomic.Int64
+	l.attach(simConn{func(b []byte) { backlog.Add(int64(len(b))) }, &backlog})
+	sendFrames(t, l, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000)
+	now = now.Add(time.Second)
+	const queued = maxBacklog - 20_000
+	backlog.Store(queued)
+	b := report(0, 0, 0)
+	b[28] = 7
+	for id := range uint32(7) {
+		b = binary.LittleEndian.AppendUint32(b, id+1)
+		b = append(b, 0)
+	}
+	if err := l.receive(b); err != nil {
+		t.Fatal(err)
+	}
+	if n := backlog.Load(); n == queued || n > maxBacklog {
+		t.Errorf("%d bytes queued", n)
+	}
+}
+
+func TestLinkFeedbackLimits(t *testing.T) {
+	if _, err := parseFeedback(report(0, 0, 0, make([]uint16, (maxDatagram-feedbackHeader)/2)...)); err != nil {
+		t.Error("refused a full report")
+	}
+	if _, err := parseFeedback(report(0, 0, 0, make([]uint16, maxDatagram/2)...)); err == nil {
+		t.Error("accepted an oversized report")
+	}
+	b := append(report(0, 0, 0), make([]byte, 5*(maxMissing+1))...)
+	b[28] = maxMissing + 1
+	if _, err := parseFeedback(b); err == nil {
+		t.Error("accepted too many incomplete frames")
+	}
+}
+
+// The delay model needs packets in the order they arrived, and a report that
+// none arrived acknowledges nothing.
+func TestLinkSettleOrder(t *testing.T) {
+	arrivals := []int32{30, 10, -1, 20}
+	var got []int32
+	for _, i := range arrivalOrder(arrivals) {
+		got = append(got, arrivals[i])
+	}
+	if !slices.Equal(got, []int32{30, 20, 10}) {
+		t.Error(got)
+	}
+	l, _ := newFrameLink(5_000_000)
+	l.attach(simConn{send: func([]byte) {}})
+	sendFrames(t, l, 5000)
+	if err := l.receive(report(0, 0, 0, 0xffff, 0xffff)); err != nil || l.acked != 0 {
+		t.Error("acknowledged a packet that didn't arrive", err, l.acked)
 	}
 }
 

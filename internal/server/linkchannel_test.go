@@ -94,6 +94,11 @@ func TestLinkHostileViewer(t *testing.T) {
 		default:
 		}
 	})
+	select {
+	case <-got:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no video")
+	}
 	// Another channel of the same name must not end the first one.
 	second, err := pc.CreateDataChannel(videoChannelLabel, nil)
 	if err != nil {

@@ -1,9 +1,11 @@
 package server
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -114,6 +116,10 @@ const (
 	sendTimeout = 500 * time.Millisecond
 	// Frames the viewer's decoder may have waiting before capture pauses.
 	maxDecodeQueue = 3
+	// How far the viewer's clock may be from where it should be.
+	maxClockSkew = time.Second
+	// Incomplete frames in one feedback message.
+	maxMissing = 8
 
 	msgFrame    = 1
 	msgFeedback = 2
@@ -203,7 +209,8 @@ func (l *frameLink) ready() bool {
 	if l.waiting.After(since) {
 		since = l.waiting
 	}
-	return l.acked == l.seq || now.Sub(since) < 2*l.rtt+300*time.Millisecond ||
+	// The latest frame is complete, or everything arrived: nothing to wait for.
+	return l.received == l.next-1 || l.acked == l.seq || now.Sub(since) < 2*l.rtt+300*time.Millisecond ||
 		now.Sub(l.lastSend) > 2*time.Second
 }
 
@@ -280,6 +287,9 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 	l.stats.Parity += parity
 	l.frames[id] = &sentFrame{sent: l.now(), shards: shards, resent: make([]time.Time, len(shards)), arrived: make([]bool, len(shards))}
 	delete(l.frames, id-frameHistory)
+	if l.received == id-1 {
+		l.waiting = l.now() // packets still unreported no longer matter
+	}
 	conn := l.conn
 	l.sending = true
 	defer func() { l.sending = false }()
@@ -467,7 +477,7 @@ var errFeedback = errors.New("malformed feedback")
 
 func parseFeedback(b []byte) (feedback, error) {
 	var f feedback
-	if len(b) < feedbackHeader || b[0] != msgFeedback {
+	if len(b) < feedbackHeader || len(b) > maxDatagram || b[28] > maxMissing || b[0] != msgFeedback {
 		return f, errFeedback
 	}
 	le := binary.LittleEndian
@@ -550,16 +560,21 @@ func (l *frameLink) settle(now time.Time, f feedback) {
 		l.epoch, l.clock, l.clockZero = now, int64(f.clock), int64(f.clock)
 	}
 	l.clock += int64(int32(f.clock - uint32(l.clock)))
+	viewerNow := l.epoch.Add(time.Duration(l.clock-l.clockZero) * 100 * time.Microsecond)
+	if viewerNow.Sub(now).Abs() > maxClockSkew {
+		// It drifted, slept or lies. The estimator keeps packets until this
+		// clock moves on, so start over from ours.
+		l.epoch, l.clockZero, viewerNow = now, l.clock, now
+	}
 	if len(f.arrivals) == 0 || l.seq == 0 {
 		return
 	}
-	viewerNow := l.epoch.Add(time.Duration(l.clock-l.clockZero) * 100 * time.Microsecond)
 	// Widen the 16-bit base to the nearest sequence number already sent.
 	base := l.seq - 1 - uint64(uint16(l.seq-1)-f.base)
 	if base >= l.seq || base+uint64(len(f.arrivals)) > l.seq {
 		return
 	}
-	highest := base
+	highest, any := base, false
 	got, lost, latest := 0, 0, false
 	var report rtpfb.Report
 	note := func(p *sentPacket, arrived bool, at time.Time) {
@@ -572,32 +587,31 @@ func (l *frameLink) settle(now time.Time, f feedback) {
 	}
 	l.bwe.mu.Lock()
 	c := l.bwe.controller
-	for i, at := range f.arrivals {
-		if at < 0 {
-			continue
-		}
+	for _, i := range arrivalOrder(f.arrivals) {
 		seq := base + uint64(i)
 		p := &l.packets[seq%packetHistory]
 		if p.seq != seq || p.at.IsZero() {
 			continue
 		}
-		highest = seq
+		if !any || seq > highest {
+			highest, latest = seq, !p.settled
+		}
+		any = true
 		if fr := l.frames[p.frame]; fr != nil {
 			fr.arrived[p.index] = true
 		}
 		if p.settled {
-			latest = false
 			continue
 		}
-		p.settled, latest = true, true
+		p.settled = true
 		got++
-		arrival := viewerNow.Add(-time.Duration(at) * 100 * time.Microsecond)
+		arrival := viewerNow.Add(-time.Duration(f.arrivals[i]) * 100 * time.Microsecond)
 		c.OnAck(seq, p.size, p.at, arrival)
 		note(p, true, arrival)
 	}
 	// Packets overtaken by three later ones are lost. Settle only those the
 	// feedback covers: silence about others isn't evidence.
-	for seq := max(l.checked, base); seq+3 <= highest; seq++ {
+	for seq := max(l.checked, base); any && seq+3 <= highest; seq++ {
 		p := &l.packets[seq%packetHistory]
 		if p.seq == seq && !p.settled {
 			p.settled = true
@@ -606,10 +620,10 @@ func (l *frameLink) settle(now time.Time, f feedback) {
 			note(p, false, time.Time{})
 		}
 	}
-	if highest >= 2 {
+	if any && highest >= 2 {
 		l.checked = max(l.checked, highest-2)
 	}
-	if highest >= l.acked {
+	if any && highest >= l.acked {
 		if p := &l.packets[highest%packetHistory]; latest {
 			if sample := now.Sub(p.at) - f.hold; sample > 0 {
 				l.rtt = (7*l.rtt + min(sample, 5*time.Second)) / 8
@@ -622,6 +636,7 @@ func (l *frameLink) settle(now time.Time, f feedback) {
 	}
 	l.bwe.mu.Unlock()
 	report.Arrival = now
+	slices.SortStableFunc(report.PacketReports, func(a, b rtpfb.PacketReport) int { return a.Departure.Compare(b.Departure) })
 	l.delivery.observe(report, []rtcp.Packet{&rtcp.TransportLayerCC{PacketStatusCount: 1}})
 	l.stats.Lost += lost
 	// Weight by packets so a lone loss on a quiet screen isn't 100%.
@@ -633,13 +648,27 @@ func (l *frameLink) settle(now time.Time, f feedback) {
 	}
 }
 
+// arrivalOrder lists the packets that arrived, first to last: the delay model
+// needs them that way, and an unordered channel can deliver them otherwise.
+func arrivalOrder(ages []int32) []int {
+	order := make([]int, 0, len(ages))
+	for i, age := range ages {
+		if age >= 0 {
+			order = append(order, i)
+		}
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(ages[b], ages[a]) })
+	return order
+}
+
 // repair retransmits what the viewer is missing or schedules a frame that
 // does without it. l.mu is held.
 func (l *frameLink) repair(now time.Time, f feedback) [][]byte {
 	var pkts [][]byte
+	room := maxBacklog - l.conn.Backlog()
 	for _, m := range f.missing {
 		fr := l.frames[m.frame]
-		if m.frame >= l.next || m.frame <= l.received || l.conn.Backlog() > maxBacklog {
+		if m.frame >= l.next || m.frame <= l.received {
 			continue
 		}
 		if fr == nil {
@@ -670,6 +699,9 @@ func (l *frameLink) repair(now time.Time, f feedback) [][]byte {
 			for _, i := range want {
 				if now.Sub(fr.resent[i]) < l.rtt+10*time.Millisecond || now.Sub(fr.sent) < l.rtt/2 {
 					continue
+				}
+				if room -= len(fr.shards[i]); room < 0 {
+					break // the viewer asks again
 				}
 				fresh = true
 				fr.resent[i] = now

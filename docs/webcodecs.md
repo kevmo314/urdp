@@ -6,7 +6,7 @@ The point is control over both ends. After a loss, a browser's WebRTC receiver w
 
 ## Requirements
 
-WebCodecs only exists in secure contexts: `localhost` or HTTPS. A page at `http://<LAN address>` can't use it. The viewer needs `VideoDecoder` and `MediaStreamTrackGenerator` (Chromium). The page says why and uses WebRTC if anything is missing, the host is too old, a playback buffer is selected, no picture arrives within 10 seconds, or the decoder keeps failing.
+WebCodecs only exists in secure contexts: `localhost` or HTTPS. A page at `http://<LAN address>` can't use it. The viewer needs `VideoDecoder` and `MediaStreamTrackGenerator` (Chromium). The page says why and uses WebRTC if anything is missing, the host is too old, a playback buffer is selected, no picture arrives within 10 seconds, the video output can't be started, or the decoder keeps failing.
 
 ## Packets
 
@@ -61,9 +61,11 @@ Only libvpx VP9 (Linux) can choose references so far, so it's the default codec 
 
 ## Rate control
 
-The GCC + Loss V2 estimator runs on the feedback. SCTP's own congestion window halves on any loss, so its minimum is raised to 4 MiB and the estimator decides instead.
+The GCC + Loss V2 estimator runs on the feedback. Arrival times use the viewer's clock, restarted from the host's if it's more than a second from where it should be. SCTP's own congestion window halves on any loss, so its minimum is raised to 4 MiB and the estimator decides instead.
 
 The host doesn't capture while more than about a round trip of video is unacknowledged, while more than 3 frames wait for the viewer's decoder, or after feedback stops. At most 1 MiB is ever outstanding in the data channel, which also bounds how long clipboard and cursor messages can wait behind video. A frame that can't be sent within half a second is given up, and the next one is a recovery frame.
+
+On a link far slower than the bitrate cap this does worse than WebRTC: tested at 4 Mbps with a 20 Mbps cap, it stayed at the lowest bitrate with over a second of latency. Part of the cause is that pion repeats a FORWARD-TSN for every SACK, which floods the link with small packets.
 
 ## Why not WebTransport
 

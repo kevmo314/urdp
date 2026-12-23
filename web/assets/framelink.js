@@ -5,6 +5,8 @@
 const HEADER = 28, MAX_SHARDS = 16384, MAX_PAYLOAD = 1200, HISTORY = 128;
 // Feedback fits one packet: what's missing first, then arrival times.
 const FEEDBACK_HEADER = 32, MAX_FEEDBACK = 1100, MAX_MISSING = 400;
+// Incomplete frames may hold this much before starting over.
+const MAX_HELD = 64 << 20;
 export const FRAME = 1, FEEDBACK = 2;
 
 // GF(256) with the polynomial and Cauchy matrix of klauspost/reedsolomon.
@@ -96,7 +98,8 @@ export class FrameReceiver {
     this.gap = id > this.highest && this.newest < this.highest;
     this.highest = Math.max(this.highest, id);
     this.recovery = Math.max(this.recovery, id - v.getUint16(26, true));
-    if (id <= this.newest) return [];
+    this.evict();
+    if (id < this.oldest()) return [];
     let f = this.frames.get(id);
     if (!f) {
       const n = v.getUint16(14, true), length = v.getUint32(16, true), k = buf[24], blocks = buf[25];
@@ -105,6 +108,13 @@ export class FrameReceiver {
         id, key: !!(buf[1] & 1), ts: v.getUint32(8, true), n, k, blocks, length, first: now, count: 0,
         size: 0, shards: new Array(n + k * blocks), refs: [20, 22].map((o) => v.getUint16(o, true)).filter(Boolean).map((d) => id - d),
       };
+      let held = length;
+      for (const other of this.frames.values()) held += other.length;
+      if (held > MAX_HELD) {
+        this.frames.clear();
+        this.decoderReset();
+        return [];
+      }
       this.frames.set(id, f);
     }
     const i = v.getUint16(12, true);
@@ -116,6 +126,14 @@ export class FrameReceiver {
     f.count++;
     if (f.count >= f.n) this.assemble(f);
     return f.data ? this.decodable() : [];
+  }
+
+  // The oldest frame still of use.
+  oldest() { return Math.max(this.newest + 1, this.recovery, this.highest - HISTORY); }
+
+  evict() {
+    const oldest = this.oldest();
+    for (const id of this.frames.keys()) if (id < oldest) this.frames.delete(id);
   }
 
   assemble(f) {
@@ -161,7 +179,7 @@ export class FrameReceiver {
       this.fed.add(f.id);
       out.push(f);
     }
-    for (const id of this.frames.keys()) if (id <= this.newest || id < this.highest - HISTORY) this.frames.delete(id);
+    this.evict();
     // Keep references a quiet slot may still hold; ids are tiny.
     if (this.fed.size > 4096) for (const id of this.fed) { this.fed.delete(id); if (this.fed.size <= 2048) break; }
     return out;
@@ -188,7 +206,7 @@ export class FrameReceiver {
   missing() {
     const out = [];
     let room = MAX_MISSING;
-    for (let id = Math.max(this.newest + 1, this.recovery); id <= this.highest && out.length < 8 && room >= 7; id++) {
+    for (let id = this.oldest(); id <= this.highest && out.length < 8 && room >= 7; id++) {
       const f = this.frames.get(id);
       if (f?.data) continue;
       if (!f) { out.push({ id, indexes: [] }); room -= 5; continue; }

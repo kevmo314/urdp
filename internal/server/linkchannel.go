@@ -3,7 +3,6 @@ package server
 import (
 	"errors"
 	"slices"
-	"sync/atomic"
 
 	"github.com/pion/webrtc/v4"
 
@@ -50,21 +49,27 @@ func (c channelConn) Close() error        { return c.dc.Close() }
 // bounds what's outstanding.
 const linkMinCwnd = 4 << 20
 
+// attachChannel makes dc carry the link, unless another channel does: a
+// second one is closed and must not disturb the first.
 func (l *frameLink) attachChannel(dc *webrtc.DataChannel) {
-	var mine atomic.Bool // a second channel must not disturb the first
+	conn := channelConn{dc}
+	owns := func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.conn == conn
+	}
 	dc.OnMessage(func(m webrtc.DataChannelMessage) {
-		if mine.Load() {
+		if owns() {
 			_ = l.receive(m.Data)
 		}
 	})
 	dc.OnClose(func() {
-		if mine.Load() {
+		if owns() {
 			l.close()
 		}
 	})
 	dc.OnOpen(func() {
-		if mine.Store(true); !l.connect(channelConn{dc}) {
-			mine.Store(false)
+		if !l.connect(conn) {
 			_ = dc.Close()
 		}
 	})
