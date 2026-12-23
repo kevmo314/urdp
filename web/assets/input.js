@@ -2,9 +2,10 @@
 // without retransmits. Events are repeated until the host acknowledges them,
 // instead of waiting for an SCTP timeout. Nothing in the stream is ever
 // skipped: if the host stops making progress or either channel closes, the
-// viewer reconnects. Pasted text is too big for a packet and goes on the
-// reliable channel; the paste event waits for it on the host.
-// The host half is internal/server/fastinput.go.
+// viewer reconnects. When the connection was lost and found, both sides drop
+// what wasn't applied and start a new generation of the stream. Pasted text
+// is too big for a packet and goes on the reliable channel; the paste event
+// waits for it on the host. The host half is internal/server/fastinput.go.
 const MAX_PACKET = 1100; // bytes of events: one datagram
 const WINDOW = 8 * MAX_PACKET; // unacknowledged bytes; bulk typing waits for acknowledgements
 const MOTION_MS = 8; // wheel and motion events within this long share a packet; double on long paths
@@ -12,6 +13,10 @@ const BATCH_MS = 2; // so do other events sent this close together
 const MAX_WHEEL = 2000; // the host applies at most 20 notches per event
 const STALL_MS = 10000;
 const MAX_QUEUE = 50000; // events, counting those not sent yet
+const MAX_PASTES = 8; // the host's limit
+const MAX_RTT = 1000; // longer samples come from sleep
+// The host may move on by several generations while it can't tell us.
+const GENERATION_STEP = 1000;
 
 const utf8 = new TextEncoder();
 
@@ -25,7 +30,9 @@ export class InputSender {
   // 'fast'. 'failed' is final: nothing is sent anymore.
   state = 'reliable';
   queue = []; // unacknowledged {seq, event, json, bytes, at: when last sent}
-  seq = 0; // last event queued
+  generation = 0; // omitted from messages while it's 0
+  seq = 0; // last event queued in this generation
+  sentSeq = 0; // last event sent
   packet = 0;
   sentAt = new Map(); // packet id -> time
   rtt = 100;
@@ -33,13 +40,14 @@ export class InputSender {
   progressAt = 0; // when the host last acknowledged something new
   waited = 0; // time awake since then
   checked = 0; // when that was last added to
-  full = false; // the window is; nothing new can be sent yet
+  full = false; // nothing new can be sent before an ack or the next resend
 
-  // onfail is called once if input can't continue. Reconnect then.
-  constructor(reliable, fast, onfail, clock = {
+  // onfail is called once if input can't continue. Reconnect then. onrestart
+  // is called when the host has let go of everything held.
+  constructor(reliable, fast, onfail, onrestart = () => {}, clock = {
     now: () => performance.now(), set: (f, ms) => setTimeout(f, ms), clear: id => clearTimeout(id),
   }) {
-    Object.assign(this, { reliable, fast, onfail, clock });
+    Object.assign(this, { reliable, fast, onfail, onrestart, clock });
     fast.addEventListener('message', e => this.ack(JSON.parse(e.data)));
     fast.addEventListener('open', () => this.start());
     // An old host may refuse the channel. Input stays reliable then.
@@ -65,7 +73,8 @@ export class InputSender {
     if (this.reliable.readyState !== 'open' || this.state === 'failed' || this.suspended) return;
     if (this.state === 'reliable') return this.reliable.send(JSON.stringify(event));
     if (event.t === 'paste') {
-      this.reliable.send(JSON.stringify({ ...event, t: 'paste-text' }));
+      if (this.queue.filter(item => item.event.t === 'paste').length >= MAX_PASTES) throw Error('Clipboard is busy');
+      this.reliable.send(JSON.stringify({ ...event, t: 'paste-text', g: this.generation || undefined }));
       event = { t: 'paste', id: event.id };
     }
     this.push(event);
@@ -113,7 +122,7 @@ export class InputSender {
     const now = this.clock.now();
     // This runs many times a second while anything is unacknowledged, even if
     // it can't send. A long gap means that the page was asleep.
-    if (!this.suspended) this.waited += Math.min(now - this.checked, 1000);
+    this.waited += Math.min(now - this.checked, 1000);
     this.checked = now;
     if (this.waited >= STALL_MS) return this.fail();
     // These packets are tiny, and waiting a round trip to learn of a loss is
@@ -124,6 +133,7 @@ export class InputSender {
     const quick = Math.max(backoff, Math.min(25, Math.max(8, this.rtt / 4)));
     const late = Math.max(quick, this.rtt * 1.25 + 8);
     let next = quick;
+    this.full = true;
     // Copies queued behind a congested link only delay newer ones.
     if (this.fast.bufferedAmount < 2 * MAX_PACKET) {
       next = Infinity;
@@ -139,6 +149,7 @@ export class InputSender {
         }
         if (!this.transmit(items, now)) {
           if (this.fast.readyState !== 'open') return this.fail();
+          this.full = true;
           next = quick; // the browser's queue is full; try again
           break;
         }
@@ -177,7 +188,8 @@ export class InputSender {
   transmit(items, now) {
     const id = this.packet + 1;
     try {
-      this.fast.send(`{"p":${id},"s":${items[0].seq},"e":[${items.map(item => item.json)}]}`);
+      const g = this.generation ? `"g":${this.generation},` : '';
+      this.fast.send(`{"p":${id},${g}"s":${items[0].seq},"e":[${items.map(item => item.json)}]}`);
     } catch {
       return false;
     }
@@ -185,6 +197,7 @@ export class InputSender {
     this.sentAt.set(id, now);
     if (this.sentAt.size > 256) this.sentAt.delete(this.sentAt.keys().next().value);
     this.lastSend = now;
+    this.sentSeq = Math.max(this.sentSeq, items.at(-1).seq);
     for (const item of items) item.at = now;
     return true;
   }
@@ -197,10 +210,17 @@ export class InputSender {
     this.timer = this.clock.set(() => this.flush(), ms);
   }
 
-  ack({ p, ack }) {
+  ack({ p, g = 0, ack }) {
+    if (this.state !== 'fast') return;
+    if (g > this.generation) {
+      this.restart(g);
+      if (!this.suspended) this.onrestart();
+      return;
+    }
+    if (g < this.generation || ack > this.sentSeq) return;
     const now = this.clock.now(), sent = this.sentAt.get(p);
     if (sent !== undefined) {
-      this.rtt += (now - sent - this.rtt) / 4;
+      this.rtt += (Math.min(now - sent, MAX_RTT) - this.rtt) / 4;
       for (const id of this.sentAt.keys()) if (id <= p) this.sentAt.delete(id);
     }
     const done = this.queue.length ? Math.min(this.queue.length, ack - this.queue[0].seq + 1) : 0;
@@ -221,15 +241,27 @@ export class InputSender {
     this.progressAt = this.checked = this.clock.now();
   }
 
-  // While the connection looks for a new network path, waiting isn't a stall
-  // and new input is dropped. The host releases what's held when the path
-  // changes, and ignores what was queued before that until this reset.
-  suspend() { this.suspended = true; }
+  // Discard what the host hasn't acknowledged, applied or not.
+  restart(generation) {
+    this.generation = generation;
+    this.queue = [];
+    this.seq = this.sentSeq = 0;
+    this.sentAt.clear();
+    this.full = false;
+    this.clock.clear(this.timer);
+    this.due = undefined;
+  }
+
+  // Send nothing while the connection looks for a new network path. Input
+  // from before or during that is dropped.
+  suspend() {
+    this.suspended = true;
+    this.restart(this.generation + GENERATION_STEP);
+  }
   resume() {
+    this.onrestart(); // forget keys pressed meanwhile, before sending again
     this.suspended = false;
-    this.progress();
-    this.send({ t: 'reset' });
-    this.flush();
+    this.send({ t: 'reset' }); // moves the host to this generation
   }
 
   // The host drops what it hasn't applied and releases what's held.
@@ -243,8 +275,8 @@ export class InputSender {
   }
 }
 
-export function inputChannels(pc, onfail) {
+export function inputChannels(pc, onfail, onrestart) {
   const input = pc.createDataChannel('input', { ordered: true, priority: 'high' });
   const fast = pc.createDataChannel('input-fast', { ordered: false, maxRetransmits: 0, priority: 'high' });
-  return { input, sender: new InputSender(input, fast, onfail) };
+  return { input, sender: new InputSender(input, fast, onfail, onrestart) };
 }

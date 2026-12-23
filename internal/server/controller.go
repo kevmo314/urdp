@@ -63,7 +63,7 @@ func (s *Server) controller(offer webrtc.SessionDescription) (*webrtc.SessionDes
 				pointer.stream.opened()
 			})
 			dc.OnMessage(func(m webrtc.DataChannelMessage) {
-				var e input.Event
+				var e reliableInput
 				if len(m.Data) > 1024 || json.Unmarshal(m.Data, &e) != nil {
 					return
 				}

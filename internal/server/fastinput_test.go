@@ -21,7 +21,10 @@ type fakeChannel struct {
 	state  webrtc.DataChannelState
 	sent   []string
 	closed int
+	queued uint64
 }
+
+func (c *fakeChannel) BufferedAmount() uint64 { return c.queued }
 
 func (c *fakeChannel) ReadyState() webrtc.DataChannelState { return c.state }
 func (c *fakeChannel) SendText(m string) error {
@@ -56,7 +59,7 @@ func newStreamHarness(started bool) *streamHarness {
 	h.addReliable(h.control)
 	h.addFast(h.data)
 	if h.opened(); started {
-		h.onReliable(input.Event{Type: "input-start"})
+		h.onReliable(reliableInput{Event: input.Event{Type: "input-start"}})
 	}
 	return h
 }
@@ -129,14 +132,14 @@ func TestInputStreamOrder(t *testing.T) {
 	if ack := h.packet(t, `{"p":1,"s":1,"e":[{"t":"ku","c":"A"}]}`); ack != `{"p":1,"ack":0}` {
 		t.Fatal(ack)
 	}
-	h.onReliable(input.Event{Type: "kd", Code: "A"})
+	h.onReliable(reliableInput{Event: input.Event{Type: "kd", Code: "A"}})
 	h.expect(t, "kdA")
-	h.onReliable(input.Event{Type: "input-start"})
+	h.onReliable(reliableInput{Event: input.Event{Type: "input-start"}})
 	h.expect(t, "kdA", "kuA")
 
 	// Text overtakes the click it must follow, which was lost.
 	h.log = nil
-	h.onReliable(input.Event{Type: "paste-text", ID: 1, Code: "secret"})
+	h.onReliable(reliableInput{Event: input.Event{Type: "paste-text", ID: 1, Code: "secret"}})
 	h.packet(t, `{"p":2,"s":3,"e":[{"t":"paste","id":1},{"t":"kd","c":"Tab"}]}`)
 	h.expect(t)
 	h.packet(t, `{"p":3,"s":2,"e":[{"t":"d"},{"t":"paste","id":1}]}`)
@@ -148,18 +151,18 @@ func TestInputStreamOrder(t *testing.T) {
 		t.Fatal(ack)
 	}
 	h.expect(t, "caret")
-	h.onReliable(input.Event{Type: "paste-text", ID: 2, Code: "x"})
+	h.onReliable(reliableInput{Event: input.Event{Type: "paste-text", ID: 2, Code: "x"}})
 	h.expect(t, "caret", "pastex", "d")
 }
 
 // A paste must not run if the click that chose its target never arrived.
 func TestInputStreamClose(t *testing.T) {
 	h := newStreamHarness(true)
-	h.onReliable(input.Event{Type: "paste-text", ID: 1, Code: "secret"})
+	h.onReliable(reliableInput{Event: input.Event{Type: "paste-text", ID: 1, Code: "secret"}})
 	h.packet(t, `{"p":1,"s":2,"e":[{"t":"paste","id":1}]}`)
 	h.end()
 	h.packet(t, `{"p":2,"s":1,"e":[{"t":"d"},{"t":"paste","id":1}]}`)
-	h.onReliable(input.Event{Type: "paste-text", ID: 1, Code: "secret"})
+	h.onReliable(reliableInput{Event: input.Event{Type: "paste-text", ID: 1, Code: "secret"}})
 	h.expect(t, "release")
 }
 
@@ -167,7 +170,7 @@ func TestInputStreamBounds(t *testing.T) {
 	h := newStreamHarness(true)
 	for i := range 50 {
 		h.packet(t, fmt.Sprintf(`{"p":1,"s":%d,"e":[{"t":"kd"},{"t":"kd"}]}`, 2+i*1000))
-		h.onReliable(input.Event{Type: "paste-text", ID: uint32(i)})
+		h.onReliable(reliableInput{Event: input.Event{Type: "paste-text", ID: uint32(i)}})
 	}
 	if len(h.pending) > maxFastAhead || len(h.pastes) > maxPastes {
 		t.Errorf("holding %d events, %d pastes", len(h.pending), len(h.pastes))
@@ -220,8 +223,8 @@ func TestSlowInputYields(t *testing.T) {
 // these from separate goroutines, so any order is possible.
 func TestInputLifecycle(t *testing.T) {
 	const key = `{"p":1,"s":1,"e":[{"t":"kd","c":"A"}]}`
-	start := input.Event{Type: "input-start"}
-	legacy := input.Event{Type: "kd", Code: "B"}
+	start := reliableInput{Event: input.Event{Type: "input-start"}}
+	legacy := reliableInput{Event: input.Event{Type: "kd", Code: "B"}}
 	open, connecting := webrtc.DataChannelStateOpen, webrtc.DataChannelStateConnecting
 	setup := func() (*streamHarness, *fakeChannel, *fakeChannel) {
 		h := newStreamHarness(false)
@@ -381,7 +384,7 @@ func TestCompanionReplyWithoutChannel(t *testing.T) {
 	if err := c.stream.onFast([]byte(`{"p":1,"s":1,"e":[{"t":"target","c":"missing"}]}`)); err != nil {
 		t.Fatal(err)
 	}
-	c.stream.onReliable(input.Event{Type: "input-start"})
+	c.stream.onReliable(reliableInput{Event: input.Event{Type: "input-start"}})
 	c.stream.end()
 }
 
@@ -526,33 +529,65 @@ func TestInputChannelLoss(t *testing.T) {
 	}
 }
 
-// The viewer repeats the S of a Ctrl+S after the host let go of Ctrl.
-func TestRestartSkipsOlderInput(t *testing.T) {
+// The viewer repeats the S of a Ctrl+S after the host let go of Ctrl, along
+// with whatever else it had queued.
+func TestInputGenerations(t *testing.T) {
+	paste := func(id uint32, gen uint64) reliableInput {
+		return reliableInput{input.Event{Type: "paste-text", ID: id, Code: "x"}, gen}
+	}
 	h := newStreamHarness(true)
 	h.packet(t, `{"p":1,"s":1,"e":[{"t":"kd","c":"Ctrl"}]}`)
-	h.restarted()
-	h.restarted() // the viewer may need several attempts
-	h.onReliable(input.Event{Type: "paste-text", ID: 1, Code: "x"})
-	if ack := h.packet(t, `{"p":2,"s":2,"e":[{"t":"kd","c":"S"},{"t":"paste","id":1}]}`); ack != `{"p":2,"ack":3}` {
+	h.packet(t, `{"p":2,"s":3,"e":[{"t":"kd","c":"early"}]}`)
+	h.onReliable(paste(1, 0))
+	h.restarted() // disconnected
+	h.restarted() // and several restarts
+	h.onReliable(paste(2, 0))
+	const old = `{"p":3,"s":2,"e":[{"t":"kd","c":"S"},{"t":"reset"},{"t":"paste","id":1},{"t":"kd","c":"T"}]}`
+	if ack := h.packet(t, old); ack != `{"p":3,"g":2,"ack":0}` {
 		t.Errorf("ack %q", ack)
 	}
-	h.packet(t, `{"p":3,"s":4,"e":[{"t":"reset"},{"t":"kd","c":"B"}]}`)
-	h.expect(t, "kdCtrl", "release", "release", "reset", "kdB")
 	if len(h.pastes) != 0 {
-		t.Error("kept a skipped paste")
+		t.Error("kept an old paste")
 	}
-	// A request that's handled after the reset can't block input for good.
+	// The viewer starts its own generation when it notices first. Its paste
+	// can overtake that.
+	h.onReliable(paste(3, 1000))
+	if ack := h.packet(t, `{"p":4,"g":1000,"s":1,"e":[{"t":"reset"},{"t":"paste","id":3},{"t":"kd","c":"B"}]}`); ack != `{"p":4,"g":1000,"ack":3}` {
+		t.Errorf("ack %q", ack)
+	}
+	h.packet(t, old)
+	h.expect(t, "kdCtrl", "release", "release", "release", "reset", "pastex", "kdB")
+	// A restart request that's handled late costs input, but doesn't mix it.
 	h.restarted()
-	h.skipUntil = time.Now()
-	h.packet(t, `{"p":4,"s":6,"e":[{"t":"kd","c":"C"}]}`)
-	if h.log[len(h.log)-1] != "kdC" {
-		t.Error("still skipping")
+	h.packet(t, `{"p":5,"g":1000,"s":4,"e":[{"t":"kd","c":"C"}]}`)
+	h.packet(t, `{"p":6,"g":1001,"s":1,"e":[{"t":"kd","c":"D"}]}`)
+	if got := h.log[len(h.log)-2:]; !slices.Equal(got, []string{"release", "kdD"}) {
+		t.Errorf("applied %q", got)
 	}
-	// Viewers that use only the reliable channel send no reset for this.
-	old := newStreamHarness(false)
-	old.restarted()
-	old.onReliable(input.Event{Type: "kd", Code: "A"})
-	old.expect(t, "release", "kdA")
+	// Viewers that use only the reliable channel have no generations.
+	legacy := newStreamHarness(false)
+	legacy.announced = false
+	legacy.restarted()
+	legacy.onReliable(reliableInput{Event: input.Event{Type: "kd", Code: "A"}})
+	legacy.expect(t, "release", "kdA")
+}
+
+func TestInputLimits(t *testing.T) {
+	h := newStreamHarness(true)
+	h.data.queued = maxAckBuffer + 1
+	if ack := h.packet(t, `{"p":1,"s":1,"e":[{"t":"kd","c":"A"}]}`); ack != "" {
+		t.Error("queued an ack for a viewer that isn't reading")
+	}
+	h.data.queued = 0
+	if ack := h.packet(t, `{"p":2,"s":1,"e":[{"t":"kd","c":"A"}]}`); ack != `{"p":2,"ack":1}` {
+		t.Errorf("ack %q", ack)
+	}
+	for id := range uint32(maxPastes) {
+		h.onReliable(reliableInput{Event: input.Event{Type: "paste-text", ID: id}})
+	}
+	h.expect(t, "kdA")
+	h.onReliable(reliableInput{Event: input.Event{Type: "paste-text", ID: maxPastes}})
+	h.expect(t, "kdA", "release") // rather than wait forever
 }
 
 // Another viewer's slow request can hold the cursor lock when this one's

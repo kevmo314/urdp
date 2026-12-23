@@ -71,7 +71,7 @@ async function negotiate(pc) {
     // Closing the connection closes the channels too. Only recover from losing
     // them on the live one.
     setTimeout(() => { if (pc === window.urdpPC && pc.connectionState !== 'closed') reconnect(); }, 500);
-  });
+  }, () => { if (input === channels.input) reset(); });
   ({ input, sender: inputSender } = channels);
   input.onopen = () => scheduleResize(true);
   move = pc.createDataChannel('move', { ordered: false, maxRetransmits: 0, priority: 'medium' });
