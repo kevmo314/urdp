@@ -3,11 +3,20 @@
 export function gatheringComplete(pc, again = false) {
   if (!again && pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(t);
+      pc.removeEventListener('icegatheringstatechange', check);
+      resolve();
+    };
+    // Don't take the end of an earlier, slow gathering for this one's.
+    let started = !again;
+    const check = () => {
+      if (pc.iceGatheringState === 'gathering') started = true;
+      if (pc.iceGatheringState === 'complete' && started) done();
+    };
     // Host candidates arrive almost immediately; don't wait on slow STUN.
-    const t = setTimeout(resolve, 1000);
-    pc.addEventListener('icegatheringstatechange', () => {
-      if (pc.iceGatheringState === 'complete') { clearTimeout(t); resolve(); }
-    });
+    const t = setTimeout(done, 1000);
+    pc.addEventListener('icegatheringstatechange', check);
   });
 }
 

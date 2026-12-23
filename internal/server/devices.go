@@ -152,6 +152,7 @@ type gamepadMsg struct {
 	Buttons []float64 `json:"b"`
 	Axes    []float64 `json:"a"`
 	Gone    bool      `json:"gone"`
+	Resume  uint32    `json:"resume"` // last ICE restart; see session.restart
 }
 
 // gamepads holds one viewer's virtual controllers, keyed by the browser's
@@ -168,6 +169,14 @@ type gamepads struct {
 	edge   [maxGamepads]uint64
 	closed bool
 	failed bool
+	resume uint32 // ignore states from before this restart
+}
+
+// ignoreBefore drops states sent before the viewer finished an ICE restart.
+func (g *gamepads) ignoreBefore(restart uint32) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.resume = restart
 }
 
 const maxGamepads = 4
@@ -202,6 +211,9 @@ func (g *gamepads) handle(data []byte) uint64 {
 			pad.Close()
 			delete(g.pads, m.Index)
 		}
+		return 0
+	}
+	if m.Resume < g.resume {
 		return 0
 	}
 	if pad == nil {

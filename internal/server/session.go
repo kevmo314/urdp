@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -31,6 +32,16 @@ type session struct {
 
 	restartToken string // see viewerAnswer
 	restartMu    sync.Mutex
+	// Guarded by restartMu: the last restart applied.
+	lastRestart        time.Time
+	lastResume         uint32
+	restartAnswer      *webrtc.SessionDescription
+	restartCredentials string
+	// When the first restart since the viewer was last connected came, in
+	// Unix ms, or 0.
+	restartingSince atomic.Int64
+	// Guarded by mu: drop input until this "resume" event, unless 0.
+	awaitResume uint32
 
 	mu   sync.Mutex
 	disp *input.Dispatcher
@@ -92,6 +103,15 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 		var event input.Event
 		if err := json.Unmarshal(m.Data, &event); err != nil {
 			log.Printf("input: %v", err)
+			return
+		}
+		if event.Type == "resume" {
+			if dc == s.ctl {
+				s.resumeLocked(event.ID)
+			}
+			return
+		}
+		if s.awaitResume != 0 {
 			return
 		}
 		if event.Type == "copy" || event.Type == "paste" {
