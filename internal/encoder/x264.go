@@ -132,10 +132,18 @@ static enc *enc_open(int w, int h, int fps, int kbps, int keyint, int threads, i
 	e->mbs = ((w + 15) / 16) * ((h + 15) / 16);
 	e->h = x264_encoder_open(&p);
 	if (!e->h) { free(e); return NULL; }
-	if (x264_picture_alloc(&e->in, X264_CSP_I420, w, h) < 0) { x264_encoder_close(e->h); free(e); return NULL; }
-	pthread_mutex_init(&e->mu, NULL);
-	pthread_cond_init(&e->cond, NULL);
+	if (x264_picture_alloc(&e->in, X264_CSP_I420, w, h) < 0) goto close;
+	if (pthread_mutex_init(&e->mu, NULL)) goto clean;
+	if (pthread_cond_init(&e->cond, NULL)) goto destroy;
 	return e;
+destroy:
+	pthread_mutex_destroy(&e->mu);
+clean:
+	x264_picture_clean(&e->in);
+close:
+	x264_encoder_close(e->h);
+	free(e);
+	return NULL;
 }
 
 static void enc_close(enc *e) {

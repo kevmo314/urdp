@@ -106,7 +106,7 @@ func (p *pipeline) targetKbps(sentBps int) int {
 type pipelineStats struct {
 	Width, Height int
 	CaptureMs     float64
-	EncodeMs      float64
+	EncodeMs      float64 // excludes SendMs, even where a sliced encoder overlaps them
 	SendMs        float64
 	Bytes         int
 	BitrateKbps   int
