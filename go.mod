@@ -42,3 +42,5 @@ require (
 )
 
 replace github.com/pion/bwe => github.com/kevmo314/bwe v0.1.1-0.20261213084017-4c003a452d16
+
+replace github.com/pion/interceptor => github.com/kevmo314/interceptor v0.1.54-0.20261223053138-559bafd0573e

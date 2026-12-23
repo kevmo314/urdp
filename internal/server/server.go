@@ -269,16 +269,16 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	}
 	ir.Add(videoFeedbackFactory{feedback})
 	router := &feedbackRouter{}
+	pacer := newVideoPacer(maxBps)
 	gccFactory, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
 		if useV2 {
 			estimator, err := newLossV2(maxBps)
 			if err != nil {
 				return nil, err
 			}
-			return &repairBWE{BandwidthEstimator: estimator, router: router}, nil
+			return &repairBWE{BandwidthEstimator: estimator, router: router, pacer: pacer}, nil
 		}
-		// GCC's own pacer would delay every frame. pacer spreads out only
-		// large ones, and only on congested paths.
+		// Not GCC's own pacer, which would also delay retransmissions.
 		estimator, err := gcc.NewSendSideBWE(
 			gcc.SendSideBWEInitialBitrate(maxBps),
 			gcc.SendSideBWEMinBitrate(minBitrate),
@@ -288,7 +288,7 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 		if err != nil {
 			return nil, err
 		}
-		return &repairBWE{BandwidthEstimator: estimator, router: router}, nil
+		return &repairBWE{BandwidthEstimator: estimator, router: router, pacer: pacer}, nil
 	})
 	if err != nil {
 		return nil, nil, err
@@ -319,15 +319,7 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	if err := webrtc.ConfigureTWCCSender(m, ir); err != nil {
 		return nil, nil, err
 	}
-	// Outside FEC, NACK and transport-cc, which must see real send times.
-	pace := newPacer(time.Second/time.Duration(max(cfg.Encoder.FPS, 1)), func() int {
-		if bwe == nil {
-			return maxBps
-		}
-		return bwe.GetTargetBitrate()
-	}, congestionSigns(func() cc.BandwidthEstimator { return bwe }, maxBps))
-	router.pacer = pace
-	ir.Add(pacerFactory{pace})
+	ir.Add(pacer)
 	ir.Add(playoutDelayFactory{})
 
 	se := peerSettings(cfg)
