@@ -87,6 +87,7 @@ test('input before the channels open is not sent and does not hold up later inpu
 test('events repeat until acknowledged', () => {
   const { sender, fast, ack, advance, timers } = setup();
   sender.send({ t: 'kd', c: 'KeyA' });
+  advance(2);
   sender.send({ t: 'ku', c: 'KeyA' });
   const events = [{ t: 'kd', c: 'KeyA' }, { t: 'ku', c: 'KeyA' }];
   assert.deepEqual(fast.sent, [{ p: 1, s: 1, e: events.slice(0, 1) }, { p: 2, s: 1, e: events }]);
@@ -103,11 +104,12 @@ test('events repeat until acknowledged', () => {
 });
 
 test('clicks, caret probes, resizes and pastes share one order', () => {
-  const { sender, reliable, fast } = setup();
+  const { sender, reliable, fast, advance } = setup();
   const events = [{ t: 'd', b: 0 }, { t: 'u', b: 0 }, { t: 'caret', c: '1' }, { t: 'resize', width: 640, height: 480 }];
   for (const e of events) sender.send(e);
   sender.send({ t: 'paste', id: 7, c: 'text' });
   sender.send({ t: 'kd', c: 'Tab' });
+  advance(2);
   assert.deepEqual(reliable.sent, [{ t: 'paste-text', id: 7, c: 'text' }]);
   assert.deepEqual(fast.sent.at(-1).e, [...events, { t: 'paste', id: 7 }, { t: 'kd', c: 'Tab' }]);
 });
@@ -152,6 +154,73 @@ test('bulk typing is paced, not dropped', () => {
   }
 });
 
+test('losing several packets of a burst costs one round trip, not one each', () => {
+  const h = setup();
+  h.sender.rtt = 100;
+  for (let i = 0; i < 400; i++) h.sender.send({ t: 'text', c: String(i) });
+  h.advance(2); // the rest of the synchronous burst goes out together
+  const first = h.fast.sent.splice(0);
+  const seqs = new Set(first.flatMap(p => p.e.map((_, i) => p.s + i)));
+  assert(first.length <= 10, `${first.length} packets`);
+  assert(seqs.size > 200 && seqs.size < 400, `${seqs.size} events in the window`);
+  // Everything after the first packet is lost. All of it repeats at once.
+  h.advance(135);
+  const again = new Set(h.fast.sent.flatMap(p => p.e.map((_, i) => p.s + i)));
+  assert.equal(again.size, seqs.size);
+  // Later packets repeated once, the first one several times.
+  const copies = h.fast.sent.filter(p => p.s === Math.max(...first.map(q => q.s))).length;
+  assert.equal(copies, 1);
+});
+
+test('typing does not repeat old packets or use up tries', () => {
+  const h = setup();
+  for (let i = 0; i < 60; i++) h.sender.send({ t: 'text', c: String(i) }); // more than a packet
+  h.advance(3);
+  h.fast.sent = [];
+  for (let i = 0; i < 5; i++) { h.sender.send({ t: 'text', c: 'x' }); h.advance(3); }
+  assert(h.fast.sent.every(p => p.s > 1), 'repeated the oldest packet');
+  // Waking after a long sleep and typing at once must wait for an ack.
+  h.sender.progress -= 3600000;
+  for (let i = 0; i < 40; i++) { h.sender.send({ t: 'kd', c: 'KeyA' }); h.advance(3); }
+  assert.equal(h.failed, 0);
+});
+
+test('a send that throws is retried, or fails the stream if the channel is gone', () => {
+  const h = setup();
+  const send = h.fast.send;
+  h.fast.send = () => { throw new Error('OperationError'); };
+  h.sender.send({ t: 'ku', c: 'KeyA' });
+  assert.equal(h.sender.queue[0].at, undefined);
+  h.advance(100);
+  h.fast.send = send;
+  h.advance(25);
+  assert.deepEqual(h.fast.sent[0].e, [{ t: 'ku', c: 'KeyA' }]);
+  h.fast.readyState = 'closing';
+  h.advance(25);
+  assert.deepEqual([h.failed, h.timers()], [1, 0]);
+});
+
+test('losing the reliable channel fails in any state, once', () => {
+  for (const ready of [false, true]) {
+    const h = setup({ ready });
+    h.reliable.readyState = 'closed';
+    h.reliable.dispatchEvent(new Event('close'));
+    h.fast.dispatchEvent(new Event('close'));
+    h.sender.ready();
+    h.sender.send({ t: 'kd', c: 'KeyA' });
+    assert.deepEqual([h.failed, h.reliable.sent.length, h.fast.sent.length], [1, 0, 0]);
+  }
+  // It can also close before the fast channel opens.
+  const h = setup({ ready: false });
+  h.fast.readyState = 'connecting';
+  h.sender.ready();
+  h.reliable.readyState = 'closing';
+  h.fast.readyState = 'open';
+  h.fast.dispatchEvent(new Event('open'));
+  assert.equal(h.sender.state, 'reliable');
+  assert.equal(h.reliable.sent.length, 0);
+});
+
 test('wheel events share packets without losing distance', () => {
   const { sender, fast, advance } = setup();
   for (let i = 0; i < 100; i++) { sender.send({ t: 'w', dx: 1, dy: 2 }); advance(1); }
@@ -160,14 +229,26 @@ test('wheel events share packets without losing distance', () => {
   assert.equal(s, 1);
   assert(e.length < 15, `${e.length} events`);
   assert.equal(e.reduce((sum, w) => sum + w.dy, 0), 200);
-  // A click after unsent motion goes out at once, with the motion first.
+  // A click after unsent motion goes out right after it.
   sender.send({ t: 'w', dx: 0, dy: 1 });
   sender.send({ t: 'w', dx: 0, dy: 1 });
   sender.send({ t: 'd', b: 0 });
-  assert.equal(fast.sent.at(-1).e.at(-1).t, 'd');
+  advance(2);
+  assert.deepEqual(fast.sent.at(-1).e.slice(-2).map(x => x.t), ['w', 'd']);
 });
 
-test('resends slow down on a dead path, then the stream fails once', () => {
+test('a merged wheel event stays within what the host applies', () => {
+  const h = setup();
+  h.fast.bufferedAmount = 1e5;
+  for (let i = 0; i < 10; i++) h.sender.send({ t: 'w', dx: 0, dy: -800 });
+  h.fast.bufferedAmount = 0;
+  h.advance(30);
+  const sizes = h.fast.sent.at(-1).e.map(w => w.dy);
+  assert.equal(sizes.reduce((a, b) => a + b), -8000);
+  assert(sizes.every(dy => dy >= -2000), String(sizes));
+});
+
+test('resends slow down on a dead path, and the stream fails after ten seconds', () => {
   const h = setup();
   h.sender.send({ t: 'kd', c: 'KeyA' });
   h.advance(1000);
@@ -177,8 +258,10 @@ test('resends slow down on a dead path, then the stream fails once', () => {
   h.fast.bufferedAmount = 1e5;
   h.advance(1000);
   assert.equal(h.fast.sent.length, n + 10);
+  h.fast.bufferedAmount = 0;
+  h.advance(6900);
   assert.equal(h.failed, 0);
-  h.advance(12000);
+  h.advance(200);
   assert.equal(h.failed, 1);
   h.sender.send({ t: 'kd', c: 'KeyB' }); // nothing out of order afterwards
   h.fast.dispatchEvent(new Event('close'));

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/pion/webrtc/v4"
+
 	"github.com/kevmo314/urdp/internal/input"
 )
 
@@ -23,7 +25,7 @@ const fastInputReady = `{"t":"input-ready"}`
 const (
 	maxFastPacket = 4096 // viewers stay under one datagram
 	// maxFastAhead bounds the events held while an earlier one is missing.
-	// Viewers have at most eight packets in flight.
+	// Viewers send at most eight packets' worth beyond what's acknowledged.
 	maxFastAhead = 1024
 	maxPastes    = 8
 	maxInputStep = 64
@@ -40,57 +42,190 @@ type fastAck struct {
 	Seq uint64 `json:"ack"`
 }
 
+// inputChannel is the part of a webrtc.DataChannel the stream uses.
+type inputChannel interface {
+	ReadyState() webrtc.DataChannelState
+	SendText(string) error
+	Close() error
+}
+
 // inputStream puts a viewer's input back in order. Everything that depends on
 // order is an event in this one sequence, and an event is applied only after
 // all those before it. None are ever skipped: a viewer that can't make
-// progress reconnects, and closing the stream drops what wasn't applied.
+// progress reconnects, and ending the stream drops what wasn't applied.
 //
 // Pasted text is too big for a packet. It comes on the reliable channel, and
 // the paste event waits for it.
+//
+// Pion reports what happens to the two channels from separate goroutines, in
+// any order. All of it is serialized by mu, the owner's lock:
+//
+//   - Channels register before Pion reads from them. Only the first with each
+//     label counts.
+//   - Until the viewer sends input-start, packets are held and input on the
+//     reliable channel applies directly. Losing the fast channel now only
+//     rules the stream out, and the viewer stays on the reliable one.
+//   - Losing the reliable channel, losing the fast one after input-start, or
+//     the end of the session ends all input. What's held is released in the
+//     same critical section, and nothing is applied afterwards.
 type inputStream struct {
+	mu      sync.Locker
+	apply   func(input.Event) // called with mu held
+	release func()            // lifts what's held; called with mu held
+
+	reliable, fast inputChannel
+	announced      bool // told the viewer it may use the fast channel
+	started        bool // earlier input on the reliable channel was applied
+	fastLost       bool
+	ended          bool
+
 	seq     uint64 // last event applied
-	started bool   // earlier input on the reliable channel was applied
-	closed  bool
 	pending map[uint64]input.Event
 	pastes  map[uint32]string
 }
 
-// receive stores a packet's events until step can apply them.
-func (s *inputStream) receive(data []byte) (id uint64, err error) {
+// addReliable and addFast register a channel, and report whether to use it.
+func (s *inputStream) addReliable(dc inputChannel) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reliable != nil || s.ended {
+		return false
+	}
+	s.reliable = dc
+	return true
+}
+
+func (s *inputStream) addFast(dc inputChannel) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fast != nil || s.ended {
+		return false
+	}
+	s.fast = dc
+	return true
+}
+
+// opened runs when either channel opens, and offers the fast one once both
+// have.
+func (s *inputStream) opened() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.announced || s.ended || s.fastLost {
+		return
+	}
+	for _, dc := range []inputChannel{s.reliable, s.fast} {
+		if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+			return
+		}
+	}
+	s.announced = s.reliable.SendText(fastInputReady) == nil
+}
+
+// fastClosed runs when the fast channel closes. It reports whether that ended
+// the viewer's input.
+func (s *inputStream) fastClosed() bool {
+	s.mu.Lock()
+	s.fastLost = true
+	started := s.started
+	s.pending = nil
+	s.mu.Unlock()
+	if started {
+		s.end()
+	}
+	return started
+}
+
+// end stops all input for good and releases what's held. It closes the
+// channels too, so that a viewer that lost only one of them notices.
+func (s *inputStream) end() {
+	s.mu.Lock()
+	first := !s.ended
+	s.ended, s.pending, s.pastes = true, nil, nil
+	if first {
+		s.release()
+	}
+	channels := []inputChannel{s.reliable, s.fast}
+	s.mu.Unlock()
+	if first {
+		for _, dc := range channels {
+			if dc != nil {
+				_ = dc.Close()
+			}
+		}
+	}
+}
+
+// onReliable applies a message from the reliable channel.
+func (s *inputStream) onReliable(e input.Event) {
+	s.mu.Lock()
+	switch {
+	case s.ended:
+	case e.Type == "input-start" && s.fastLost:
+		// The viewer switched just as the channel closed.
+		s.mu.Unlock()
+		s.end()
+		return
+	case e.Type == "input-start":
+		s.started = true
+	case e.Type == "paste-text":
+		if s.pastes == nil {
+			s.pastes = make(map[uint32]string)
+		}
+		if len(s.pastes) < maxPastes {
+			s.pastes[e.ID] = e.Code
+		}
+	default:
+		s.apply(e)
+	}
+	s.mu.Unlock()
+	s.pump()
+}
+
+// onFast applies a packet from the fast channel and acknowledges it.
+func (s *inputStream) onFast(data []byte) error {
 	var p fastPacket
 	if len(data) > maxFastPacket {
-		return 0, errors.New("fast input packet too large")
+		return errors.New("fast input packet too large")
 	}
 	if err := json.Unmarshal(data, &p); err != nil {
-		return 0, err
+		return err
 	}
 	if p.First == 0 || len(p.Events) == 0 {
-		return 0, errors.New("malformed fast input packet")
+		return errors.New("malformed fast input packet")
+	}
+	s.mu.Lock()
+	if s.ended || s.fastLost {
+		s.mu.Unlock()
+		return nil
 	}
 	if s.pending == nil {
 		s.pending = make(map[uint64]input.Event)
 	}
 	for i, e := range p.Events {
-		if seq := p.First + uint64(i); !s.closed && seq > s.seq && seq-s.seq <= maxFastAhead {
+		if seq := p.First + uint64(i); seq > s.seq && seq-s.seq <= maxFastAhead {
 			s.pending[seq] = e
 		}
 	}
-	return p.ID, nil
-}
+	s.mu.Unlock()
+	s.pump()
 
-// paste stores the text for a paste event.
-func (s *inputStream) paste(e input.Event) {
-	if s.pastes == nil {
-		s.pastes = make(map[uint32]string)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return nil
 	}
-	if !s.closed && len(s.pastes) < maxPastes {
-		s.pastes[e.ID] = e.Code
+	ack, err := json.Marshal(fastAck{ID: p.ID, Seq: s.seq})
+	if err != nil {
+		return err
 	}
+	// The viewer repeats what an unsent ack would have covered.
+	_ = s.fast.SendText(string(ack))
+	return nil
 }
 
 func (s *inputStream) next() (input.Event, bool) {
 	e, ok := s.pending[s.seq+1]
-	if !ok || !s.started {
+	if !ok || !s.started || s.ended {
 		return e, false
 	}
 	if e.Type == "paste" {
@@ -106,63 +241,27 @@ func (s *inputStream) next() (input.Event, bool) {
 
 // step applies the events that are due, up to a limit, and reports whether
 // to call it again.
-func (s *inputStream) step(apply func(input.Event)) bool {
+func (s *inputStream) step() bool {
 	for range maxInputStep {
 		e, ok := s.next()
 		if !ok {
 			return false
 		}
-		apply(e)
+		s.apply(e)
 		switch e.Type {
-		case "copy", "paste", "caret", "resize": // these wait on other apps
-			return true
+		case "copy", "paste", "caret", "resize", "target", "d":
+			return true // these wait on other apps
 		}
 	}
 	return true
 }
 
-func (s *inputStream) close() {
-	s.closed, s.pending, s.pastes = true, nil, nil
-}
-
-// pump applies the events that are due. It lets go of mu between slow ones,
+// pump applies the events that are due. It lets go of mu after slow ones,
 // since cursor updates for all viewers can be waiting on it.
-func (s *inputStream) pump(mu sync.Locker, apply func(input.Event)) {
+func (s *inputStream) pump() {
 	for more := true; more; {
-		mu.Lock()
-		more = s.step(apply)
-		mu.Unlock()
+		s.mu.Lock()
+		more = s.step()
+		s.mu.Unlock()
 	}
-}
-
-// handle processes a packet and returns the acknowledgement.
-func (s *inputStream) handle(mu sync.Locker, data []byte, apply func(input.Event)) (string, error) {
-	mu.Lock()
-	id, err := s.receive(data)
-	mu.Unlock()
-	if err != nil {
-		return "", err
-	}
-	s.pump(mu, apply)
-	mu.Lock()
-	defer mu.Unlock()
-	b, err := json.Marshal(fastAck{ID: id, Seq: s.seq})
-	return string(b), err
-}
-
-// control handles the reliable channel's part of the stream. It reports
-// whether the message was one.
-func (s *inputStream) control(mu sync.Locker, e input.Event, apply func(input.Event)) bool {
-	if e.Type != "input-start" && e.Type != "paste-text" {
-		return false
-	}
-	mu.Lock()
-	if e.Type == "input-start" {
-		s.started = true
-	} else {
-		s.paste(e)
-	}
-	mu.Unlock()
-	s.pump(mu, apply)
-	return true
 }
