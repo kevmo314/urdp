@@ -485,6 +485,7 @@ func (p *pipeline) run() {
 				// Part of the frame went out: its timestamp is taken, even if
 				// the retry captures the same picture.
 				lastStamp = stamp
+				lastPacket = nil // may be the encoder's memory
 			}
 			if errors.Is(err, encoder.ErrReopen) {
 				enc.Close()
