@@ -92,7 +92,7 @@ mac: mac-deps mac-driver
 # needs the X11 and PulseAudio libraries every desktop already has. Distro
 # packages don't ship a static x264, so it's built from source.
 LINUX_DEPS = $(CURDIR)/third_party/linux
-LINUX_STATIC_LIBS = x264 opus vpx aom
+LINUX_STATIC_LIBS = x264 opus vpx aom Xpresent
 
 $(LINUX_DEPS)/lib/libx264.a:
 	@mkdir -p $(LINUX_DEPS)/src
@@ -110,13 +110,14 @@ linux-release: $(LINUX_DEPS)/lib/libx264.a $(LINUX_DEPS)/lib/libavcodec.a
 	@printf '%s\n' '#!/bin/sh' 'set -e' 'flags=$$(pkg-config "$$@")' \
 		'for l in $(LINUX_STATIC_LIBS); do' \
 		'  case " $$flags " in *" -l$$l "*) ;; *) continue;; esac' \
-		'  a=$$(pkg-config --variable=libdir $$l)/lib$$l.a' \
+		'  p=$$(echo $$l | tr A-Z a-z)' \
+		'  a=$$(pkg-config --variable=libdir $$p)/lib$$l.a' \
 		'  [ -f "$$a" ] || a=$$($${CC:-cc} -print-file-name=lib$$l.a)' \
 		'  [ -f "$$a" ] || continue' \
-		'  priv=$$(pkg-config --static --libs-only-l $$l | sed "s|-l$$l\\b||")' \
+		'  priv=$$(pkg-config --static --libs-only-l $$p | sed "s|-l$$l\\b||")' \
 		'  flags=$$(printf "%s" "$$flags" | sed "s|-l$$l\\b|$$a $$priv|")' \
 		'done' \
 		'printf "%s\n" "$$flags"' > bin/pkg-config-static
 	@chmod +x bin/pkg-config-static
-	PKG_CONFIG_PATH=$(LINUX_DEPS)/lib/pkgconfig PKG_CONFIG=$(CURDIR)/bin/pkg-config-static go build -tags libav -a -ldflags "-s -w" -o bin/urdp .
-	@! readelf -d bin/urdp | grep NEEDED | grep -E 'libx264|libopus|libvpx|libaom|libva|libavcodec|libavutil|libcuda|libnvidia-encode'
+	PKG_CONFIG_PATH=$(LINUX_DEPS)/lib/pkgconfig PKG_CONFIG=$(CURDIR)/bin/pkg-config-static go build -tags libav,nvgl -a -ldflags "-s -w" -o bin/urdp .
+	@! readelf -d bin/urdp | grep NEEDED | grep -E 'libx264|libopus|libvpx|libaom|libva|libavcodec|libavutil|libcuda|libnvidia-encode|libGL|libXpresent'

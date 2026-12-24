@@ -3,7 +3,7 @@
 package encoder
 
 /*
-#cgo pkg-config: gl ffnvcodec
+#cgo pkg-config: ffnvcodec
 #cgo LDFLAGS: -ldl
 #include "nvgl_linux.h"
 #include "nvslice_linux.h"
