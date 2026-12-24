@@ -166,6 +166,24 @@ The viewer's microphone, webcam and gamepads can appear on the host as virtual d
   sudo usermod -aG input $USER
   ```
 
+#### Gamepads without a virtual device
+
+Containers and other hosts without `/dev/uinput` can pass gamepads straight to a program that reads them itself. Set `URDP_GAMEPAD_UDP` to the loopback address the program listens on, for example `URDP_GAMEPAD_UDP=127.0.0.1:47800`. This works on every platform. It replaces the virtual controllers while set, and nothing changes without it.
+
+urdp sends one 20-byte datagram per change, and repeats the last one every 250ms. Integers are little endian.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `UPAD` |
+| 4 | 1 | slot, 0 to 3 |
+| 5 | 1 | 1 while connected, 0 once unplugged |
+| 6 | 2 | zero |
+| 8 | 12 | `XINPUT_GAMEPAD`: buttons (u16), left and right trigger (u8), left X, left Y, right X, right Y (i16, up is positive) |
+
+When a viewer unplugs a pad or leaves, urdp sends a single datagram with the connected byte at 0. Treat a slot as unplugged as well when nothing has arrived for two seconds, in case urdp was killed.
+
+To rumble, answer the sender's address with 12 bytes: `UPAD`, the slot, three zero bytes, then the strong and weak motor speeds (u16). Speeds hold until the next answer. The datagrams carry no authentication, so only loopback addresses are accepted.
+
 ### Host settings
 
 Open **Settings → Active streams** to see video connections, including viewers waiting for the encoder. Select **End stream** and confirm to disconnect one viewer. Other viewers and the host application keep running. Anyone with access to the host UI can use this control. The same operations are available through `GET /api/streams` and `DELETE /api/streams/{id}`. Input-only connections are excluded.
