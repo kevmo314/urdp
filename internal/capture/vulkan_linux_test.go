@@ -12,14 +12,16 @@ import (
 )
 
 func TestVulkanFrameLease(t *testing.T) {
+	t.Setenv("DISPLAY", ":5.0")
 	for _, window := range []uint32{0, 7, 8} {
-		addr := &net.UnixAddr{Name: filepath.Join(t.TempDir(), "frame"), Net: "unixpacket"}
+		dir := t.TempDir()
+		addr := &net.UnixAddr{Name: filepath.Join(dir, ":5-7"), Net: "unixpacket"}
 		listener, err := net.ListenUnix("unixpacket", addr)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer listener.Close()
-		reader := vkReader{path: addr.Name}
+		reader := vkReader{dir: dir}
 		defer reader.close()
 		file, err := os.Open(os.DevNull)
 		if err != nil {

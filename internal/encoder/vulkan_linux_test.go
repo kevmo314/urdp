@@ -12,7 +12,7 @@ import (
 )
 
 // Run against a window presenting continuously. Compare the same window
-// with URDP_VK_SOCKET set and unset. Optionally save HEVC for decoding.
+// with and without the layer, setting URDP_TEST_VK_LAYER=1 for the former. Optionally save HEVC for decoding.
 func TestVulkanHEVC(t *testing.T) {
 	window := os.Getenv("URDP_TEST_VK_WINDOW")
 	if window == "" {
@@ -62,7 +62,7 @@ func TestVulkanHEVC(t *testing.T) {
 			continue
 		}
 		vk, ok := f.GPU.(capture.VulkanBuffer)
-		if os.Getenv("URDP_VK_SOCKET") != "" && !ok {
+		if os.Getenv("URDP_TEST_VK_LAYER") != "" && !ok {
 			if n > 0 || time.Since(start) > time.Second {
 				t.Fatal("unexpected X11 fallback")
 			}

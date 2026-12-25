@@ -103,6 +103,14 @@ $(LINUX_DEPS)/lib/libx264.a:
 $(LINUX_DEPS)/lib/libavcodec.a: scripts/build-linux-nvenc.sh
 	$< "$(LINUX_DEPS)"
 
+# The Vulkan capture layer; see hooks/README.md.
+.PHONY: vulkan-layer
+vulkan-layer:
+	@mkdir -p bin/vulkan
+	$(CXX) -O2 -std=c++17 -fPIC -shared -fvisibility=hidden -pthread -static-libstdc++ -static-libgcc \
+		hooks/vulkan/layer.cpp -o bin/vulkan/liburdp-vk.so
+	cp hooks/vulkan/urdp.json bin/vulkan/
+
 linux-release: $(LINUX_DEPS)/lib/libx264.a $(LINUX_DEPS)/lib/libavcodec.a
 	@mkdir -p bin
 	@# Only the codecs are made static (with their private deps); --static on
