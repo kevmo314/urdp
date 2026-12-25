@@ -1,5 +1,5 @@
-// Opt-in Linux Vulkan layer. Each window has its own socket, with one
-// outstanding frame and one consumer.
+// Opt-in Linux Vulkan layer. Each window has its own socket and one consumer,
+// with a few buffers so that frames still on the GPU don't hold up the next.
 #define VK_USE_PLATFORM_XCB_KHR
 #define VK_USE_PLATFORM_XLIB_KHR
 #include <vulkan/vk_layer.h>
@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <thread>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <atomic>
 #include <unordered_map>
@@ -48,7 +49,7 @@ std::unordered_map<void *, Device> devices;
 #define FN(name) d.fn<PFN_vk##name>("vk" #name)
 #define IFN(name) i.fn<PFN_vk##name>("vk" #name)
 struct Packet {
-    uint32_t magic, window, w, h, format, pad;
+    uint32_t magic, window, w, h, format, slot;
     uint64_t bytes, submitted, ready;
 };
 static_assert(sizeof(Packet) == 48);
@@ -92,21 +93,30 @@ struct Stream {
     Device &d;
     VkDevice dev;
     Packet msg{};
-    int listener = -1, client = -1, fd = -1;
+    int listener = -1, client = -1;
     sockaddr_un addr{};
-    VkDeviceMemory memory{};
-    VkBuffer buffer{};
+    // A frame is copied to a free slot, and the slot is free again when the
+    // copy is done and the consumer has returned it.
+    struct Slot {
+        VkBuffer buffer{};
+        VkDeviceMemory memory{};
+        VkCommandBuffer cmd{};
+        VkFence fence{};
+        int fd = -1;
+        bool used = false;
+        uint64_t connection = 0, submitted = 0;
+    } slots[4];
     VkCommandPool pool{};
-    VkCommandBuffer cmd{};
-    VkFence fence{};
     VkQueue queue{};
     std::vector<VkImage> images;
     std::vector<VkSemaphore> done;
     std::thread worker;
-    std::mutex mutex;
+    std::mutex mutex; // guards client, connection, pending, quit and Slot::used
     std::condition_variable cv;
-    bool pending = false, quit = false, blocked = false, failed = false;
-    std::atomic<bool> busy{false};
+    std::deque<uint32_t> pending;
+    uint32_t waiting = ~0u; // the slot whose copy the worker waits for
+    uint64_t connection = 0;
+    bool quit = false, failed = false;
     explicit Stream(Device &dev) : d(dev), dev(dev.device) {}
     bool open(const std::string &path, uint32_t win, const VkSwapchainCreateInfoKHR &c,
               VkSwapchainKHR sc) {
@@ -140,13 +150,28 @@ struct Stream {
         }
         if (chmod(addr.sun_path, 0660) || listen(listener, 1))
             return false;
-        msg = {0x55564431, win, c.imageExtent.width, c.imageExtent.height, c.imageFormat};
+        msg = {0x55564432, win, c.imageExtent.width, c.imageExtent.height, c.imageFormat};
         fprintf(stderr, "urdp-vk: listening for window %#x %ux%u format %u\n", win, msg.w, msg.h,
                 msg.format);
         return true;
     }
     bool init(VkQueue q, uint32_t family) {
         queue = q;
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                   VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
+        if (FN(CreateCommandPool)(dev, &pi, nullptr, &pool))
+            return false;
+        for (auto &slot : slots)
+            if (!init(slot))
+                return false;
+        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (auto &sem : done)
+            if (FN(CreateSemaphore)(dev, &si, nullptr, &sem))
+                return false;
+        worker = std::thread([this] { run(); });
+        return true;
+    }
+    bool init(Slot &slot) {
         const auto type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
         VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
                                              nullptr, type};
@@ -156,10 +181,10 @@ struct Stream {
                              4ull * msg.w * msg.h,
                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                              VK_SHARING_MODE_EXCLUSIVE};
-        if (FN(CreateBuffer)(dev, &b, nullptr, &buffer))
+        if (FN(CreateBuffer)(dev, &b, nullptr, &slot.buffer))
             return false;
         VkMemoryRequirements req;
-        FN(GetBufferMemoryRequirements)(dev, buffer, &req);
+        FN(GetBufferMemoryRequirements)(dev, slot.buffer, &req);
         uint32_t idx = 0;
         for (; idx < d.mem.memoryTypeCount; idx++)
             if ((req.memoryTypeBits & (1u << idx)) &&
@@ -168,95 +193,111 @@ struct Stream {
         if (idx == d.mem.memoryTypeCount)
             return false;
         VkMemoryDedicatedAllocateInfo dedicated{
-            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, {}, buffer};
+            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, {}, slot.buffer};
         VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dedicated,
                                               type};
         VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &exportInfo, req.size, idx};
-        if (FN(AllocateMemory)(dev, &alloc, nullptr, &memory) ||
-            FN(BindBufferMemory)(dev, buffer, memory, 0))
+        if (FN(AllocateMemory)(dev, &alloc, nullptr, &slot.memory) ||
+            FN(BindBufferMemory)(dev, slot.buffer, slot.memory, 0))
             return false;
         msg.bytes = req.size;
-        VkMemoryGetFdInfoKHR fi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, memory, type};
-        if (FN(GetMemoryFdKHR)(dev, &fi, &fd))
-            return false;
-        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
-                                   VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
-        if (FN(CreateCommandPool)(dev, &pi, nullptr, &pool))
+        VkMemoryGetFdInfoKHR fi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, slot.memory, type};
+        if (FN(GetMemoryFdKHR)(dev, &fi, &slot.fd))
             return false;
         VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
                                        VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        if (FN(AllocateCommandBuffers)(dev, &ci, &cmd) || d.loader(dev, cmd))
+        if (FN(AllocateCommandBuffers)(dev, &ci, &slot.cmd) || d.loader(dev, slot.cmd))
             return false;
         VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        if (FN(CreateFence)(dev, &fc, nullptr, &fence))
-            return false;
-        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        for (auto &sem : done)
-            if (FN(CreateSemaphore)(dev, &si, nullptr, &sem))
-                return false;
-        worker = std::thread([this] { run(); });
-        return true;
+        return !FN(CreateFence)(dev, &fc, nullptr, &slot.fence);
     }
     void run() {
         std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
-            cv.wait(lock, [&] { return pending || quit; });
-            if (!pending)
+            cv.wait(lock, [&] { return !pending.empty() || quit; });
+            if (pending.empty())
                 return;
-            pending = false;
+            uint32_t n = pending.front();
+            auto &slot = slots[n];
+            pending.pop_front();
+            waiting = n;
             lock.unlock();
-            if (FN(WaitForFences)(dev, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
-                msg.ready = now();
-                iovec io{&msg, sizeof msg};
-                msghdr m{};
-                m.msg_iov = &io;
-                m.msg_iovlen = 1;
-                alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int))]{};
-                m.msg_control = ctrl;
-                m.msg_controllen = sizeof ctrl;
-                auto c = CMSG_FIRSTHDR(&m);
-                c->cmsg_len = CMSG_LEN(sizeof(int));
-                c->cmsg_level = SOL_SOCKET;
-                c->cmsg_type = SCM_RIGHTS;
-                memcpy(CMSG_DATA(c), &fd, sizeof fd);
-                blocked = sendmsg(client, &m, MSG_NOSIGNAL | MSG_DONTWAIT) == sizeof msg;
-            }
-            busy = false;
+            bool ready = FN(WaitForFences)(dev, 1, &slot.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+            uint64_t at = now();
             lock.lock();
+            waiting = ~0u;
+            slot.used = ready && slot.connection == connection && client >= 0 && send(n, at);
         }
     }
+    bool send(uint32_t n, uint64_t ready) {
+        Packet out = msg;
+        out.slot = n;
+        out.submitted = slots[n].submitted;
+        out.ready = ready;
+        iovec io{&out, sizeof out};
+        msghdr m{};
+        m.msg_iov = &io;
+        m.msg_iovlen = 1;
+        alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int))]{};
+        m.msg_control = ctrl;
+        m.msg_controllen = sizeof ctrl;
+        auto c = CMSG_FIRSTHDR(&m);
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        memcpy(CMSG_DATA(c), &slots[n].fd, sizeof(int));
+        return sendmsg(client, &m, MSG_NOSIGNAL | MSG_DONTWAIT) == sizeof out;
+    }
+    // Takes back the slots the consumer returned. False if it is gone.
+    bool returned() {
+        for (;;) {
+            uint8_t n;
+            auto got = recv(client, &n, 1, MSG_DONTWAIT);
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got < 0 && errno == EAGAIN)
+                return true;
+            if (got != 1 || n >= std::size(slots))
+                break;
+            slots[n].used = false;
+        }
+        close(client);
+        client = -1;
+        // Copies still on the GPU are freed by the worker.
+        for (uint32_t n = 0; n < std::size(slots); n++)
+            if (std::find(pending.begin(), pending.end(), n) == pending.end() && n != waiting)
+                slots[n].used = false;
+        return false;
+    }
     VkSemaphore capture(VkQueue q, const VkPresentInfoKHR &p) {
-        if (failed || busy || !d.queues.count(q))
+        if (failed || !d.queues.count(q))
             return {};
+        std::unique_lock<std::mutex> lock(mutex);
         if (client < 0) {
             client = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (client < 0)
                 return {};
+            connection++;
             if (!queue && !init(q, d.queues.at(q))) {
                 fprintf(stderr, "urdp-vk: export initialization failed\n");
                 failed = true;
                 return {};
             }
         }
-        if (q != queue)
+        if (q != queue || !returned())
             return {};
-        char ack;
-        auto n = recv(client, &ack, 1, MSG_DONTWAIT);
-        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
-            close(client);
-            client = -1;
-            blocked = false;
+        auto free = std::find_if(std::begin(slots), std::end(slots), [](Slot &s) { return !s.used; });
+        if (free == std::end(slots))
             return {};
-        }
-        if (blocked && n != 1)
-            return {};
-        blocked = false;
+        auto &slot = *free;
+        lock.unlock(); // the worker doesn't touch an unused slot
+        auto cmd = slot.cmd;
         auto index = p.pImageIndices[0];
         if (index >= images.size())
             return {};
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-        if (FN(ResetFences)(dev, 1, &fence) || FN(BeginCommandBuffer)(cmd, &begin))
+        if (FN(ResetFences)(dev, 1, &slot.fence) || FN(BeginCommandBuffer)(cmd, &begin))
             return {};
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                      nullptr,
@@ -269,8 +310,7 @@ struct Stream {
                                      images[index],
                                      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         // Each image has its own present semaphore, safe to reuse when
-        // the swapchain gives that image back. The single buffer can be
-        // reused only after both fence completion and the consumer ACK.
+        // the swapchain gives that image back.
         auto pipe = FN(CmdPipelineBarrier);
         // Without a semaphore to wait for, order after the queue's own work.
         VkPipelineStageFlags before = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -281,8 +321,8 @@ struct Stream {
         pipe(cmd, before, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
              nullptr, 1, &barrier);
         VkBufferImageCopy copy{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {msg.w, msg.h, 1}};
-        FN(CmdCopyImageToBuffer)(cmd, images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1,
-                                 &copy);
+        FN(CmdCopyImageToBuffer)(cmd, images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.buffer,
+                                 1, &copy);
         std::swap(barrier.oldLayout, barrier.newLayout);
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         barrier.dstAccessMask = 0;
@@ -292,7 +332,7 @@ struct Stream {
                                       VK_ACCESS_MEMORY_READ_BIT,
                                       VK_QUEUE_FAMILY_IGNORED,
                                       VK_QUEUE_FAMILY_IGNORED,
-                                      buffer,
+                                      slot.buffer,
                                       0,
                                       VK_WHOLE_SIZE};
         pipe(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 1,
@@ -309,13 +349,14 @@ struct Stream {
                             &cmd,
                             1,
                             &done[index]};
-        msg.submitted = now();
-        if (FN(QueueSubmit)(q, 1, &submit, fence))
+        slot.submitted = now();
+        if (FN(QueueSubmit)(q, 1, &submit, slot.fence))
             return {};
         {
             std::lock_guard<std::mutex> lock(mutex);
-            busy = true;
-            pending = true;
+            slot.used = true;
+            slot.connection = connection;
+            pending.push_back(&slot - slots);
         }
         cv.notify_one();
         return done[index];
@@ -333,16 +374,18 @@ struct Stream {
         for (auto sem : done)
             if (sem)
                 FN(DestroySemaphore)(dev, sem, nullptr);
-        if (fence)
-            FN(DestroyFence)(dev, fence, nullptr);
+        for (auto &slot : slots) {
+            if (slot.fence)
+                FN(DestroyFence)(dev, slot.fence, nullptr);
+            if (slot.buffer)
+                FN(DestroyBuffer)(dev, slot.buffer, nullptr);
+            if (slot.memory)
+                FN(FreeMemory)(dev, slot.memory, nullptr);
+            if (slot.fd >= 0)
+                close(slot.fd);
+        }
         if (pool)
             FN(DestroyCommandPool)(dev, pool, nullptr);
-        if (buffer)
-            FN(DestroyBuffer)(dev, buffer, nullptr);
-        if (memory)
-            FN(FreeMemory)(dev, memory, nullptr);
-        if (fd >= 0)
-            close(fd);
         if (client >= 0)
             close(client);
         if (listener >= 0) {

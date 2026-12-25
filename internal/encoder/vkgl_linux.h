@@ -1,13 +1,15 @@
-// Import the layer's dedicated Vulkan buffer once per connection. The
-// producer waits for the next capture request before overwriting it.
+// Import each of the layer's dedicated Vulkan buffers once per connection. The
+// producer waits for the next capture request before overwriting a frame.
 #include <unistd.h>
 typedef struct {
     GLuint mem, buf;
     uint64_t generation;
 } vkgl;
 static int vkgl_bind(vkgl *v, uint64_t generation, int fd, size_t size) {
-    if (v->generation == generation)
+    if (v->generation == generation) {
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, v->buf);
         return 0;
+    }
     PFNGLCREATEMEMORYOBJECTSEXTPROC create =
         (void *)glXGetProcAddress((GLubyte *)"glCreateMemoryObjectsEXT");
     PFNGLDELETEMEMORYOBJECTSEXTPROC drop =
