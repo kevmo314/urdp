@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -52,5 +53,31 @@ func TestStartX(t *testing.T) {
 	}
 	if _, err := os.Stat("/tmp/.X11-unix/X" + display[1:]); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNVIDIAGPU(t *testing.T) {
+	proc, dev := t.TempDir(), t.TempDir()
+	for gpu, minor := range map[string]string{"0000:01:00.0": "0", "0000:06:00.0": "1"} {
+		if err := os.Mkdir(filepath.Join(proc, gpu), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		info := "Model: \t\t Test\nDevice Minor: \t " + minor + "\n"
+		if err := os.WriteFile(filepath.Join(proc, gpu, "information"), []byte(info), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := nvidiaGPU(proc, dev); got != "" {
+		t.Errorf("no device nodes: %q", got)
+	}
+	for _, c := range []struct{ node, want string }{
+		{"nvidia1", "0000:06:00.0"}, {"nvidia0", "0000:01:00.0"},
+	} {
+		if err := os.WriteFile(filepath.Join(dev, c.node), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := nvidiaGPU(proc, dev); got != c.want {
+			t.Errorf("with %s: %q, want %q", c.node, got, c.want)
+		}
 	}
 }

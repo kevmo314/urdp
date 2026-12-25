@@ -65,11 +65,11 @@ func parseSize(s string) (w, h int, err error) {
 }
 
 func startNVIDIA(w, h int) (string, error) {
-	gpus, _ := filepath.Glob("/proc/driver/nvidia/gpus/*")
-	if len(gpus) == 0 {
+	gpu := nvidiaGPU("/proc/driver/nvidia/gpus", "/dev")
+	if gpu == "" {
 		return "", errors.New("no NVIDIA GPU")
 	}
-	bus, err := xorgBusID(filepath.Base(gpus[0]))
+	bus, err := xorgBusID(gpu)
 	if err != nil {
 		return "", err
 	}
@@ -108,6 +108,25 @@ func startNVIDIA(w, h int) (string, error) {
 		args = append(args, "vt7")
 	}
 	return startX("Xorg", args...)
+}
+
+// nvidiaGPU returns the PCI address of the first GPU with a device node. A
+// container's proc lists the host's other GPUs too.
+func nvidiaGPU(proc, dev string) string {
+	gpus, _ := os.ReadDir(proc)
+	for _, gpu := range gpus {
+		info, _ := os.ReadFile(filepath.Join(proc, gpu.Name(), "information"))
+		for _, line := range strings.Split(string(info), "\n") {
+			minor, ok := strings.CutPrefix(line, "Device Minor:")
+			if !ok {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(dev, "nvidia"+strings.TrimSpace(minor))); err == nil {
+				return gpu.Name()
+			}
+		}
+	}
+	return ""
 }
 
 // xorgBusID converts a PCI address such as 0000:0a:00.0 to Xorg's decimal form.

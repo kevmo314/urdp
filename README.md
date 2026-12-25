@@ -141,7 +141,7 @@ If an NVIDIA GPU and its X driver (`nvidia_drv.so`) are present, this is a headl
 - Install `xserver-xorg-core` (and `xvfb` for the fallback). NVIDIA's container toolkit provides the X driver in containers with the `graphics` and `display` capabilities.
 - Xorg usually needs root. In a container without virtual terminals, urdp links `/dev/tty7` to `/dev/ptmx` so that Xorg has one to open.
 - No window manager is started. Some games need one, such as `openbox`, to take the focus.
-- With several NVIDIA GPUs the first one is used.
+- With several NVIDIA GPUs the first one with a device node (`/dev/nvidia0`, …) is used, so a container streams the GPU it was given.
 
 #### GPU capture on Xorg
 
