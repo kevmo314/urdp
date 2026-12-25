@@ -3,7 +3,10 @@
 // and their gamepads as host game controllers.
 package vdev
 
-import "errors"
+import (
+	"errors"
+	"os"
+)
 
 // ErrUnsupported is returned when the platform, or a driver it needs, is
 // unavailable. The error text should tell the user what to install.
@@ -68,5 +71,11 @@ func OpenMicrophone() (Microphone, error) { return openMicrophone() }
 // OpenCamera creates the virtual camera.
 func OpenCamera() (Camera, error) { return openCamera() }
 
-// OpenGamepad plugs in a new virtual controller.
-func OpenGamepad() (Gamepad, error) { return openGamepad() }
+// OpenGamepad plugs in a new virtual controller, or sends it to the local
+// program listening at $URDP_GAMEPAD_UDP.
+func OpenGamepad() (Gamepad, error) {
+	if addr := os.Getenv("URDP_GAMEPAD_UDP"); addr != "" {
+		return openUDPGamepad(addr)
+	}
+	return openGamepad()
+}

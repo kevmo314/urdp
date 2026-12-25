@@ -128,6 +128,7 @@ async function negotiate(pc, run) {
     const m = JSON.parse(e.data);
     if (m.t === 'input-ready') return channels.sender.ready();
     if (m.t === 'clipboard' || m.t === 'clipboard-error') return clipboard.receive(e.target, m);
+    if (m.t === 'rumble') return gamepads.rumble(m, navigator);
     if (m.t === 'caret' && e.target === input) mobile?.caret(m.c);
     if (m.t === 'ended') sourceGone(m.reason === 'host');
     if (m.t === 'notice') {

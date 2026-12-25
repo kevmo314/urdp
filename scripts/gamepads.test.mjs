@@ -93,3 +93,23 @@ test('keeps the restart number of a connection first polled after its restart', 
   poll();
   assert.equal(sent[0].restart, 1);
 });
+
+test('rumble plays on the pad in the slot, not at its browser index', () => {
+  const { pads, devices, poll } = setup();
+  const browser = { getGamepads: () => devices };
+  const played = [];
+  const vibrationActuator = {
+    playEffect: async (...effect) => played.push(effect),
+    reset: async () => played.push('reset'),
+  };
+  devices.push(null, pad(1), { ...pad(3), vibrationActuator });
+  pads.rumble({ i: 0, strong: 1, weak: 1 }, browser); // no slots yet
+  poll();
+  pads.rumble({ i: 0, strong: 1, weak: 1 }, browser); // no motors
+  pads.rumble({ i: 1, strong: 65535, weak: 0 }, browser);
+  pads.rumble({ i: 1, strong: 0, weak: 0 }, browser);
+  assert.deepEqual(played, [
+    ['dual-rumble', { duration: 800, strongMagnitude: 1, weakMagnitude: 0 }],
+    'reset',
+  ]);
+});
