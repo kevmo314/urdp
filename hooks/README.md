@@ -1,58 +1,58 @@
-# Experimental presentation capture
+# Presentation capture
 
-Use a window source and a hardware encoder on the same GPU as the application.
-Desktop capture stays unchanged. Keep the existing capture paths available for
-startup, unsupported formats and lost producers. Only enable these integrations
-for applications and local accounts you trust. The shared handles expose
-uncompressed frames to the receiving process.
+These hooks take frames from an application as it presents them, for a window
+source and a hardware encoder on the same GPU. Desktop capture stays unchanged,
+and a window goes back to the normal capture path when its frames can't be used.
+Only enable them for applications and local accounts you trust: the shared
+handles expose uncompressed frames to the receiving process.
 
 ## Vulkan on Linux
 
-The layer targets 64-bit Vulkan on Xlib or XCB. It exports a single device-local
-buffer to one local URDP pipeline. The capture submission waits on the original
-render semaphores and signals a per-image semaphore for presentation. A worker
-waits for the copy fence and sends the memory descriptor over a private Unix
-socket. While the consumer holds the frame, new presents pass through without
-another copy. The encoder imports the buffer through GL_EXT_memory_object_fd
-and converts it to NV12 for CUDA and NVENC. No pixel data travels over the socket.
-
-Build the host using the repository's Linux NVENC instructions with the
-`libav nvgl` tags. Build the layer with a C++17 compiler, Vulkan loader headers,
-Xlib and XCB development headers. From the repository root, in a private
-directory owned by the user who launches both processes, run
+The layer needs a 64-bit Vulkan application on X11 (Xlib or XCB) and a urdp built
+with the `libav nvgl` tags, such as the Linux release, on an NVIDIA GPU. Build it with a C++17
+compiler and the Vulkan, Xlib and XCB development headers:
 
 ```sh
-dir=$(mktemp -d)
-g++ -O2 -std=c++17 -fPIC -shared -fvisibility=hidden -pthread \
-    hooks/vulkan/layer.cpp -o "$dir/liburdp-vk.so"
-cp hooks/vulkan/urdp.json "$dir/"
-export URDP_VK_SOCKET="$dir/game.sock"
-VK_ADD_LAYER_PATH="$dir" VK_INSTANCE_LAYERS=VK_LAYER_URDP_capture your-vulkan-app &
-./bin/urdp -addr 127.0.0.1:8000 -encoder libav-hevc_nvenc
+make vulkan-layer
+export URDP_VK_DIR=$(mktemp -d)
+VK_ADD_LAYER_PATH="$PWD/bin/vulkan" VK_INSTANCE_LAYERS=VK_LAYER_URDP_capture your-vulkan-app &
+./bin/urdp -addr 127.0.0.1:8000
 ```
 
-For separate service accounts use a directory owned by the producer, with setgid
-and group traverse permission for the URDP account only. The socket mode is 0660.
-Use a fresh socket path for each application. Keep layer activation scoped to the
-application launcher. The host alone needs URDP_VK_SOCKET. Unset this variable
-and restart URDP to switch back to X11. Restart the application without the layer
-to remove it entirely.
+Select the application's window and check for `Vulkan GPU capture` in the log.
+Scope the layer to the application's launcher. Without the layer variables the
+application runs exactly as before.
 
-Select the application's window and check for `Vulkan GPU capture` in the logs.
-The surface must match that X window or its direct child, with the same dimensions.
-Only single-swapchain presents with wait semaphores, graphics queues, transfer
-source support, and 8-bit RGBA/BGRA are supported. Multi-GPU, HDR, Wayland,
-protected surfaces and multiple simultaneous producers are outside this trial.
+Each window has its own socket in `$URDP_VK_DIR`, or in `$XDG_RUNTIME_DIR/urdp-vk`
+if that is unset, so several windows and applications can be captured. Both
+processes need the same directory and the same `DISPLAY`. The directory must be
+private to the accounts that run them; sockets have mode 0660. For separate
+accounts, create it with the setgid bit and group access for urdp's account.
+A socket left by an application that crashed is taken over when its window id is
+used again.
 
-To benchmark a continuously presenting window, disconnect the viewer first.
-Set URDP_TEST_VK_WINDOW to the X11 window ID and optionally set
-URDP_TEST_HEVC_OUTPUT to a new private file. Run
+**Supported:** 8-bit RGBA and BGRA swapchains, one swapchain per present, and a
+surface that fills its X window or a direct child of it.
+
+**Not supported, and captured the normal way instead:** HDR and 10-bit formats,
+Wayland surfaces, protected surfaces, device groups, and swapchains whose images
+can't be copied from.
+
+The layer copies a frame to one exportable buffer after the application's own
+rendering, and passes its descriptor over the socket. While urdp holds the
+buffer, further presents go through without a copy. No pixels travel over the
+socket. urdp imports the buffer through `GL_EXT_memory_object_fd` and converts it
+for NVENC.
+
+`TestVulkanLayer` in `internal/capture` runs a small application with the layer
+and checks its frames, two windows at once, a resize and a crash. It works with
+Mesa's software driver. To measure a window that presents continuously, set
+`URDP_TEST_VK_WINDOW` to its X11 id and `URDP_TEST_VK_LAYER=1`, then run
 `go test -count=1 -v -tags 'libav nvgl' ./internal/encoder -run TestVulkanHEVC`.
-Repeat without URDP_VK_SOCKET for the X11 encoder baseline. GPU submission can
-precede actual render completion. The reported ready timestamp is taken when
-the copy fence has been observed by the worker.
+Leave out `URDP_TEST_VK_LAYER` and the layer for the X11 baseline.
+`URDP_TEST_HEVC_OUTPUT` saves the stream to a new file.
 
-## DirectX on Windows
+## DirectX on Windows (experimental)
 
 Build the Windows host with the normal libav configuration. Start it with
 `URDP_DXGI_PRESENT=1` in its environment. Use the matching application window

@@ -2,10 +2,7 @@
 
 package capture
 
-import (
-	"errors"
-	"os"
-)
+import "errors"
 
 func (s *x11Source) GPUDevice() any {
 	s.mu.Lock()
@@ -28,7 +25,7 @@ func (s *x11Source) SetGPUOutput(enabled bool) error {
 	if !enabled {
 		s.vk.close()
 	} else {
-		s.vk.path = os.Getenv("URDP_VK_SOCKET")
+		s.vk.dir = vulkanDir()
 	}
 	s.gpu = enabled
 	return nil

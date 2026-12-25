@@ -585,7 +585,7 @@ func (s *x11Source) stamp() {
 func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.gpu && !s.vk.disabled && s.vk.path != "" && s.win != 0 {
+	if s.gpu && !s.vk.disabled && s.vk.dir != "" && s.win != 0 {
 		if f, ok := s.vk.read(wait, time.Duration(s.g.interval_us)*time.Microsecond, int(s.g.w), int(s.g.h), func(win uint32) bool { return C.matches_window(s.g, C.Window(win)) != 0 }); ok {
 			if f == nil {
 				return &Frame{Pending: true}, false, nil

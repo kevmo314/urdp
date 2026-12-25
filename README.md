@@ -155,6 +155,7 @@ Unscaled desktop, monitor and window frames stay on the GPU after the first CPU 
   bin/urdp -addr 127.0.0.1:8000
   ```
   To overlap transmission with encoding, try `-encoder nvenc-slices` on NVIDIA hardware with H.264 subframe readback. This experimental backend polls the driver and sends complete slices with a single RTP timestamp per frame. Polling can cost CPU time, and sliced encoding may exceed the requested bitrate. If initialization fails, URDP tries `libav-h264_nvenc`.
+- **Vulkan applications** can hand their frames to urdp directly, without going through the X server. This uses an optional layer loaded into the application; see [hooks/README.md](hooks/README.md).
 - **VA-API** (experimental) needs a build tag and `libxpresent-dev`. It imports a single-plane Xorg pixmap through DRI3 1.2 and DMA-BUF, then uses the driver's video processor for NV12 conversion. This requires `libxcb-dri3-dev`, DRM PRIME 2 import and VA video processing support. Tested on AMD Raphael. Intel and discrete Radeon hardware remain unverified.
   ```sh
   go build -tags vadri3 -o bin/urdp .

@@ -5,6 +5,9 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -23,9 +26,21 @@ type VulkanBuffer struct {
 
 var vkGeneration atomic.Uint64
 
+// vulkanDir is where the Vulkan layer puts its sockets, or "" if there is no
+// private place for them. See hooks/vulkan/layer.cpp.
+func vulkanDir() string {
+	if dir := os.Getenv("URDP_VK_DIR"); dir != "" {
+		return dir
+	}
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(dir, "urdp-vk")
+	}
+	return ""
+}
+
 type vkReader struct {
 	disabled                      bool
-	path                          string
+	dir                           string
 	conn                          *net.UnixConn
 	frame                         *VulkanBuffer
 	id                            uint64
@@ -46,12 +61,12 @@ func (r *vkReader) close() {
 }
 
 func (r *vkReader) read(wait, interval time.Duration, w, h int, accepts func(uint32) bool) (*Frame, bool) {
-	if r.path == "" || time.Now().Before(r.retry) {
+	if r.dir == "" || time.Now().Before(r.retry) {
 		return nil, false
 	}
 	if r.conn == nil {
-		c, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: r.path, Net: "unixpacket"})
-		if err != nil {
+		c := r.dial(accepts)
+		if c == nil {
 			r.close()
 			return nil, false
 		}
@@ -131,4 +146,36 @@ func (r *vkReader) read(wait, interval time.Duration, w, h int, accepts func(uin
 		r.next = r.next.Add(interval)
 		return &Frame{Width: w, Height: h, GPU: *r.frame, Time: stamp(40)}, true
 	}
+}
+
+// dial connects to the layer's socket for an accepted window. Sockets that
+// refuse were left by an application that died.
+func (r *vkReader) dial(accepts func(uint32) bool) *net.UnixConn {
+	entries, _ := os.ReadDir(r.dir)
+	prefix := vulkanDisplay(os.Getenv("DISPLAY")) + "-"
+	for _, e := range entries {
+		id, ok := strings.CutPrefix(e.Name(), prefix)
+		if !ok {
+			continue
+		}
+		window, err := strconv.ParseUint(id, 16, 32)
+		if err != nil || !accepts(uint32(window)) {
+			continue
+		}
+		addr := net.UnixAddr{Name: filepath.Join(r.dir, e.Name()), Net: "unixpacket"}
+		if c, err := net.DialUnix("unixpacket", nil, &addr); err == nil {
+			return c
+		}
+	}
+	return nil
+}
+
+// vulkanDisplay drops the screen number, as the layer does.
+func vulkanDisplay(display string) string {
+	if i := strings.LastIndex(display, ":"); i >= 0 {
+		if dot := strings.Index(display[i:], "."); dot >= 0 {
+			display = display[:i+dot]
+		}
+	}
+	return strings.ReplaceAll(display, "/", "_")
 }

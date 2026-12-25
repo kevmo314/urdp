@@ -1,4 +1,5 @@
-// Opt-in Linux Vulkan layer. One outstanding frame, one consumer per swapchain.
+// Opt-in Linux Vulkan layer. Each window has its own socket, with one
+// outstanding frame and one consumer.
 #define VK_USE_PLATFORM_XCB_KHR
 #define VK_USE_PLATFORM_XLIB_KHR
 #include <vulkan/vk_layer.h>
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <memory>
+#include <string>
 
 namespace {
 using Lock = std::lock_guard<std::recursive_mutex>;
@@ -55,6 +57,37 @@ uint64_t now() {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
+// The socket of a window: $URDP_VK_DIR, or urdp-vk in the user's runtime
+// directory, then the X display and window that name it for the host.
+std::string socketPath(uint32_t window) {
+    std::string dir;
+    if (auto e = getenv("URDP_VK_DIR"); e && *e == '/')
+        dir = e;
+    else if (auto r = getenv("XDG_RUNTIME_DIR"); r && *r == '/')
+        dir = std::string(r) + "/urdp-vk";
+    auto e = getenv("DISPLAY");
+    if (dir.empty() || !e)
+        return {};
+    mkdir(dir.c_str(), 0700);
+    std::string display = e;
+    if (auto dot = display.find('.', display.rfind(':') + 1); dot != std::string::npos)
+        display.resize(dot); // the screen number
+    std::replace(display.begin(), display.end(), '/', '_');
+    char id[16];
+    snprintf(id, sizeof id, "-%x", window);
+    return dir + "/" + display + id;
+}
+// Binds the path, taking it over from a process that died without unlinking it.
+bool bindSocket(int fd, const sockaddr_un &addr) {
+    if (!bind(fd, (const sockaddr *)&addr, sizeof addr))
+        return true;
+    if (errno != EADDRINUSE)
+        return false;
+    int probe = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    bool stale = connect(probe, (const sockaddr *)&addr, sizeof addr) && errno == ECONNREFUSED;
+    close(probe);
+    return stale && !unlink(addr.sun_path) && !bind(fd, (const sockaddr *)&addr, sizeof addr);
+}
 struct Stream {
     Device &d;
     VkDevice dev;
@@ -75,8 +108,9 @@ struct Stream {
     bool pending = false, quit = false, blocked = false, failed = false;
     std::atomic<bool> busy{false};
     explicit Stream(Device &dev) : d(dev), dev(dev.device) {}
-    bool open(const char *path, uint32_t win, const VkSwapchainCreateInfoKHR &c, VkSwapchainKHR sc) {
-        if (!win || !path || *path != '/' || strlen(path) >= sizeof addr.sun_path || !d.loader ||
+    bool open(const std::string &path, uint32_t win, const VkSwapchainCreateInfoKHR &c,
+              VkSwapchainKHR sc) {
+        if (!win || path.empty() || path.size() >= sizeof addr.sun_path || !d.loader ||
             !FN(GetMemoryFdKHR))
             return false;
         switch (c.imageFormat) {
@@ -97,13 +131,14 @@ struct Stream {
         if (FN(GetSwapchainImagesKHR)(dev, sc, &count, images.data()))
             return false;
         addr.sun_family = AF_UNIX;
-        strcpy(addr.sun_path, path);
+        strcpy(addr.sun_path, path.c_str());
         listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (listener < 0 || bind(listener, (sockaddr *)&addr, sizeof addr)) {
+        if (listener < 0 || !bindSocket(listener, addr)) {
+            fprintf(stderr, "urdp-vk: %s: %s\n", addr.sun_path, strerror(errno));
             addr.sun_path[0] = 0;
             return false;
         }
-        if (chmod(path, 0660) || listen(listener, 1))
+        if (chmod(addr.sun_path, 0660) || listen(listener, 1))
             return false;
         msg = {0x55564431, win, c.imageExtent.width, c.imageExtent.height, c.imageFormat};
         fprintf(stderr, "urdp-vk: listening for window %#x %ux%u format %u\n", win, msg.w, msg.h,
@@ -191,7 +226,7 @@ struct Stream {
         }
     }
     VkSemaphore capture(VkQueue q, const VkPresentInfoKHR &p) {
-        if (failed || busy || !d.queues.count(q) || !p.waitSemaphoreCount)
+        if (failed || busy || !d.queues.count(q))
             return {};
         if (client < 0) {
             client = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -237,13 +272,20 @@ struct Stream {
         // the swapchain gives that image back. The single buffer can be
         // reused only after both fence completion and the consumer ACK.
         auto pipe = FN(CmdPipelineBarrier);
-        pipe(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+        // Without a semaphore to wait for, order after the queue's own work.
+        VkPipelineStageFlags before = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        if (!p.waitSemaphoreCount) {
+            before = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        }
+        pipe(cmd, before, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
              nullptr, 1, &barrier);
         VkBufferImageCopy copy{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {msg.w, msg.h, 1}};
         FN(CmdCopyImageToBuffer)(cmd, images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1,
                                  &copy);
         std::swap(barrier.oldLayout, barrier.newLayout);
-        std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.dstAccessMask = 0;
         VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
                                       nullptr,
                                       VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -424,8 +466,7 @@ VkResult createSwap(VkDevice dev, const VkSwapchainCreateInfoKHR *c, const VkAll
     Lock lock(mu);
     auto &d = devices.at(key(dev));
     auto copy = *c;
-    const char *path = getenv("URDP_VK_SOCKET");
-    bool capture = path && windows.count(c->surface) && c->imageArrayLayers == 1 &&
+    bool capture = windows.count(c->surface) && c->imageArrayLayers == 1 &&
                    !(c->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR);
     // A failed creation can retire oldSwapchain. Check transfer support up
     // front so that the original call is always forwarded exactly once.
@@ -440,7 +481,7 @@ VkResult createSwap(VkDevice dev, const VkSwapchainCreateInfoKHR *c, const VkAll
     if (!r && capture) {
         streams.erase(c->oldSwapchain);
         auto s = std::make_unique<Stream>(d);
-        if (s->open(path, windows.at(c->surface), *c, *out))
+        if (s->open(socketPath(windows.at(c->surface)), windows.at(c->surface), *c, *out))
             streams[*out] = std::move(s);
     }
     return r;
