@@ -132,6 +132,8 @@ H.264 and HEVC can be encoded on the GPU through VA-API (`vaapi-h264`, `vaapi-he
 
 `-screen` starts an X server, points urdp at it and stops it when urdp exits. Start applications with the `DISPLAY` it logs.
 
+If a graphics driver or codec library crashes urdp on Linux, it logs the crash and starts again. Applications on the `-screen` display keep running, and viewers can reconnect.
+
 ```
 ./urdp -addr 127.0.0.1:8000 -screen 1920x1080
 ```

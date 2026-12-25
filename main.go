@@ -53,7 +53,7 @@ func main() {
 		return
 	}
 
-	if *screen != "" {
+	if *screen != "" && os.Getenv(servingEnv) == "" {
 		if err := startScreen(*screen); err != nil {
 			log.Fatal(err)
 		}
@@ -69,6 +69,7 @@ func main() {
 		}
 		return
 	}
+	supervise()
 
 	if *configPath == "" {
 		path, err := settings.DefaultPath()
