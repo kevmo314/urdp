@@ -1,6 +1,9 @@
-// vkpresent WINDOWS WIDTH HEIGHT: present a solid color to each window at about
+// vkpresent WINDOWS WIDTH HEIGHT [LOAD]: present a solid color to each window at about
 // 60 fps, red to the first and blue to the second. The second waits for its
 // rendering itself and presents without a semaphore. Prints each window's id.
+//
+// With LOAD, fill 256 MB that many times a frame, keep two frames in flight, and
+// print the frame rate to stderr. That keeps the GPU busy, as a game does.
 #define VK_USE_PLATFORM_XCB_KHR
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,7 +76,8 @@ static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkIm
 int main(int argc, char **argv) {
 	int windows = argc > 1 ? atoi(argv[1]) : 1;
 	int w = argc > 2 ? atoi(argv[2]) : 640, h = argc > 3 ? atoi(argv[3]) : 480;
-	if (windows < 1 || windows > 2) return 1;
+	int load = argc > 4 ? atoi(argv[4]) : 0;
+	if (windows < 1 || windows > 2 || (load && windows > 1)) return 1;
 	xcb_connection_t *c = xcb_connect(NULL, NULL);
 	if (xcb_connection_has_error(c)) return 2;
 	xcb_screen_t *screen = xcb_setup_roots_iterator(xcb_get_setup(c)).data;
@@ -141,22 +145,57 @@ int main(int argc, char **argv) {
 	VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
 									  .commandPool = pool,
 									  .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-									  .commandBufferCount = 1};
-	VkCommandBuffer cmd;
-	CK(vkAllocateCommandBuffers(dev, &ai, &cmd));
+									  .commandBufferCount = 2};
+	VkCommandBuffer cmds[2];
+	CK(vkAllocateCommandBuffers(dev, &ai, cmds));
 	VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-	VkFence fence;
-	CK(vkCreateFence(dev, &fi, NULL, &fence));
-	for (;;) {
+	VkFence acquired, fences[2];
+	CK(vkCreateFence(dev, &fi, NULL, &acquired));
+	fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+	for (int i = 0; i < 2; i++) CK(vkCreateFence(dev, &fi, NULL, &fences[i]));
+	VkBuffer work = VK_NULL_HANDLE;
+	if (load) {
+		VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+								 .size = 256 << 20,
+								 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+		CK(vkCreateBuffer(dev, &bi, NULL, &work));
+		VkMemoryRequirements req;
+		vkGetBufferMemoryRequirements(dev, work, &req);
+		VkPhysicalDeviceMemoryProperties mp;
+		vkGetPhysicalDeviceMemoryProperties(gpu, &mp);
+		uint32_t type = 0;
+		while (!(req.memoryTypeBits & (1u << type)) ||
+			   !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+			type++;
+		VkMemoryAllocateInfo mi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+								   .allocationSize = req.size,
+								   .memoryTypeIndex = type};
+		VkDeviceMemory memory;
+		CK(vkAllocateMemory(dev, &mi, NULL, &memory));
+		CK(vkBindBufferMemory(dev, work, memory, 0));
+	}
+	struct timespec start, now;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	for (unsigned frame = 0;; frame++) {
+		if (load && frame && frame % 100 == 0) {
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			fprintf(stderr, "%.1f fps\n",
+					100 / (now.tv_sec - start.tv_sec + (now.tv_nsec - start.tv_nsec) / 1e9));
+			start = now;
+		}
+		VkCommandBuffer cmd = cmds[frame % 2];
+		VkFence fence = fences[frame % 2];
 		for (int i = 0; i < windows; i++) {
 			Target *t = &targets[i];
 			uint32_t index;
-			VkResult r = vkAcquireNextImageKHR(dev, t->chain, UINT64_MAX, VK_NULL_HANDLE, fence, &index);
+			VkResult r = vkAcquireNextImageKHR(dev, t->chain, UINT64_MAX, VK_NULL_HANDLE, acquired, &index);
 			if (r == VK_ERROR_OUT_OF_DATE_KHR) {
 				create_chain(t);
 				continue;
 			}
 			CK(r);
+			CK(vkWaitForFences(dev, 1, &acquired, VK_TRUE, UINT64_MAX));
+			CK(vkResetFences(dev, 1, &acquired));
 			CK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
 			CK(vkResetFences(dev, 1, &fence));
 			VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -170,6 +209,14 @@ int main(int argc, char **argv) {
 								 &all);
 			barrier(cmd, t->images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 					VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+			for (int j = 0; j < load; j++) {
+				vkCmdFillBuffer(cmd, work, 0, VK_WHOLE_SIZE, j);
+				VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+									  .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+									  .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+				vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+									 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+			}
 			CK(vkEndCommandBuffer(cmd));
 			VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
 							   .commandBufferCount = 1,
@@ -185,13 +232,11 @@ int main(int argc, char **argv) {
 								  .pSwapchains = &t->chain,
 								  .pImageIndices = &index};
 			r = vkQueuePresentKHR(queue, &p);
-			CK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
-			CK(vkResetFences(dev, 1, &fence));
 			if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
 				create_chain(t);
 			else
 				CK(r);
 		}
-		nanosleep(&(struct timespec){0, 15000000}, NULL);
+		if (!load) nanosleep(&(struct timespec){0, 15000000}, NULL);
 	}
 }

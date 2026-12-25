@@ -74,7 +74,7 @@ func (e *libavEncoder) prepareGPU(f *capture.Frame) error {
 	} else if !external && f.GPU != d.Pixmap() {
 		return fmt.Errorf("%w: X11 pixmap changed", ErrReopen)
 	}
-	if r := C.grab_gl(e.ctx, e.hw, cpu, C.uint64_t(vk.Generation), C.int(vk.FD), C.uint64_t(vk.Bytes), bgra); r != 0 {
+	if r := C.grab_gl(e.ctx, e.hw, cpu, C.uint64_t(vk.Generation), C.int(vk.Slot), C.int(vk.FD), C.uint64_t(vk.Bytes), bgra); r != 0 {
 		if external {
 			d.DisableVulkan()
 		} else {

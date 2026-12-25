@@ -3,6 +3,7 @@ package capture
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,6 +113,36 @@ func TestVulkanLayer(t *testing.T) {
 		}
 		expect(ids[0], 400, 300, red)
 	}
+
+	// A frame that is still in use doesn't stop the next ones.
+	reader := vkReader{dir: dir}
+	conn := reader.dial(func(id uint32) bool { return id == ids[1] })
+	if conn == nil {
+		t.Fatal("no socket")
+	}
+	held := map[uint32]bool{}
+	for len(held) < VulkanSlots {
+		var packet [48]byte
+		control := make([]byte, unix.CmsgSpace(4))
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, n, _, _, err := conn.ReadMsgUnix(packet[:], control)
+		if err != nil {
+			t.Fatalf("%d frames without returning one: %v", len(held), err)
+		}
+		if msgs, err := unix.ParseSocketControlMessage(control[:n]); err == nil && len(msgs) == 1 {
+			fds, _ := unix.ParseUnixRights(&msgs[0])
+			for _, fd := range fds {
+				unix.Close(fd)
+			}
+		}
+		slot := binary.LittleEndian.Uint32(packet[20:])
+		if held[slot] {
+			t.Fatalf("slot %d reused while held", slot)
+		}
+		held[slot] = true
+	}
+	conn.Close()
+	expect(ids[1], 320, 240, blue)
 
 	// Killed applications leave their sockets behind.
 	app1.Process.Kill()

@@ -29,7 +29,7 @@ func TestVulkanFrameLease(t *testing.T) {
 		}
 		defer file.Close()
 		var packet [48]byte
-		for i, v := range []uint32{0x55564431, window, 32, 32, 44, 0, 4096} {
+		for i, v := range []uint32{0x55564432, window, 32, 32, 44, 2, 4096} {
 			binary.LittleEndian.PutUint32(packet[4*i:], v)
 		}
 		ack := make(chan bool, 1)
@@ -44,7 +44,7 @@ func TestVulkanFrameLease(t *testing.T) {
 			_, _, e = c.WriteMsgUnix(packet[:], unix.UnixRights(int(file.Fd())), nil)
 			var data [1]byte
 			n, _ := c.Read(data[:])
-			ack <- e == nil && n == 1 && data[0] == 1
+			ack <- e == nil && n == 1 && data[0] == 2
 		}()
 		match := func(w uint32) bool { return w == 7 }
 		f, ok := reader.read(time.Second, 0, 32, 32, match)

@@ -38,10 +38,10 @@ surface that fills its X window or a direct child of it.
 Wayland surfaces, protected surfaces, device groups, and swapchains whose images
 can't be copied from.
 
-The layer copies a frame to one exportable buffer after the application's own
-rendering, and passes its descriptor over the socket. While urdp holds the
-buffer, further presents go through without a copy. No pixels travel over the
-socket. urdp imports the buffer through `GL_EXT_memory_object_fd` and converts it
+The layer copies a frame to one of four exportable buffers after the
+application's own rendering, and passes its descriptor over the socket once the
+GPU is done with it. If urdp holds or the GPU is still filling all of them,
+presents go through without a copy. No pixels travel over the socket. urdp imports the buffer through `GL_EXT_memory_object_fd` and converts it
 for NVENC.
 
 `TestVulkanLayer` in `internal/capture` runs a small application with the layer
