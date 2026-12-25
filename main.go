@@ -44,12 +44,19 @@ func main() {
 		backend    = flag.String("encoder", "", `encoder backend: "" for automatic (hardware first), "hardware", "software", or a name such as "x264"`)
 		list       = flag.Bool("list", false, "list capturable windows and exit")
 		password   = flag.String("password", os.Getenv("URDP_PASSWORD"), "require this password (HTTP basic auth, any username); defaults to $URDP_PASSWORD")
+		screen     = flag.String("screen", "", "Linux: start a monitorless X server of this size, e.g. 1920x1080, and stream it")
 		usb        = flag.Bool("usb", false, "experimental: let viewers attach their USB devices (WebUSB) to this host via USB/IP")
 	)
 	flag.Parse()
 
 	if platformCommand() {
 		return
+	}
+
+	if *screen != "" {
+		if err := startScreen(*screen); err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	if *list {

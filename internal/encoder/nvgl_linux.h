@@ -1,10 +1,12 @@
 #define GL_GLEXT_PROTOTYPES
+#include <dlfcn.h>
 #include <string.h>
 #include <GL/glx.h>
 #include <ffnvcodec/dynlink_loader.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext_cuda.h>
 
+#include "gl_linux.h"
 #include "vkgl_linux.h"
 
 typedef struct {
@@ -129,7 +131,7 @@ static int setup_gl(AVCodecContext *c, Pixmap pix, const char *shader) {
 	if (!g) return -1;
 	int r = -1;
 	AVBufferRef *device = NULL;
-	if (cuda_load_functions(&g->cu, NULL) || g->cu->cuInit(0) || create_gl(g, pix)) goto fail;
+	if (gl_load() || cuda_load_functions(&g->cu, NULL) || g->cu->cuInit(0) || create_gl(g, pix)) goto fail;
 	if (!glXMakeCurrent(g->d, g->surface, g->gl)) goto fail;
 	GLint major = 0, minor = 0;
 	glGetIntegerv(GL_MAJOR_VERSION, &major);

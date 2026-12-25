@@ -117,7 +117,7 @@ Linux release binaries include NVENC. For the negotiated codec, URDP tries hardw
 ./urdp -addr 127.0.0.1:8000
 ```
 
-HEVC and AV1 use `libav-hevc_nvenc` and `libav-av1_nvenc` on supported GPUs. Standard builds capture and convert frames in system memory before NVENC compresses them.
+HEVC and AV1 use `libav-hevc_nvenc` and `libav-av1_nvenc` on supported GPUs. On an NVIDIA Xorg display, frames also stay on the GPU from capture to encoding; see [GPU capture on Xorg](#gpu-capture-on-xorg).
 
 For a development build, install `libavcodec-dev` and `libavutil-dev` from a distribution that enables NVENC and run `go build -tags libav .`. To test H.264 encoding on the GPU, run `URDP_TEST_NVENC=1 go test -count=1 -tags libav -run TestLinuxNVENC ./internal/encoder`.
 
@@ -128,19 +128,34 @@ H.264 and HEVC can be encoded on the GPU through VA-API (`vaapi-h264`, `vaapi-he
 - urdp needs read/write access to `/dev/dri/renderD128`, which the `render` group normally gives (`sudo usermod -aG render $USER`), and a VA driver such as `intel-media-va-driver` or `mesa-va-drivers`. `vainfo` lists what the driver can encode. Set `URDP_VAAPI_DEVICE` to use a different render node.
 - H.264 encoding has been tested on AMD Raphael with Mesa radeonsi. Under WSL2 with kernel 6.18, Mesa's d3d12 VA driver can't initialize, because libdrm doesn't recognize the new `faux` bus that `/dev/dri` sits on.
 
-#### Experimental GPU capture on Xorg
+#### Hosts without a monitor
 
-Install `libxpresent-dev` for both builds below. Xorg updates drive capture, with `-fps` limiting the average rate. When the captured drawable reports a Present completion, urdp uses its presentation time for RTP. XDamage covers other updates, including child windows whose Present events are unavailable on the root. The `xpresent` build tag also enables presentation timing without GPU capture.
+`-screen` starts an X server, points urdp at it and stops it when urdp exits. Start applications with the `DISPLAY` it logs.
 
-These optional build tags keep unscaled desktop, monitor and window frames on the GPU after the first CPU frame. Use a local Xorg display at depth 24, with the display and encoder on the same GPU. The server logs `GPU frames` when the path is active. Scaled streams and unsupported configurations use the existing CPU capture path.
+```
+./urdp -addr 127.0.0.1:8000 -screen 1920x1080
+```
 
-- **NVIDIA** uses GLX texture binding, an OpenGL 4.3 compute shader and CUDA interop. In addition to the libav build dependencies, install OpenGL development headers and NVIDIA's nv-codec-headers (`ffnvcodec.pc`). The FFmpeg build needs CUDA hardware contexts and NVENC.
+If an NVIDIA GPU and its X driver (`nvidia_drv.so`) are present, this is a headless NVIDIA Xorg, which is the one to use for games and other GPU applications. Otherwise it is Xvfb. On Xvfb the NVIDIA driver reads every presented frame back, and `vkQueuePresentKHR` blocks until the frame has finished rendering. The log says which one started and why.
+
+- Install `xserver-xorg-core` (and `xvfb` for the fallback). NVIDIA's container toolkit provides the X driver in containers with the `graphics` and `display` capabilities.
+- Xorg usually needs root. In a container without virtual terminals, urdp links `/dev/tty7` to `/dev/ptmx` so that Xorg has one to open.
+- No window manager is started. Some games need one, such as `openbox`, to take the focus.
+- With several NVIDIA GPUs the first one is used.
+
+#### GPU capture on Xorg
+
+Xorg updates drive capture, with `-fps` limiting the average rate. When the captured drawable reports a Present completion, urdp uses its presentation time for RTP. XDamage covers other updates, including child windows whose Present events are unavailable on the root. With `libxpresent-dev` installed, the `xpresent` build tag also enables presentation timing without GPU capture.
+
+Unscaled desktop, monitor and window frames stay on the GPU after the first CPU frame. Use a local Xorg display at depth 24, with the display and encoder on the same GPU. The server logs `GPU frames` when the path is active. Scaled streams and unsupported configurations use the existing CPU capture path.
+
+- **NVIDIA** is part of the Linux release binaries. It uses GLX texture binding, an OpenGL 4.3 compute shader and CUDA interop. For a development build, install the libav build dependencies, `libxpresent-dev`, OpenGL development headers and NVIDIA's nv-codec-headers (`ffnvcodec.pc`). The FFmpeg build needs CUDA hardware contexts and NVENC.
   ```sh
   go build -tags libav,nvgl -o bin/urdp .
   bin/urdp -addr 127.0.0.1:8000
   ```
   To overlap transmission with encoding, try `-encoder nvenc-slices` on NVIDIA hardware with H.264 subframe readback. This experimental backend polls the driver and sends complete slices with a single RTP timestamp per frame. Polling can cost CPU time, and sliced encoding may exceed the requested bitrate. If initialization fails, URDP tries `libav-h264_nvenc`.
-- **VA-API** imports a single-plane Xorg pixmap through DRI3 1.2 and DMA-BUF, then uses the driver's video processor for NV12 conversion. This requires `libxcb-dri3-dev`, DRM PRIME 2 import and VA video processing support. Tested on AMD Raphael. Intel and discrete Radeon hardware remain unverified.
+- **VA-API** (experimental) needs a build tag and `libxpresent-dev`. It imports a single-plane Xorg pixmap through DRI3 1.2 and DMA-BUF, then uses the driver's video processor for NV12 conversion. This requires `libxcb-dri3-dev`, DRM PRIME 2 import and VA video processing support. Tested on AMD Raphael. Intel and discrete Radeon hardware remain unverified.
   ```sh
   go build -tags vadri3 -o bin/urdp .
   bin/urdp -addr 127.0.0.1:8000
