@@ -2,7 +2,9 @@ package server
 
 import (
 	"fmt"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/kevmo314/urdp/internal/vdev"
 )
@@ -95,3 +97,41 @@ type rumblePad struct {
 
 func (p *rumblePad) Rumble() <-chan vdev.Rumble { return p.feedback }
 func (p *rumblePad) Close() error               { close(p.feedback); return p.fakePad.Close() }
+
+// Unplugging a viewer's pad, or losing the viewer, must reach a program that
+// reads pads from URDP_GAMEPAD_UDP as a disconnect and not as an idle pad.
+func TestGamepadUDPDisconnect(t *testing.T) {
+	game, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer game.Close()
+	t.Setenv("URDP_GAMEPAD_UDP", game.LocalAddr().String())
+	g := &gamepads{open: vdev.OpenGamepad}
+	defer g.close()
+	// wait returns once slot reports the wanted connection state.
+	wait := func(slot, connected byte) {
+		t.Helper()
+		var b [64]byte
+		_ = game.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for {
+			n, err := game.Read(b[:])
+			if err != nil {
+				t.Fatalf("slot %d never reported connected=%d: %v", slot, connected, err)
+			}
+			if n == 20 && b[4] == slot && b[5] == connected {
+				return
+			}
+		}
+	}
+	g.handle([]byte(`{"i":0,"seq":1,"edge":1,"b":[1]}`))
+	wait(0, 1)
+	g.handle([]byte(`{"i":1,"seq":1,"edge":1}`))
+	wait(1, 1)
+	g.handle([]byte(`{"i":0,"seq":2,"edge":2,"gone":true}`))
+	wait(0, 0)
+	g.handle([]byte(`{"i":0,"seq":3,"edge":3}`)) // plugged in again
+	wait(0, 1)
+	g.close() // the viewer left
+	wait(1, 0)
+}

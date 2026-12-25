@@ -74,6 +74,7 @@ async function connect() {
   buttons.onmessage = e => {
     const m = JSON.parse(e.data);
     if (m.t === 'notice') error = m.msg;
+    if (m.t === 'rumble') pads.rumble(m, navigator);
   };
   function poll(now) {
     if (peer !== pc) return;

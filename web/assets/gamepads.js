@@ -25,6 +25,20 @@ export class GamepadForwarder {
     this.slots.fill(null);
   }
 
+  // rumble plays the host's motor speeds on the pad in slot m.i. The host
+  // repeats them every 250ms while a motor runs, so a lost connection can't
+  // leave it running.
+  rumble(m, browser) {
+    const index = this.slots[m.i]?.index;
+    const pad = Array.from(browser.getGamepads()).find(gp => gp && gp.index === index);
+    const motors = pad?.vibrationActuator;
+    if (!motors?.playEffect) return; // no motors, or a browser without the API
+    const played = m.strong || m.weak ? motors.playEffect('dual-rumble', {
+      duration: 800, strongMagnitude: m.strong / 65535, weakMagnitude: m.weak / 65535,
+    }) : motors.reset();
+    played.catch(() => {}); // the pad can't play this effect
+  }
+
   poll(channel, buttons, browser, now) {
     if (channel !== this.channel) this.bind(channel, buttons);
     if (channel?.readyState !== 'open' || buttons?.readyState !== 'open') return 'Waiting for the gamepad channel.';

@@ -173,13 +173,31 @@ The viewer's microphone, webcam and gamepads can appear on the host as virtual d
 - **Camera.** If PipeWire is running (the default on current Ubuntu, Fedora and most desktops), urdp publishes a PipeWire camera node, "urdp Camera" (`node.name` `urdp-camera`, `media.class` `Video/Source`, `media.role` `Camera`). No kernel module or root is needed. It offers I420, NV12 and YUY2 at the viewer's frame size and renegotiates when that size changes. Apps that use PipeWire cameras see it: Chrome and Firefox (through the camera portal; in Chrome, enable `chrome://flags/#enable-webrtc-pipewire-camera`), OBS's "Video Capture Device (PipeWire)" source, GStreamer's `pipewiresrc`, and Snapshot/Cheese. You can check it with `pw-cli ls Node`.
 
   Apps that only speak V4L2 can't see PipeWire cameras. That includes older Zoom and Skype builds, ffmpeg `-f v4l2`, and many Electron apps. For those, install v4l2loopback (an out-of-tree kernel module) instead: `sudo apt install v4l2loopback-dkms`, then `sudo modprobe v4l2loopback exclusive_caps=1 card_label="urdp Camera"`. To load it at boot, put `v4l2loopback` in `/etc/modules-load.d/` and the options in `/etc/modprobe.d/`. urdp uses it when PipeWire isn't reachable, or always with `URDP_CAMERA=v4l2` (`URDP_CAMERA=pipewire` forces PipeWire). It picks the device labelled "urdp Camera", or else any loopback device. Your user needs write access to it, which the `video` group normally gives.
-- **Gamepad.** Each pad becomes a virtual Xbox 360 controller through `/dev/uinput`, which is root-only by default. Rumble on Apple TV requires read and write access to this device. Write-only access still supports input. To allow access, add a udev rule and join the `input` group, then log in again:
+- **Gamepad.** Each pad becomes a virtual Xbox 360 controller through `/dev/uinput`, which is root-only by default. Rumble requires read and write access to this device. Write-only access still supports input. To allow access, add a udev rule and join the `input` group, then log in again:
 
   ```
   echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/60-urdp-uinput.rules
   sudo udevadm control --reload && sudo udevadm trigger /dev/uinput
   sudo usermod -aG input $USER
   ```
+
+#### Gamepads without a virtual device
+
+Containers and other hosts without `/dev/uinput` can pass gamepads straight to a program that reads them itself. Set `URDP_GAMEPAD_UDP` to the loopback address the program listens on, for example `URDP_GAMEPAD_UDP=127.0.0.1:47800`. This works on every platform. It replaces the virtual controllers while set, and nothing changes without it.
+
+urdp sends one 20-byte datagram per change, and repeats the last one every 250ms. Integers are little endian.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `UPAD` |
+| 4 | 1 | slot, 0 to 3 |
+| 5 | 1 | 1 while connected, 0 once unplugged |
+| 6 | 2 | zero |
+| 8 | 12 | `XINPUT_GAMEPAD`: buttons (u16), left and right trigger (u8), left X, left Y, right X, right Y (i16, up is positive) |
+
+When a viewer unplugs a pad or leaves, urdp sends a single datagram with the connected byte at 0. Treat a slot as unplugged as well when nothing has arrived for two seconds, in case urdp was killed.
+
+To rumble, answer the sender's address with 12 bytes: `UPAD`, the slot, three zero bytes, then the strong and weak motor speeds (u16). Speeds hold until the next answer. The datagrams carry no authentication, so only loopback addresses are accepted.
 
 ### Host settings
 
