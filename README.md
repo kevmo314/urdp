@@ -74,7 +74,7 @@ URDP keeps the configured codec order (H.264 first by default). Within the selec
 
 - For WebRTC, try `?codec=h265` with a Main 10 offer or `?codec=vp9` with profile 2. VP9 requires a high-bit-depth libvpx build on Linux.
 - For WebCodecs over HTTPS or localhost, try `?transport=dc&codec=av1`. This path probes 10-bit AV1, HEVC and VP9 separately. An ordinary WebRTC AV1 profile 0 offer alone leaves the stream at 8 bits.
-- Software AV1 uses libaom on Linux. Hardware 10-bit encoding uses libav with P010 input or HEVC Main 10 on macOS VideoToolbox. These paths use CPU conversion and upload, which can increase latency compared with 8-bit GPU capture.
+- Software AV1 uses libaom on Linux. Hardware 10-bit encoding uses libav with P010 input or HEVC Main 10 on macOS VideoToolbox. With NVENC on Linux, 24-bit X11 and Vulkan layer frames are converted to P010 on the GPU. The other paths use CPU conversion and upload, which can increase latency compared with 8-bit GPU capture.
 
 The 10-bit path converts RGB directly to limited-range BT.709 4:2:0 without dithering. On 30-bit X11 displays it reads native XR30. Windows and macOS still capture 8-bit RGB. ScreenCaptureKit requests sRGB, and encoders with transfer signaling carry that information. Unknown desktop profiles retain the BT.709 default. This does not provide HDR tone mapping or arbitrary ICC profile conversion. Compression and the receiving display can still introduce banding.
 

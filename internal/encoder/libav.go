@@ -74,7 +74,7 @@ static void coded_padding(AVCodecContext *c, int *right, int *bottom) {
 static AVFrame *alloc_frame(AVCodecContext *c, int *err) {
 	AVFrame *f = av_frame_alloc();
 	if (!f) { *err = AVERROR(ENOMEM); return NULL; }
-	f->format = c->pix_fmt == AV_PIX_FMT_P010LE ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+	f->format = c->pix_fmt == AV_PIX_FMT_P010LE || c->sw_pix_fmt == AV_PIX_FMT_P010LE ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
 	f->color_range = c->color_range;
 	f->color_primaries = c->color_primaries;
 	f->color_trc = c->color_trc;
@@ -260,8 +260,6 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 	format := C.int(C.AV_PIX_FMT_NV12)
 	if o.TenBit {
 		format = C.AV_PIX_FMT_P010LE
-		// The current GPU import paths only accept BGRA8 or NV12.
-		o.GPUDevice = nil
 		if codec == H265 && !strings.HasSuffix(name, "_mf") {
 			opts = append(opts, "profile", "main10")
 		}

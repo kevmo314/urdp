@@ -83,9 +83,9 @@ static int create_gl(nvgl *g, Pixmap pix) {
 	return g->view && g->surface && g->bind && g->release ? 0 : -1;
 }
 
-// The input is a GLX texture-from-pixmap. The output is one R8UI texture
-// containing Y followed by UV, registered read-only with the CUDA driver.
-static int init_shader(nvgl *g, int w, int h, const char *shader) {
+// The input is a GLX texture-from-pixmap. The output is one R8UI (NV12) or
+// R16UI (P010) texture containing Y followed by UV, registered read-only with the CUDA driver.
+static int init_shader(nvgl *g, int w, int h, int ten, const char *shader) {
 	GLint linked = 0;
 	GLuint program = glCreateShaderProgramv(GL_COMPUTE_SHADER, 1, &shader);
 	glGetProgramiv(program, GL_LINK_STATUS, &linked);
@@ -100,11 +100,13 @@ static int init_shader(nvgl *g, int w, int h, const char *shader) {
 	unsigned int inverted = 0;
 	glXQueryDrawable(g->d, g->view, GLX_Y_INVERTED_EXT, &inverted);
 	glUniform1i(glGetUniformLocation(program, "flip"), inverted);
+	glUniform1i(glGetUniformLocation(program, "ten"), ten);
+	GLenum format = ten ? GL_R16UI : GL_R8UI;
 	GLuint tex[2];
 	glGenTextures(2, tex);
 	glBindTexture(GL_TEXTURE_2D, tex[1]);
-	glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8UI, w, h + h / 2);
-	glBindImageTexture(0, tex[1], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8UI);
+	glTexStorage2D(GL_TEXTURE_2D, 1, format, w, h + h / 2);
+	glBindImageTexture(0, tex[1], 0, GL_FALSE, 0, GL_WRITE_ONLY, format);
 	glBindTexture(GL_TEXTURE_2D, tex[0]);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -129,7 +131,7 @@ static int init_shader(nvgl *g, int w, int h, const char *shader) {
 static int setup_gl(AVCodecContext *c, Pixmap pix, const char *shader) {
 	nvgl *g = calloc(1, sizeof(*g));
 	if (!g) return -1;
-	int r = -1;
+	int r = -1, ten = c->pix_fmt == AV_PIX_FMT_P010LE;
 	AVBufferRef *device = NULL;
 	if (gl_load() || cuda_load_functions(&g->cu, NULL) || g->cu->cuInit(0) || create_gl(g, pix)) goto fail;
 	if (!glXMakeCurrent(g->d, g->surface, g->gl)) goto fail;
@@ -148,13 +150,13 @@ static int setup_gl(AVCodecContext *c, Pixmap pix, const char *shader) {
 	AVHWDeviceContext *dc = (AVHWDeviceContext *)device->data;
 	g->ctx = ((AVCUDADeviceContext *)dc->hwctx)->cuda_ctx;
 	r = -4;
-	if (init_shader(g, c->width, c->height, shader)) goto done;
+	if (init_shader(g, c->width, c->height, ten, shader)) goto done;
 	r = -5;
 	c->hw_frames_ctx = av_hwframe_ctx_alloc(device);
 	if (!c->hw_frames_ctx) goto done;
 	AVHWFramesContext *fc = (AVHWFramesContext *)c->hw_frames_ctx->data;
 	fc->format = c->pix_fmt = AV_PIX_FMT_CUDA;
-	fc->sw_format = c->sw_pix_fmt = AV_PIX_FMT_NV12;
+	fc->sw_format = c->sw_pix_fmt = ten ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
 	fc->width = c->width;
 	fc->height = c->height;
 	fc->user_opaque = g;
@@ -170,14 +172,14 @@ fail:
 
 // Map the shader output into CUDA and copy each plane device-to-device
 // into FFmpeg-owned pitched storage. No host pixels are involved.
-static int copy_cuda(nvgl *g, AVFrame *f) {
+static int copy_cuda(nvgl *g, AVFrame *f, int ten) {
 	CudaFunctions *cu = g->cu;
 	int r = cu->cuGraphicsMapResources(1, &g->resource, NULL);
 	if (r) return r;
 	CUDA_MEMCPY2D cp = {0};
 	cp.srcMemoryType = CU_MEMORYTYPE_ARRAY;
 	cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-	cp.WidthInBytes = f->width;
+	cp.WidthInBytes = f->width << ten;
 	r = cu->cuGraphicsSubResourceGetMappedArray(&cp.srcArray, g->resource, 0, 0);
 	for (int i = 0; !r && i < 2; i++) {
 		cp.srcY = i * f->height;
@@ -223,7 +225,7 @@ static int grab_gl(AVCodecContext *c, AVFrame *f, AVFrame *cpu, uint64_t generat
 	r = -2;
 	if (glGetError() == GL_NO_ERROR && !g->cu->cuCtxPushCurrent(g->ctx)) {
 		CUcontext prev;
-		r = copy_cuda(g, f);
+		r = copy_cuda(g, f, c->sw_pix_fmt == AV_PIX_FMT_P010LE);
 		g->cu->cuCtxPopCurrent(&prev);
 	}
 	glXMakeCurrent(d, None, NULL);
