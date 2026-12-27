@@ -48,46 +48,108 @@ func lookupCodec(c encoder.Codec) videoCodec {
 // least latency.
 var DefaultCodecs = []encoder.Codec{encoder.H264, encoder.H265, encoder.AV1, encoder.VP9, encoder.VP8}
 
-// offeredVideoCodecs returns the codec names in the offer's first video
-// section (the screen), e.g. "H264", "AV1".
+// A WebRTC Main 10 HEVC or profile 2 VP9 offer is explicit. AV1
+// profile 0 alone doesn't establish 10-bit decoding capability.
 func offeredVideoCodecs(sdp string) []string {
-	var names []string
+	var pts []string
+	names, profiles := map[string]string{}, map[string]string{}
 	inVideo := false
 	for line := range strings.SplitSeq(sdp, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "m=") {
 			if inVideo {
-				break // only the first video section
+				break
 			}
-			inVideo = strings.HasPrefix(line, "m=video")
+			inVideo = strings.HasPrefix(line, "m=video ")
+			if inVideo {
+				fields := strings.Fields(line)
+				if len(fields) > 3 && fields[1] != "0" {
+					pts = fields[3:]
+				}
+			}
 			continue
 		}
-		if !inVideo || !strings.HasPrefix(line, "a=rtpmap:") {
+		if !inVideo {
 			continue
 		}
-		// a=rtpmap:96 VP8/90000
-		if _, enc, ok := strings.Cut(line, " "); ok {
-			name, _, _ := strings.Cut(enc, "/")
-			names = append(names, strings.ToUpper(name))
+		attr, val, _ := strings.Cut(line, " ")
+		kind, pt, _ := strings.Cut(attr, ":")
+		switch kind {
+		case "a=rtpmap":
+			name, _, _ := strings.Cut(val, "/")
+			names[pt] = strings.ToUpper(name)
+		case "a=fmtp":
+			for param := range strings.SplitSeq(val, ";") {
+				k, v, _ := strings.Cut(param, "=")
+				if strings.EqualFold(strings.TrimSpace(k), "profile-id") {
+					profiles[pt] = strings.TrimSpace(v)
+				}
+			}
 		}
 	}
-	return names
+	var out []string
+	for _, pt := range pts {
+		name, profile := names[pt], profiles[pt]
+		if name == "VP9" || name == "H265" {
+			base := "0"
+			if name == "H265" {
+				base = "1"
+			}
+			if profile == "2" {
+				name += "-10"
+			} else if profile != "" && profile != base {
+				continue
+			}
+		}
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
-// chooseCodec picks the codec for a viewer: the one they asked for if
-// possible, else the first of the server's preferences that both the
-// browser offers and this host can encode.
-func (s *Server) chooseCodec(offer string, requested string) encoder.Codec {
-	offered := offeredVideoCodecs(offer)
-	available := encoder.Codecs(s.cfg.Encoder)
+type videoFormat struct {
+	codec encoder.Codec
+	ten   bool
+}
+
+func (f videoFormat) name() string {
+	if f.ten {
+		return string(f.codec) + "-10"
+	}
+	return string(f.codec)
+}
+
+func (f videoFormat) rtp() videoCodec {
+	v := lookupCodec(f.codec)
+	if f.ten && (f.codec == encoder.VP9 || f.codec == encoder.H265) {
+		v.fmtp = "profile-id=2"
+	}
+	return v
+}
+
+// Preserve the requested codec and the configured preference order.
+// Within each codec, prefer the most precise mutually supported format.
+func (s *Server) selectVideo(requested string, offered []string, link, allowTen bool) videoFormat {
 	prefs := s.cfg.Codecs
+	if link {
+		prefs = append([]encoder.Codec{encoder.VP9}, prefs...)
+	}
 	if c, err := encoder.ParseCodec(requested); err == nil {
 		prefs = append([]encoder.Codec{c}, prefs...)
 	}
+	opts := s.cfg.Encoder
+	opts.TenBit = false
+	eight := encoder.Codecs(opts)
+	opts.TenBit = true
+	ten := encoder.Codecs(opts)
 	for _, c := range prefs {
-		if slices.Contains(available, c) && (len(offered) == 0 || slices.Contains(offered, string(c))) {
-			return c
+		if allowTen && slices.Contains(ten, c) && slices.Contains(offered, string(c)+"-10") {
+			return videoFormat{c, true}
+		}
+		if slices.Contains(eight, c) && slices.Contains(offered, string(c)) {
+			return videoFormat{c, false}
 		}
 	}
-	return encoder.H264
+	return videoFormat{}
 }

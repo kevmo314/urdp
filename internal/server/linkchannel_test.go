@@ -5,15 +5,24 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/pion/webrtc/v4"
+
+	"github.com/kevmo314/urdp/internal/capture"
+	"github.com/kevmo314/urdp/internal/encoder"
 )
 
 // offerLink connects a viewer that wants video in a data channel.
 func offerLink(t *testing.T, base string, onVideo func(*webrtc.DataChannel, []byte)) (*webrtc.PeerConnection, *linkAnswer) {
+	t.Helper()
+	return offerLinkCodecs(t, base, "codec=h264&decodes=H264", onVideo)
+}
+
+func offerLinkCodecs(t *testing.T, base, query string, onVideo func(*webrtc.DataChannel, []byte)) (*webrtc.PeerConnection, *linkAnswer) {
 	t.Helper()
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
@@ -36,7 +45,7 @@ func offerLink(t *testing.T, base string, onVideo func(*webrtc.DataChannel, []by
 	}
 	<-gathered
 	body, _ := json.Marshal(pc.LocalDescription())
-	res, err := http.Post(base+"/api/offer?codec=h264&decodes=H264&transport=dc", "application/json", bytes.NewReader(body))
+	res, err := http.Post(base+"/api/offer?"+query+"&transport=dc", "application/json", bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +192,7 @@ func TestLinkStalledReader(t *testing.T) {
 
 func TestLinkRequestErrors(t *testing.T) {
 	s, _ := newTestServer(t, &fakeInjector{})
-	if _, err := s.linkCodec("", []string{"H265x"}); err == nil {
+	if s.selectVideo("", []string{"H265x"}, true, true).codec != "" {
 		t.Error("chose a codec the viewer can't decode")
 	}
 	r, _ := http.NewRequest("POST", "/api/offer?transport=tcp", strings.NewReader("{}"))
@@ -204,3 +213,42 @@ type statusRecorder struct {
 func (r *statusRecorder) Header() http.Header         { return r.header }
 func (r *statusRecorder) Write(b []byte) (int, error) { return len(b), nil }
 func (r *statusRecorder) WriteHeader(s int)           { r.status = s }
+
+func TestLinkTenBitAV1(t *testing.T) {
+	if !slices.Contains(encoder.Codecs(encoder.Options{Backend: "software", TenBit: true}), encoder.AV1) {
+		t.Skip("no 10-bit AV1")
+	}
+	for _, want := range []string{"AV1-10", "AV1"} {
+		t.Run(want, func(t *testing.T) {
+			first := true
+			_, ts := newTestServer(t, &fakeInjector{}, func(c *Config) {
+				c.Encoder.Backend = "software"
+				c.OpenSource = func(string) (capture.Source, error) {
+					// Simulate a failed hardware probe with a size below the encoder minimum.
+					if want == "AV1" && first {
+						first = false
+						return capture.NewTestSource(8, 8), nil
+					}
+					return capture.NewTestSource(320, 180), nil
+				}
+			})
+			got := make(chan struct{}, 1)
+			_, answer := offerLinkCodecs(t, ts.URL, "codec=av1&decodes=AV1,AV1-10", func(_ *webrtc.DataChannel, b []byte) {
+				if len(b) > linkHeader && b[0] == msgFrame && b[1] == 1 {
+					select {
+					case got <- struct{}{}:
+					default:
+					}
+				}
+			})
+			if answer.Codec != want {
+				t.Fatal(answer.Codec)
+			}
+			select {
+			case <-got:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no AV1 keyframe")
+			}
+		})
+	}
+}

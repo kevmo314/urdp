@@ -273,3 +273,11 @@ export class FrameReceiver {
     return buf;
   }
 }
+
+// Probe and configure the same decoder profile, including bit depth.
+export const CODECS = {
+  VP9: 'vp09.00.51.08', 'VP9-10': 'vp09.02.51.10',
+  H264: 'avc1.42e034', VP8: 'vp8',
+  AV1: 'av01.0.13M.08', 'AV1-10': 'av01.0.13M.10',
+  H265: 'hev1.1.6.L153.B0', 'H265-10': 'hev1.2.4.L153.B0',
+};

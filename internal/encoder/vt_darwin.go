@@ -4,6 +4,7 @@ package encoder
 // arrive as IOSurface-backed NV12 CVPixelBuffers (capture.DarwinPixelBuffer)
 // and go to the encoder without touching the CPU; BGRA frames (stitched
 // desktops, synthetic sources) are converted to NV12 and uploaded.
+// Main 10 uses BGRA capture and a P010 upload to avoid 8-bit NV12.
 
 /*
 #cgo CFLAGS: -mmacosx-version-min=13.0
@@ -32,11 +33,12 @@ func init() {
 		if hevc {
 			name = "vt-hevc"
 		}
-		Register(Backend{Name: name, Codec: c, Hardware: true, New: func(w, h int, o Options) (Encoder, error) { return newVT(c, w, h, o) }})
+		Register(Backend{Name: name, Codec: c, Hardware: true, TenBit: hevc, New: func(w, h int, o Options) (Encoder, error) { return newVT(c, w, h, o) }})
 	}
 }
 
 type vtEncoder struct {
+	tenBit bool
 	native *C.ur_vt
 	pixel  unsafe.Pointer // NV12 upload buffer for CPU frames
 	w, h   int
@@ -53,16 +55,16 @@ func newVT(codec Codec, w, h int, o Options) (*vtEncoder, error) {
 		return nil, err
 	}
 	var status C.int
-	p := C.ur_vt_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(o.FPS*o.KeyintSeconds), C.int(o.KeyintSeconds), cbool(codec == H265), &status)
+	p := C.ur_vt_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(o.FPS*o.KeyintSeconds), C.int(o.KeyintSeconds), cbool(codec == H265), cbool(o.TenBit), cbool(o.SRGB), &status)
 	if p == nil {
 		return nil, fmt.Errorf("VideoToolbox open: OSStatus %d", status)
 	}
-	return &vtEncoder{native: p, w: w, h: h, codec: codec}, nil
+	return &vtEncoder{tenBit: o.TenBit, native: p, w: w, h: h, codec: codec}, nil
 }
 
 // AcceptsGPUFrames tells capture it may hand over CVPixelBuffers in place
 // of CPU pixels. BGRA CPU frames still work.
-func (e *vtEncoder) AcceptsGPUFrames() bool { return true }
+func (e *vtEncoder) AcceptsGPUFrames() bool { return !e.tenBit }
 func (e *vtEncoder) Size() (int, int)       { return e.w, e.h }
 func (e *vtEncoder) Codec() Codec           { return e.codec }
 
@@ -105,10 +107,10 @@ func (e *vtEncoder) Encode(f *capture.Frame, ptsMs int64, keyframe bool) ([]byte
 			return nil, false, errors.New("VideoToolbox: invalid BGRA frame")
 		}
 		if e.pixel == nil {
-			if e.pixel = newPixelBuffer(e.w, e.h); e.pixel == nil {
+			if e.pixel = C.ur_vt_pixel(C.int(e.w), C.int(e.h), cbool(e.tenBit)); e.pixel == nil {
 				return nil, false, errors.New("VideoToolbox: pixel buffer allocation failed")
 			}
-			e.cpu = NewNV12(e.w, e.h)
+			e.cpu = newBiPlanar(e.w, e.h, e.tenBit)
 		}
 		e.cpu.Convert(f)
 		if err := uploadNV12(e.pixel, e.cpu); err != nil {
@@ -143,7 +145,7 @@ func (e *vtEncoder) Close() {
 
 // newPixelBuffer allocates an IOSurface-backed NV12 CVPixelBuffer, the
 // format ScreenCaptureKit delivers in GPU mode, or returns nil.
-func newPixelBuffer(w, h int) unsafe.Pointer { return C.ur_vt_pixel(C.int(w), C.int(h)) }
+func newPixelBuffer(w, h int) unsafe.Pointer { return C.ur_vt_pixel(C.int(w), C.int(h), 0) }
 
 func releasePixelBuffer(p unsafe.Pointer) { C.ur_vt_release(p) }
 

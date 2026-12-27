@@ -13,6 +13,12 @@ import (
 // Frame is a BGRA (little-endian 0xAARRGGBB) image. Pix is only valid until the
 // next call to Capture on the same Source.
 type Frame struct {
+	// XR30 marks packed little-endian X2R10G10B10 instead of BGRA8.
+	// Only delivered to pipelines that request 10-bit input.
+	XR30 bool
+	// SRGB means the capture API explicitly delivered sRGB pixels.
+	// Unknown desktop profiles retain the existing BT.709 video default.
+	SRGB bool
 	// Pending means the producer owns the previous surface again. There
 	// is no image to repeat for a keyframe until the next update.
 	Pending bool

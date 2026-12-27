@@ -1,7 +1,6 @@
 // Receives, decodes and outputs video away from the page's main thread.
-import { FrameReceiver } from './framelink.js';
+import { FrameReceiver, CODECS } from './framelink.js';
 
-const CODECS = { VP8: 'vp8', VP9: 'vp09.00.51.08', H264: 'avc1.42e034', AV1: 'av01.0.13M.08', H265: 'hev1.1.6.L153.B0' };
 const rx = new FrameReceiver();
 let decoder, codec, output, send, lastFeedback = 0, timer, closed = false;
 let early = []; // packets that arrived before the codec was known

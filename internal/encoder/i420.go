@@ -3,6 +3,7 @@ package encoder
 /*
 #cgo CFLAGS: -O3
 #include <stdint.h>
+#include "yuv10.h"
 #include <stddef.h>
 #include <stdlib.h>
 
@@ -48,6 +49,7 @@ import (
 // directly, and persists between frames so only dirty regions need
 // converting. Call Free when done.
 type I420 struct {
+	tenBit        bool // I010, strides in bytes
 	Width, Height int
 	Y, U, V       []byte
 	YStride       int
@@ -59,13 +61,21 @@ type I420 struct {
 // NewI420 allocates a picture; w and h must be even. Strides are padded
 // to 64 bytes for aligned SIMD loads in the encoders.
 func NewI420(w, h int) *I420 {
-	ys := (w + 63) &^ 63
-	cs := (w/2 + 63) &^ 63
+	return newPlanar(w, h, false)
+}
+
+func newPlanar(w, h int, ten bool) *I420 {
+	width := w
+	if ten {
+		width *= 2
+	}
+	ys := (width + 63) &^ 63
+	cs := (width/2 + 63) &^ 63
 	ySize, cSize := ys*h, cs*h/2
 	mem := C.calloc(C.size_t(ySize+2*cSize), 1)
 	buf := unsafe.Slice((*byte)(mem), ySize+2*cSize)
 	return &I420{
-		Width: w, Height: h, YStride: ys, CStride: cs, mem: mem,
+		tenBit: ten, Width: w, Height: h, YStride: ys, CStride: cs, mem: mem,
 		Y: buf[:ySize], U: buf[ySize : ySize+cSize], V: buf[ySize+cSize:],
 	}
 }
@@ -84,6 +94,12 @@ func (p *I420) Convert(f *capture.Frame) {
 	bounds := image.Rect(0, 0, p.Width, p.Height)
 	src := (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(f.Pix)))
 	rect := func(r image.Rectangle) {
+		if p.tenBit {
+			C.yuv10_rect(cbool(f.XR30), src, C.int(f.Stride), C.int(r.Min.X), C.int(r.Min.Y), C.int(r.Dx()), C.int(r.Dy()),
+				(*C.uint8_t)(unsafe.Pointer(&p.Y[0])), C.int(p.YStride),
+				(*C.uint8_t)(unsafe.Pointer(&p.U[0])), (*C.uint8_t)(unsafe.Pointer(&p.V[0])), C.int(p.CStride))
+			return
+		}
 		C.i420_rect(src, C.int(f.Stride), C.int(r.Min.X), C.int(r.Min.Y), C.int(r.Dx()), C.int(r.Dy()),
 			(*C.uint8_t)(unsafe.Pointer(&p.Y[0])), C.int(p.YStride),
 			(*C.uint8_t)(unsafe.Pointer(&p.U[0])), (*C.uint8_t)(unsafe.Pointer(&p.V[0])), C.int(p.CStride))

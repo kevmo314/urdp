@@ -2,6 +2,7 @@ package encoder
 
 import (
 	"bytes"
+	"encoding/binary"
 	"image"
 	"slices"
 	"testing"
@@ -222,5 +223,53 @@ func TestAutomaticFallback(t *testing.T) {
 	defer enc.Close()
 	if !slices.Equal(tried, []string{"gpu1", "gpu2", "cpu"}) {
 		t.Fatalf("unexpected order %v", tried)
+	}
+}
+
+func TestTenBitGradient(t *testing.T) {
+	for _, w := range []int{256, 1024} {
+		f := &capture.Frame{Width: w, Height: 4, Stride: 4 * w, Pix: make([]byte, 16*w), XR30: w == 1024}
+		for i := range w * 4 {
+			v := uint32(i % w)
+			if f.XR30 {
+				v *= 0x100401
+			} else {
+				v *= 0x010101
+			}
+			binary.LittleEndian.PutUint32(f.Pix[i*4:], v)
+		}
+		planar := newPlanar(w, 4, true)
+		defer planar.Free()
+		packed := newBiPlanar(w, 4, true)
+		planar.Convert(f)
+		packed.Convert(f)
+		levels := map[uint16]bool{}
+		for i := range w {
+			y := binary.NativeEndian.Uint16(planar.Y[i*2:])
+			if y < 64 || y > 940 || binary.NativeEndian.Uint16(packed.Y[i*2:]) != y<<6 {
+				t.Fatalf("invalid Y at %d: %d", i, y)
+			}
+			levels[y] = true
+		}
+		if len(levels) != min(w, 877) {
+			t.Fatalf("%d inputs produced %d levels", w, len(levels))
+		}
+		// Replace one chroma block with red and exercise odd damage alignment.
+		for _, i := range []int{2*w + 2, 2*w + 3, 3*w + 2, 3*w + 3} {
+			v := uint32(0xff0000)
+			if f.XR30 {
+				v = 0x3ff00000
+			}
+			binary.LittleEndian.PutUint32(f.Pix[4*i:], v)
+		}
+		f.Dirty = []image.Rectangle{image.Rect(3, 3, 4, 4)}
+		planar.Convert(f)
+		packed.Convert(f)
+		for i, p := range [][]byte{planar.U, planar.V} {
+			got := binary.NativeEndian.Uint16(p[planar.CStride+2:])
+			if got != []uint16{409, 960}[i] || binary.NativeEndian.Uint16(packed.UV[packed.UVStride+4+i*2:]) != got<<6 {
+				t.Errorf("chroma %d = %d", i, got)
+			}
+		}
 	}
 }

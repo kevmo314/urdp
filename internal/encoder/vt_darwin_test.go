@@ -355,3 +355,32 @@ func TestVideoToolboxRejectsMismatchedPixelBuffer(t *testing.T) {
 		t.Fatalf("encode after rejection: %d bytes key=%v %v", len(data), key, err)
 	}
 }
+
+func TestVideoToolboxMain10(t *testing.T) {
+	vtAvailable(t, H265)
+	e, err := newVT(H265, 1280, 720, Options{TenBit: true, SRGB: true})
+	if err != nil {
+		t.Skipf("Main 10 unavailable: %v", err)
+	}
+	defer e.Close()
+	src := capture.NewTestSource(1280, 720)
+	f, _, _ := src.Capture(0)
+	data, key, err := e.Encode(f, 0, true)
+	if err != nil || !key || len(data) == 0 {
+		t.Fatalf("Main 10 keyframe: %v", err)
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	cmd := exec.Command("ffprobe", "-v", "error", "-f", "hevc", "-show_entries", "stream=pix_fmt,color_transfer,color_space,color_range", "-of", "default=nw=1", "pipe:0")
+	cmd.Stdin = bytes.NewReader(data)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	for _, want := range []string{"pix_fmt=yuv420p10le", "color_range=tv", "color_space=bt709", "color_transfer=iec61966-2-1"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("missing %s in %s", want, out)
+		}
+	}
+}

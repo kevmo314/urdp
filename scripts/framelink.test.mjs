@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FrameReceiver, FRAME } from '../web/assets/framelink.js';
-import { unsupported } from '../web/assets/framelink-view.js';
+import { unsupported, decodableCodecs } from '../web/assets/framelink-view.js';
 
 // The Go tests drive this receiver with the real sender. These cover what
 // needs no sender.
@@ -152,5 +152,20 @@ test('counts parity toward the memory limit', () => {
   for (let id = 2; id < 40; id++) {
     rx.receive(packet({ seq: seq++, id, n: 4000, k: 8, blocks: 250, refs: [id - 1], recovery: 1, payload: new Uint8Array(1100) }), 0);
     assert.ok([...rx.frames.values()].reduce((s, f) => s + (f.n + f.k * f.blocks) * 1128, 0) <= 64 << 20);
+  }
+});
+
+test('probes 10-bit decoders independently of 8-bit support', async () => {
+  const previous = globalThis.VideoDecoder;
+  try {
+    globalThis.VideoDecoder = {
+      async isConfigSupported({ codec }) {
+        return { supported: ['av01.0.13M.08', 'vp09.02.51.10', 'hev1.2.4.L153.B0'].includes(codec) };
+      },
+    };
+    assert.deepEqual((await decodableCodecs()).sort(), ['AV1', 'H265-10', 'VP9-10']);
+  } finally {
+    if (previous) globalThis.VideoDecoder = previous;
+    else delete globalThis.VideoDecoder;
   }
 });

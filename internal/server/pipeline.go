@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"errors"
 	"log"
 	"math"
@@ -20,12 +21,13 @@ import (
 // pipeline captures and encodes one source and fans the result out to
 // every viewer through a shared track.
 type pipeline struct {
-	id    string
-	key   string // in Server.pipelines
-	src   capture.Source
-	codec encoder.Codec
-	track *webrtc.TrackLocalStaticRTP
-	opts  encoder.Options
+	id       string
+	key      string // in Server.pipelines
+	src      capture.Source
+	codec    encoder.Codec
+	track    *webrtc.TrackLocalStaticRTP
+	opts     encoder.Options
+	tenReady chan struct{} // closed after the first successful 10-bit keyframe
 
 	keyframe atomic.Bool
 	done     chan struct{} // closed when the capture loop exits
@@ -144,13 +146,15 @@ func (p *pipeline) congested(now time.Time) bool {
 }
 
 type pipelineStats struct {
-	Width, Height int
-	CaptureMs     float64
-	EncodeMs      float64 // excludes SendMs, even where a sliced encoder overlaps them
-	SendMs        float64
-	Bytes         int
-	BitrateKbps   int
-	BufferMs      int `json:",omitempty"` // rate buffer, of encoders that can resize it
+	BitDepth       int
+	SourceTransfer string
+	Width, Height  int
+	CaptureMs      float64
+	EncodeMs       float64 // excludes SendMs, even where a sliced encoder overlaps them
+	SendMs         float64
+	Bytes          int
+	BitrateKbps    int
+	BufferMs       int `json:",omitempty"` // rate buffer, of encoders that can resize it
 	// Per second, over the last second: what happened to each capture.
 	Rates frameCounts
 }
@@ -169,7 +173,7 @@ func newPipeline(id string, c encoder.Codec, src capture.Source, opts encoder.Op
 
 // newLinkPipeline sends to link's viewer alone, if link is set.
 func newLinkPipeline(id string, c encoder.Codec, src capture.Source, opts encoder.Options, link *frameLink) (*pipeline, error) {
-	v := lookupCodec(c)
+	v := (videoFormat{c, opts.TenBit}).rtp()
 	track, err := webrtc.NewTrackLocalStaticRTP(
 		webrtc.RTPCodecCapability{MimeType: v.mime, ClockRate: 90000, SDPFmtpLine: v.fmtp},
 		"video", "urdp-"+id)
@@ -181,11 +185,47 @@ func newLinkPipeline(id string, c encoder.Codec, src capture.Source, opts encode
 		done: make(chan struct{}), stop: make(chan struct{}),
 		viewers: map[*session]*viewerRate{}, link: link,
 	}
+	if opts.TenBit {
+		p.tenReady = make(chan struct{})
+	}
 	go p.run()
 	return p, nil
 }
 
+// Hardware registration alone does not guarantee support at this size.
+// Confirm the profile before committing it to the answer.
+func (p *pipeline) confirmTenBit() bool {
+	select {
+	case <-p.tenReady:
+		return true
+	case <-p.done:
+		return false
+	case <-time.After(3 * time.Second):
+		return false
+	}
+}
+
+// Some HEVC drivers accept a P010 input but still emit Main. Check
+// general_profile_idc in the first Annex B sequence parameter set.
+func hevcMain10(data []byte) bool {
+	for nal := range bytes.SplitSeq(data, []byte{0, 0, 1}) {
+		if len(nal) >= 4 && (nal[0]>>1)&63 == 33 {
+			return nal[3]&31 == 2
+		}
+	}
+	return false
+}
+
 func (p *pipeline) run() {
+	probing := p.opts.TenBit
+	var srgb bool
+	depth := 8
+	if probing {
+		depth = 10
+		if src, ok := p.src.(interface{ EnableTenBit() }); ok {
+			src.EnableTenBit()
+		}
+	}
 	defer close(p.done)
 	defer p.src.Close()
 
@@ -308,7 +348,7 @@ func (p *pipeline) run() {
 			applyCapture()
 			pendingFormat = false
 		}
-		if p.link != nil && !p.link.ready() {
+		if !probing && p.link != nil && !p.link.ready() {
 			timer.Reset(2 * time.Millisecond)
 			continue
 		}
@@ -363,13 +403,15 @@ func (p *pipeline) run() {
 			f = &scaled
 		}
 		if enc != nil {
-			if ew, eh := enc.Size(); ew != f.Width&^1 || eh != f.Height&^1 {
+			if ew, eh := enc.Size(); ew != f.Width&^1 || eh != f.Height&^1 || srgb != f.SRGB {
 				enc.Close()
 				enc = nil
 			}
 		}
 		if enc == nil {
 			opts := p.opts
+			srgb = f.SRGB
+			opts.SRGB = srgb
 			opts.BitrateKbps = kbps // keep the congestion-controlled cap
 			// Offer the capture's GPU device so a hardware encoder can take
 			// frames without a round trip through the CPU.
@@ -377,6 +419,10 @@ func (p *pipeline) run() {
 				opts.GPUDevice = d.GPUDevice()
 			}
 			if enc, err = encoder.New(p.codec, f.Width, f.Height, opts); err != nil {
+				if probing && !errors.Is(err, encoder.ErrHardwareBusy) {
+					log.Printf("source %s: %v", p.id, err)
+					return
+				}
 				// Usually permanent (no backend for this codec at this
 				// size): say so once and retry slowly, e.g. after a resize.
 				if msg := err.Error(); msg != lastOpenErr {
@@ -392,6 +438,18 @@ func (p *pipeline) run() {
 				}
 				continue
 			}
+			if probing {
+				data, key, err := enc.Encode(f, 0, true)
+				if err != nil || !key || len(data) == 0 {
+					log.Printf("source %s: 10-bit keyframe failed (%v)", p.id, err)
+					return
+				}
+				if p.codec == encoder.H265 && !hevcMain10(data) {
+					log.Printf("source %s: expected HEVC Main 10 sequence header", p.id)
+					return
+				}
+				close(p.tenReady)
+			}
 			lastOpenErr = ""
 			bufferMs, badBufferMs = 0, 0
 			if _, ok := enc.(encoder.BufferSizer); ok {
@@ -401,6 +459,11 @@ func (p *pipeline) run() {
 			setBuffer(bufferSize(p.congested(t1), p.opts.FPS))
 			pendingFormat = true
 			p.keyframe.Store(true)
+			if probing {
+				// Discard the probe. Send a fresh keyframe once the viewer connects.
+				probing = false
+				continue
+			}
 		}
 		// Right after switching back from GPU output the source may still
 		// hold a GPU-only frame; wait for the next one.
@@ -491,7 +554,11 @@ func (p *pipeline) run() {
 
 		ew, eh := enc.Size()
 		p.statsMu.Lock()
-		p.stats = pipelineStats{
+		transfer := "unknown"
+		if srgb {
+			transfer = "srgb"
+		}
+		p.stats = pipelineStats{BitDepth: depth, SourceTransfer: transfer,
 			Width: ew, Height: eh, Rates: rates,
 			SendMs:      float64(sending.Microseconds()) / 1000,
 			CaptureMs:   float64(t0.Sub(captureStart).Microseconds()) / 1000, // includes waiting for an update
