@@ -6,6 +6,7 @@ import (
 	"log"
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -217,6 +218,12 @@ func hevcMain10(data []byte) bool {
 }
 
 func (p *pipeline) run() {
+	// Graphics drivers keep the current context per thread. Never unlocked,
+	// so the thread ends with the stream and none finds another's, freed.
+	runtime.LockOSThread()
+	defer close(p.done)
+	defer p.src.Close()
+
 	probing := p.opts.TenBit
 	var srgb bool
 	depth := 8
@@ -226,8 +233,6 @@ func (p *pipeline) run() {
 			src.EnableTenBit()
 		}
 	}
-	defer close(p.done)
-	defer p.src.Close()
 
 	var enc encoder.Encoder
 	var lastOpenErr string
