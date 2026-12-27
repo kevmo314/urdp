@@ -74,7 +74,11 @@ static void coded_padding(AVCodecContext *c, int *right, int *bottom) {
 static AVFrame *alloc_frame(AVCodecContext *c, int *err) {
 	AVFrame *f = av_frame_alloc();
 	if (!f) { *err = AVERROR(ENOMEM); return NULL; }
-	f->format = AV_PIX_FMT_NV12;
+	f->format = c->pix_fmt == AV_PIX_FMT_P010LE ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+	f->color_range = c->color_range;
+	f->color_primaries = c->color_primaries;
+	f->color_trc = c->color_trc;
+	f->colorspace = c->colorspace;
 	f->width = c->width;
 	f->height = c->height;
 	if ((*err = av_frame_get_buffer(f, 64)) < 0) { av_frame_free(&f); return NULL; }
@@ -177,7 +181,7 @@ func init() {
 			continue
 		}
 		Register(Backend{
-			Name: "libav-" + e.name, Codec: e.codec, Hardware: true,
+			Name: "libav-" + e.name, Codec: e.codec, Hardware: true, TenBit: e.codec == H265 || e.codec == AV1,
 			New: func(w, h int, o Options) (Encoder, error) { return newLibav(e.name, e.codec, e.opts, w, h, o) },
 		})
 	}
@@ -253,6 +257,15 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 		}
 	}()
 
+	format := C.int(C.AV_PIX_FMT_NV12)
+	if o.TenBit {
+		format = C.AV_PIX_FMT_P010LE
+		// The current GPU import paths only accept BGRA8 or NV12.
+		o.GPUDevice = nil
+		if codec == H265 && !strings.HasSuffix(name, "_mf") {
+			opts = append(opts, "profile", "main10")
+		}
+	}
 	copts := make([]*C.char, len(opts))
 	for i, s := range opts {
 		copts[i] = cstr(s)
@@ -264,10 +277,13 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 	}
 	open := func(gpu bool) (*C.AVCodecContext, error) {
 		ctx := C.alloc_encoder(cstr(name), C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps),
-			C.int(o.FPS*o.KeyintSeconds), C.AV_PIX_FMT_NV12, popts, C.int(len(copts)), &cerr)
+			C.int(o.FPS*o.KeyintSeconds), format, popts, C.int(len(copts)), &cerr)
 		runtime.KeepAlive(copts)
 		if ctx == nil {
 			return nil, averr("open "+name, cerr)
+		}
+		if o.SRGB {
+			ctx.color_trc = C.AVCOL_TRC_IEC61966_2_1
 		}
 		if gpu {
 			if err := libavGPUSetup(ctx, o.GPUDevice, w, h); err != nil {
@@ -355,7 +371,7 @@ func (e *libavEncoder) allocCPU() error {
 	if e.frame = C.alloc_frame(e.ctx, &err); e.frame == nil {
 		return averr("frame", err)
 	}
-	e.nv12 = NV12{Width: e.w, Height: e.h}
+	e.nv12 = NV12{Width: e.w, Height: e.h, tenBit: e.frame.format == C.AV_PIX_FMT_P010LE}
 	return nil
 }
 

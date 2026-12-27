@@ -293,3 +293,29 @@ func TestInputBoundsDuringCapture(t *testing.T) {
 		t.Fatal("input blocked on capture")
 	}
 }
+
+func TestX11Depth30(t *testing.T) {
+	needX(t)
+	src, err := openX11(0, image.Rectangle{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	s := src.(*x11Source)
+	if s.g.img.depth != 30 {
+		t.Skip("requires 30-bit X display")
+	}
+	if s.frame.XR30 || s.frame.Pix[3] != 255 {
+		t.Fatal("missing BGRA fallback")
+	}
+	s.EnableTenBit()
+	f, _, err := s.Capture(0)
+	if err != nil || !f.XR30 {
+		t.Fatalf("native XR30 unavailable: %v", err)
+	}
+	var dst Frame
+	Downscale(f, 2, &dst)
+	if !dst.XR30 {
+		t.Fatal("lost depth during scaling")
+	}
+}

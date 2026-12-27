@@ -95,7 +95,7 @@ static void on_nalu(x264_t *h, x264_nal_t *nal, void *opaque) {
 	pthread_mutex_unlock(&e->mu);
 }
 
-static enc *enc_open(int w, int h, int fps, int kbps, int buffer_ms, int keyint, int threads, int sliced) {
+static enc *enc_open(int w, int h, int fps, int kbps, int buffer_ms, int keyint, int threads, int sliced, int srgb) {
 	x264_param_t p;
 	if (x264_param_default_preset(&p, "ultrafast", "zerolatency") < 0) return NULL;
 	p.i_width = w;
@@ -123,7 +123,7 @@ static enc *enc_open(int w, int h, int fps, int kbps, int buffer_ms, int keyint,
 	p.rc.i_vbv_buffer_size = vbv_buffer(kbps, buffer_ms);
 	p.vui.b_fullrange = 0;
 	p.vui.i_colorprim = 1;
-	p.vui.i_transfer = 1;
+	p.vui.i_transfer = srgb ? 13 : 1;
 	p.vui.i_colmatrix = 1;
 	if (x264_param_apply_profile(&p, "baseline") < 0) return NULL;
 	if (sliced) p.nalu_process = on_nalu;
@@ -290,7 +290,7 @@ func openX264(w, h int, o Options, sliced bool) (*x264Encoder, error) {
 		return nil, err
 	}
 	threads := min(runtime.NumCPU(), 6)
-	e := C.enc_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), DefaultBufferMs, C.int(o.FPS*o.KeyintSeconds), C.int(threads), cbool(sliced))
+	e := C.enc_open(C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), DefaultBufferMs, C.int(o.FPS*o.KeyintSeconds), C.int(threads), cbool(sliced), cbool(o.SRGB))
 	if e == nil {
 		return nil, errors.New("encoder: x264_encoder_open failed")
 	}

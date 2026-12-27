@@ -123,7 +123,7 @@ func (s *darwinSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	if p == nil && gpu == nil {
 		return nil, false, errors.New("ScreenCaptureKit has not delivered a frame")
 	}
-	s.frame = Frame{Stride: int(stride), Width: int(w), Height: int(h)}
+	s.frame = Frame{SRGB: true, Stride: int(stride), Width: int(w), Height: int(h)}
 	if gpu != nil {
 		s.frame.GPU = DarwinPixelBuffer{Pointer: gpu}
 	} else {
@@ -217,7 +217,7 @@ func openDesktop() (Source, error) {
 		s.sources = append(s.sources, src)
 		s.bounds = s.bounds.Union(src.Bounds())
 	}
-	s.frame = Frame{Width: s.bounds.Dx(), Height: s.bounds.Dy(), Stride: s.bounds.Dx() * 4}
+	s.frame = Frame{SRGB: true, Width: s.bounds.Dx(), Height: s.bounds.Dy(), Stride: s.bounds.Dx() * 4}
 	s.frame.Pix = make([]byte, s.frame.Stride*s.frame.Height)
 	return s, nil
 }

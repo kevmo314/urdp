@@ -63,6 +63,7 @@ type Config struct {
 	// linkChannel tunes the peer connection to carry video in a data
 	// channel.
 	linkChannel bool
+	videoFormat videoFormat
 	// USB attaches viewers' WebUSB devices to this host (-usb); nil
 	// disables USB passthrough.
 	USB usbip.Attacher
@@ -233,6 +234,9 @@ func newAPI(cfg Config, useV2 bool) (*webrtc.API, func() cc.BandwidthEstimator, 
 	m := &webrtc.MediaEngine{}
 	fb := []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}, {Type: "goog-remb"}, {Type: "transport-cc"}}
 	for _, v := range videoCodecs {
+		if v.codec == cfg.videoFormat.codec {
+			v = cfg.videoFormat.rtp()
+		}
 		if err := m.RegisterCodec(webrtc.RTPCodecParameters{
 			RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: v.mime, ClockRate: 90000, SDPFmtpLine: v.fmtp, RTCPFeedback: fb},
 			PayloadType:        v.pt,
@@ -443,13 +447,14 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 
 // acquire returns the running pipeline for source id in codec c, starting
 // one if needed. Viewers of the same source share it when they use the same
-// codec. A frame link has a pipeline to itself, since what it encodes
+// codec and bit depth. A frame link has a pipeline to itself, since what it encodes
 // depends on what its one viewer received.
-func (s *Server) acquire(id string, c encoder.Codec, link *frameLink) (*pipeline, error) {
+func (s *Server) acquire(id string, format videoFormat, link *frameLink) (*pipeline, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := id + "@" + string(c)
+	key := id + "@" + format.name()
 	opts := s.cfg.Encoder
+	opts.TenBit = format.ten
 	if link != nil {
 		key += "#" + rand.Text()
 		opts.KeyintSeconds = 3600 // the link asks when it needs one
@@ -468,7 +473,7 @@ func (s *Server) acquire(id string, c encoder.Codec, link *frameLink) (*pipeline
 	if err != nil {
 		return nil, err
 	}
-	p, err := newLinkPipeline(id, c, src, opts, link)
+	p, err := newLinkPipeline(id, format.codec, src, opts, link)
 	if err != nil {
 		src.Close()
 		return nil, err
@@ -567,23 +572,43 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 	cfg := s.cfg
 	var link *frameLink
 	var linkInfo *linkAnswer
-	var c encoder.Codec
+	offered := decodes
 	if decodes == nil {
-		c = s.chooseCodec(offer.SDP, codec)
+		offered = offeredVideoCodecs(offer.SDP)
 	} else {
 		var err error
-		if c, err = s.linkCodec(codec, decodes); err != nil {
-			return nil, err
-		}
 		if link, err = newFrameLink(cfg.Encoder.BitrateKbps * 1000); err != nil {
 			return nil, err
 		}
-		linkInfo = &linkAnswer{Codec: string(c)}
 		cfg.linkChannel = true
 	}
-	p, err := s.acquire(id, c, link)
-	if err != nil {
-		return nil, fmt.Errorf("open source %q: %w", id, err)
+	var p *pipeline
+	for allowTen := true; ; allowTen = false {
+		format := s.selectVideo(codec, offered, link != nil, allowTen)
+		if format.codec == "" {
+			if link != nil {
+				link.close()
+			}
+			return nil, errors.New("no video codec in common")
+		}
+		var err error
+		p, err = s.acquire(id, format, link)
+		if err != nil {
+			if link != nil {
+				link.close()
+			}
+			return nil, fmt.Errorf("open source %q: %w", id, err)
+		}
+		if format.ten && !p.confirmTenBit() {
+			s.release(p)
+			log.Printf("source %s: %s unavailable, trying 8-bit", id, format.name())
+			continue
+		}
+		cfg.videoFormat = format
+		if link != nil {
+			linkInfo = &linkAnswer{Codec: format.name()}
+		}
+		break
 	}
 	api, bwe, err := newAPI(cfg, useV2)
 	if err != nil {

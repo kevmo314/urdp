@@ -9,6 +9,7 @@
 struct ur_vt {
   VTCompressionSessionRef session;
   BOOL hevc;
+  OSType format;
   int fps, width, height;
   int64_t last_pts;
   // Written by the output callback for the frame in flight.
@@ -111,8 +112,7 @@ static OSStatus set(ur_vt *e, CFStringRef key, CFTypeRef value, BOOL optional) {
 
 static OSStatus create(ur_vt *e) {
   NSDictionary *attrs = @{
-    (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey :
-        @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(e->format),
     (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}
   };
   return VTCompressionSessionCreate(
@@ -123,10 +123,12 @@ static OSStatus create(ur_vt *e) {
 }
 
 ur_vt *ur_vt_open(int w, int h, int fps, int kbps, int keyint_frames,
-                  int keyint_seconds, int hevc, int *status) {
+                  int keyint_seconds, int hevc, int ten, int srgb, int *status) {
   @autoreleasepool {
     ur_vt *e = calloc(1, sizeof(*e));
     e->hevc = hevc;
+    e->format = ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                    : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     e->fps = fps;
     e->width = w;
     e->height = h;
@@ -137,9 +139,10 @@ ur_vt *ur_vt_open(int w, int h, int fps, int kbps, int keyint_frames,
       return NULL;
     }
     CFStringRef profile =
-        hevc ? kVTProfileLevel_HEVC_Main_AutoLevel
-             // Matches the profile-level-id=42e01f we offer in SDP.
-             : kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel;
+        ten    ? kVTProfileLevel_HEVC_Main10_AutoLevel
+        : hevc ? kVTProfileLevel_HEVC_Main_AutoLevel
+               // Matches the profile-level-id=42e01f we offer in SDP.
+               : kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel;
     struct {
       CFStringRef key;
       CFTypeRef value;
@@ -154,14 +157,16 @@ ur_vt *ur_vt_open(int w, int h, int fps, int kbps, int keyint_frames,
         {kVTCompressionPropertyKey_ColorPrimaries,
          kCVImageBufferColorPrimaries_ITU_R_709_2, NO},
         {kVTCompressionPropertyKey_TransferFunction,
-         kCVImageBufferTransferFunction_ITU_R_709_2, NO},
+         srgb ? kCVImageBufferTransferFunction_sRGB
+              : kCVImageBufferTransferFunction_ITU_R_709_2,
+         NO},
         {kVTCompressionPropertyKey_YCbCrMatrix,
          kCVImageBufferYCbCrMatrix_ITU_R_709_2, NO},
         // Don't hold frames for lookahead. Supported by the M1 encoder;
         // optional in case older ones lack it: Encode's CompleteFrames
         // flushes each frame out regardless.
-        {kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef) @0,
-         YES},
+        {kVTCompressionPropertyKey_MaxFrameDelayCount,
+         (__bridge CFNumberRef) @0, YES},
         {kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
          kCFBooleanTrue, YES},
         {kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
@@ -216,11 +221,13 @@ int ur_vt_property(ur_vt *e, const char *name, int64_t *value) {
   }
 }
 
-void *ur_vt_pixel(int w, int h) {
+void *ur_vt_pixel(int w, int h, int ten) {
   @autoreleasepool {
     CVPixelBufferRef pixel = NULL;
     CVPixelBufferCreate(
-        NULL, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        NULL, w, h,
+        ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         (__bridge CFDictionaryRef)
             @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}},
         &pixel);
@@ -244,6 +251,7 @@ int ur_vt_upload(void *pixel, const uint8_t *y, int ys, const uint8_t *uv,
   if (status)
     return status;
   size_t w = CVPixelBufferGetWidth(p), h = CVPixelBufferGetHeight(p);
+  if (CVPixelBufferGetPixelFormatType(p) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) w *= 2;
   for (int plane = 0; plane < 2; plane++) {
     uint8_t *dst = CVPixelBufferGetBaseAddressOfPlane(p, plane);
     size_t stride = CVPixelBufferGetBytesPerRowOfPlane(p, plane);
@@ -341,8 +349,7 @@ int ur_vt_encode(ur_vt *e, void *pixel, int64_t pts_ms, int key, void **data,
     *size = 0;
     *is_key = 0;
     CVPixelBufferRef p = pixel;
-    if (CVPixelBufferGetPixelFormatType(p) !=
-            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+    if (CVPixelBufferGetPixelFormatType(p) != e->format ||
         (int)CVPixelBufferGetWidth(p) != e->width ||
         (int)CVPixelBufferGetHeight(p) != e->height)
       return kVTParameterErr;

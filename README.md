@@ -66,7 +66,17 @@ claude mcp add --transport http urdp http://host:8000/mcp --header "Authorizatio
 | Viewer gamepad | uinput (Xbox 360) | ViGEmBus (Xbox 360) | — |
 | USB passthrough | vhci-hcd | bundled usbip-win2 | — |
 
-Every viewer of a source shares one capture→encode pipeline and one track. Audio is captured once and shared by all viewers.
+WebRTC viewers of the same source share a capture and encoder when their codec and bit depth match. Audio is captured once and shared by all viewers.
+
+### Color and bit depth
+
+URDP keeps the configured codec order (H.264 first by default). Within the selected codec it tries 10-bit SDR when the viewer explicitly supports it. The host tests a keyframe at the actual capture size before answering. If that fails, it tries an offered 8-bit format. Check `stats.BitDepth` in `/api/stats` for the stream depth.
+
+- For WebRTC, try `?codec=h265` with a Main 10 offer or `?codec=vp9` with profile 2. VP9 requires a high-bit-depth libvpx build on Linux.
+- For WebCodecs over HTTPS or localhost, try `?transport=dc&codec=av1`. This path probes 10-bit AV1, HEVC and VP9 separately. An ordinary WebRTC AV1 profile 0 offer alone leaves the stream at 8 bits.
+- Software AV1 uses libaom on Linux. Hardware 10-bit encoding uses libav with P010 input or HEVC Main 10 on macOS VideoToolbox. These paths use CPU conversion and upload, which can increase latency compared with 8-bit GPU capture.
+
+The 10-bit path converts RGB directly to limited-range BT.709 4:2:0 without dithering. On 30-bit X11 displays it reads native XR30. Windows and macOS still capture 8-bit RGB. ScreenCaptureKit requests sRGB, and encoders with transfer signaling carry that information. Unknown desktop profiles retain the BT.709 default. This does not provide HDR tone mapping or arbitrary ICC profile conversion. Compression and the receiving display can still introduce banding.
 
 ### Latency choices
 

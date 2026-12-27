@@ -34,7 +34,7 @@ static void venc_rate(vpx_codec_enc_cfg_t *c, int kbps) {
 }
 
 // Returns NULL and sets *err on failure.
-static venc *venc_open(int vp9, int w, int h, int fps, int kbps, int threads,
+static venc *venc_open(int ten, int vp9, int w, int h, int fps, int kbps, int threads,
 		uint8_t *y, int ys, uint8_t *u, uint8_t *v, int cs, const char **err) {
 	vpx_codec_iface_t *iface = vp9 ? vpx_codec_vp9_cx() : vpx_codec_vp8_cx();
 	venc *e = calloc(1, sizeof *e);
@@ -45,6 +45,7 @@ static venc *venc_open(int vp9, int w, int h, int fps, int kbps, int threads,
 		free(e);
 		return NULL;
 	}
+	if (ten) { c->g_bit_depth = VPX_BITS_10; c->g_input_bit_depth = 10; c->g_profile = 2; }
 	c->g_w = w;
 	c->g_h = h;
 	// Constant frame rate time base: pts counts frames, so idle gaps don't
@@ -65,12 +66,14 @@ static venc *venc_open(int vp9, int w, int h, int fps, int kbps, int threads,
 	c->rc_overshoot_pct = 50;
 	venc_rate(c, kbps);
 	c->kf_mode = VPX_KF_DISABLED;
-	if (vpx_codec_enc_init(&e->ctx, iface, c, 0) != VPX_CODEC_OK) {
+	if (vpx_codec_enc_init(&e->ctx, iface, c, ten ? VPX_CODEC_USE_HIGHBITDEPTH : 0) != VPX_CODEC_OK) {
 		*err = vpx_codec_error_detail(&e->ctx) ? vpx_codec_error_detail(&e->ctx) : vpx_codec_error(&e->ctx);
 		free(e);
 		return NULL;
 	}
 	if (vp9) {
+		venc_ctl(e, VP9E_SET_COLOR_SPACE, VPX_CS_BT_709);
+		venc_ctl(e, VP9E_SET_COLOR_RANGE, VPX_CR_STUDIO_RANGE);
 		venc_ctl(e, VP8E_SET_CPUUSED, 9);
 		venc_ctl(e, VP9E_SET_ROW_MT, 1);
 		// log2 of the tile column count; libvpx clamps it to what the
@@ -91,7 +94,8 @@ static venc *venc_open(int vp9, int w, int h, int fps, int kbps, int threads,
 	}
 	// Cap keyframes at a few frames' worth of the target rate.
 	venc_ctl(e, VP8E_SET_MAX_INTRA_BITRATE_PCT, 300);
-	vpx_img_wrap(&e->img, VPX_IMG_FMT_I420, w, h, 1, y);
+	vpx_img_wrap(&e->img, ten ? VPX_IMG_FMT_I42016 : VPX_IMG_FMT_I420, w, h, 1, y);
+	e->img.bit_depth = ten ? 10 : 8;
 	e->img.planes[VPX_PLANE_Y] = y;
 	e->img.planes[VPX_PLANE_U] = u;
 	e->img.planes[VPX_PLANE_V] = v;
@@ -161,7 +165,7 @@ import (
 )
 
 func init() {
-	Register(Backend{Name: "vpx-vp9", Codec: VP9, New: func(w, h int, o Options) (Encoder, error) { return newVPX(VP9, w, h, o) }})
+	Register(Backend{Name: "vpx-vp9", TenBit: C.vpx_codec_get_caps(C.vpx_codec_vp9_cx())&C.VPX_CODEC_CAP_HIGHBITDEPTH != 0, Codec: VP9, New: func(w, h int, o Options) (Encoder, error) { return newVPX(VP9, w, h, o) }})
 	Register(Backend{Name: "vpx-vp8", Codec: VP8, New: func(w, h int, o Options) (Encoder, error) { return newVPX(VP8, w, h, o) }})
 }
 
@@ -181,14 +185,14 @@ func newVPX(c Codec, w, h int, o Options) (*vpxEncoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	pic := NewI420(w, h)
+	pic := newPlanar(w, h, o.TenBit)
 	threads := min(runtime.NumCPU(), 8)
 	vp9 := C.int(0)
 	if c == VP9 {
 		vp9 = 1
 	}
 	var cerr *C.char
-	e := C.venc_open(vp9, C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(threads),
+	e := C.venc_open(cbool(o.TenBit), vp9, C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(threads),
 		(*C.uint8_t)(unsafe.Pointer(&pic.Y[0])), C.int(pic.YStride),
 		(*C.uint8_t)(unsafe.Pointer(&pic.U[0])), (*C.uint8_t)(unsafe.Pointer(&pic.V[0])), C.int(pic.CStride), &cerr)
 	if e == nil {

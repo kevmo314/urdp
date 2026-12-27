@@ -605,12 +605,12 @@ func TestChooseCodec(t *testing.T) {
 	if got := offeredVideoCodecs(offer); !slices.Equal(got, []string{"VP8", "H264", "AV1"}) {
 		t.Fatalf("offered = %v", got)
 	}
-	if c := s.chooseCodec(offer, ""); c != encoder.H264 {
+	if c := s.selectVideo("", offeredVideoCodecs(offer), false, true).codec; c != encoder.H264 {
 		t.Errorf("default = %s, want H264", c)
 	}
 	// Requests for codecs the host can't encode (or the browser didn't
 	// offer) fall back to the preference order.
-	if c := s.chooseCodec(offer, "vp9"); c != encoder.H264 {
+	if c := s.selectVideo("vp9", offeredVideoCodecs(offer), false, true).codec; c != encoder.H264 {
 		t.Errorf("unavailable request = %s, want H264", c)
 	}
 }
@@ -627,5 +627,92 @@ func TestRoutesWithWebUI(t *testing.T) {
 	res, err = http.Post(ts.URL+"/mcp", "application/json", strings.NewReader("{}"))
 	if err != nil || res.StatusCode == 404 {
 		t.Fatalf("mcp endpoint missing: %v %v", err, res.Status)
+	}
+}
+
+func TestVideoProfiles(t *testing.T) {
+	offer := "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 100\r\n" +
+		"a=fmtp:96 level-id=120;profile-id=2\r\na=rtpmap:96 H265/90000\r\n" +
+		"a=rtpmap:97 VP9/90000\r\na=fmtp:97 profile-id=0\r\n" +
+		"a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id=2\r\n" +
+		"a=rtpmap:99 AV1/90000\r\na=fmtp:99 profile=0\r\n" +
+		"a=rtpmap:100 VP9/90000\r\na=fmtp:100 profile-id=3\r\n" +
+		"a=rtpmap:101 H265/90000\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=fmtp:96 profile-id=1\r\n"
+	offered := offeredVideoCodecs(offer)
+	if !slices.Equal(offered, []string{"H265-10", "VP9", "VP9-10", "AV1"}) {
+		t.Fatal(offered)
+	}
+	s, _ := newTestServer(t, &fakeInjector{})
+	for _, c := range encoder.Codecs(encoder.Options{TenBit: true}) {
+		if c == encoder.AV1 {
+			if s.selectVideo("av1", offered, false, true).ten || !s.selectVideo("av1", []string{"AV1", "AV1-10"}, true, true).ten {
+				t.Fatal("AV1 requires explicit depth support")
+			}
+			continue
+		}
+		if got := s.selectVideo(string(c), offered, false, true); !got.ten || got.rtp().fmtp != "profile-id=2" {
+			t.Fatal(got)
+		}
+		if got := s.selectVideo(string(c), offered, false, false); got.ten || got.codec == encoder.H265 {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestTenBitWebRTC(t *testing.T) {
+	opts := encoder.Options{Backend: "software", TenBit: true}
+	if !slices.Contains(encoder.Codecs(opts), encoder.VP9) {
+		t.Skip("no VP9 profile 2")
+	}
+	s, _ := newTestServer(t, &fakeInjector{}, func(c *Config) { c.Encoder.Backend = "software" })
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	received := make(chan string, 1)
+	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { received <- tr.Codec().SDPFmtpLine })
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	<-gathered
+	answer, err := s.negotiate("", *pc.LocalDescription(), "VP9", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = pc.SetRemoteDescription(answer.SessionDescription); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case fmtp := <-received:
+		if !strings.Contains(fmtp, "profile-id=2") {
+			t.Fatal(fmtp)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no profile 2 video")
+	}
+}
+
+func TestHEVCMain10Probe(t *testing.T) {
+	for _, tc := range []struct {
+		data []byte
+		want bool
+	}{
+		{[]byte{0, 0, 0, 1, 64, 1, 0, 0, 0, 1, 66, 1, 1, 2}, true},
+		{[]byte{0, 0, 1, 66, 1, 1, 1}, false},
+		{[]byte{0, 0, 1, 66, 1}, false},
+	} {
+		if hevcMain10(tc.data) != tc.want {
+			t.Errorf("SPS %x", tc.data)
+		}
 	}
 }

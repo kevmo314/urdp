@@ -44,6 +44,8 @@ func ParseCodec(s string) (Codec, error) {
 
 // Options configures an encoder.
 type Options struct {
+	SRGB        bool // signal the source transfer function when explicitly known
+	TenBit      bool // require 10-bit output; never silently downgrade a negotiated profile
 	FPS         int
 	BitrateKbps int // rate ceiling (VBV/HRD max)
 	// KeyintSeconds is the periodic keyframe interval; keyframes are also
@@ -111,6 +113,7 @@ type Backend struct {
 	Name     string
 	Codec    Codec
 	Hardware bool
+	TenBit   bool
 	// New opens an encoder; it should fail fast if the hardware or driver
 	// is missing so the next backend can be tried.
 	New func(w, h int, o Options) (Encoder, error)
@@ -159,7 +162,7 @@ func Codecs(o Options) []Codec {
 	var out []Codec
 	for _, c := range []Codec{AV1, H265, H264, VP9, VP8} {
 		for _, b := range Backends(c) {
-			if allowed(b, o.Backend) {
+			if allowed(b, o.Backend) && (!o.TenBit || b.TenBit) {
 				out = append(out, c)
 				break
 			}
@@ -185,10 +188,16 @@ func allowed(b Backend, want string) bool {
 func New(c Codec, w, h int, o Options) (Encoder, error) {
 	var errs []error
 	for _, b := range Backends(c) {
-		if !allowed(b, o.Backend) {
+		if !allowed(b, o.Backend) || (o.TenBit && !b.TenBit) {
 			continue
 		}
 		key := fmt.Sprintf("%s@%dx%d", b.Name, w, h)
+		if o.SRGB {
+			key += "/srgb"
+		}
+		if o.TenBit {
+			key += "/10"
+		}
 		mu.Lock()
 		skip := broken[key]
 		mu.Unlock()
@@ -200,6 +209,9 @@ func New(c Codec, w, h int, o Options) (Encoder, error) {
 			gpu := ""
 			if g, ok := e.(interface{ AcceptsGPUFrames() bool }); ok && g.AcceptsGPUFrames() {
 				gpu = ", GPU frames"
+			}
+			if o.TenBit {
+				gpu += ", 10-bit"
 			}
 			log.Printf("encoder: %s %dx%d with %s%s", c, w, h, b.Name, gpu)
 			return e, nil

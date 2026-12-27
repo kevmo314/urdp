@@ -3,6 +3,7 @@ package encoder
 /*
 #cgo CFLAGS: -O3
 #include <stdint.h>
+#include "yuv10.h"
 #include <stddef.h>
 
 // BT.709 limited range BGRA -> NV12 (Y plane + interleaved UV), the input
@@ -54,6 +55,7 @@ import (
 // interleaved UV at half resolution. It persists between frames so only
 // dirty regions need converting.
 type NV12 struct {
+	tenBit        bool // P010, strides in bytes
 	Width, Height int
 	Y, UV         []byte
 	YStride       int
@@ -64,9 +66,17 @@ type NV12 struct {
 // NewNV12 allocates an NV12 picture; w and h must be even. Strides are
 // padded to 64 bytes, which hardware upload paths tend to like.
 func NewNV12(w, h int) *NV12 {
-	stride := (w + 63) &^ 63
+	return newBiPlanar(w, h, false)
+}
+
+func newBiPlanar(w, h int, ten bool) *NV12 {
+	width := w
+	if ten {
+		width *= 2
+	}
+	stride := (width + 63) &^ 63
 	buf := make([]byte, stride*h+stride*h/2)
-	return &NV12{Width: w, Height: h, Y: buf[:stride*h], UV: buf[stride*h:], YStride: stride, UVStride: stride}
+	return &NV12{tenBit: ten, Width: w, Height: h, Y: buf[:stride*h], UV: buf[stride*h:], YStride: stride, UVStride: stride}
 }
 
 // Convert updates the picture from f: just its dirty rectangles when
@@ -77,6 +87,11 @@ func (p *NV12) Convert(f *capture.Frame) {
 	yp := (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(p.Y)))
 	uvp := (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(p.UV)))
 	rect := func(r image.Rectangle) {
+		if p.tenBit {
+			C.yuv10_rect(cbool(f.XR30), src, C.int(f.Stride), C.int(r.Min.X), C.int(r.Min.Y), C.int(r.Dx()), C.int(r.Dy()),
+				yp, C.int(p.YStride), uvp, nil, C.int(p.UVStride))
+			return
+		}
 		C.nv12_rect(src, C.int(f.Stride), C.int(r.Min.X), C.int(r.Min.Y), C.int(r.Dx()), C.int(r.Dy()),
 			yp, C.int(p.YStride), uvp, C.int(p.UVStride))
 	}

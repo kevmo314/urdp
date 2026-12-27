@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"encoding/binary"
 	"runtime"
 	"sync"
 )
@@ -14,7 +15,7 @@ func Downscale(f *Frame, n int, dst *Frame) {
 	if cap(dst.Pix) < stride*h {
 		dst.Pix = make([]byte, stride*h)
 	}
-	*dst = Frame{Pix: dst.Pix[:stride*h], Stride: stride, Width: w, Height: h, Time: f.Time}
+	*dst = Frame{Pix: dst.Pix[:stride*h], Stride: stride, Width: w, Height: h, Time: f.Time, SRGB: f.SRGB, XR30: f.XR30}
 	// Rows in parallel: a 3440x1440 frame is 5M pixels to read.
 	workers := min(runtime.GOMAXPROCS(0), 8, max(1, h/16))
 	var wg sync.WaitGroup
@@ -30,6 +31,13 @@ func Downscale(f *Frame, n int, dst *Frame) {
 					for dy := 0; dy < n; dy++ {
 						row := f.Pix[(y*n+dy)*f.Stride+x*n*4:]
 						for dx := 0; dx < n*4; dx += 4 {
+							if f.XR30 {
+								v := binary.LittleEndian.Uint32(row[dx:])
+								b += v & 1023
+								g += (v >> 10) & 1023
+								r += (v >> 20) & 1023
+								continue
+							}
 							b += uint32(row[dx])
 							g += uint32(row[dx+1])
 							r += uint32(row[dx+2])
@@ -37,6 +45,10 @@ func Downscale(f *Frame, n int, dst *Frame) {
 						}
 					}
 					o := out[x*4 : x*4+4]
+					if f.XR30 {
+						binary.LittleEndian.PutUint32(o, b/area|(g/area)<<10|(r/area)<<20)
+						continue
+					}
 					o[0], o[1], o[2], o[3] = byte(b/area), byte(g/area), byte(r/area), byte(a/area)
 				}
 			}

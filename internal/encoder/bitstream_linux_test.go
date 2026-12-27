@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -99,5 +100,31 @@ func checkDecodes(t *testing.T, fourcc string, w, h int, frames []encodedFrame) 
 		if !strings.Contains(line, "=") {
 			t.Errorf("decoder: %s", line)
 		}
+	}
+}
+
+func TestTenBitStreams(t *testing.T) {
+	for c, fourcc := range map[Codec]string{VP9: "VP90", AV1: "AV01"} {
+		t.Run(string(c), func(t *testing.T) {
+			opts := Options{Backend: "software", TenBit: true, SRGB: c == AV1}
+			if !slices.Contains(Codecs(opts), c) {
+				t.Skip("library built without high bit depth")
+			}
+			e, err := New(c, 320, 180, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			frames := encodeSequence(t, e, 320, 180, 5, 0, 3)
+			checkDecodes(t, fourcc, 320, 180, frames)
+			path := writeIVF(t, fourcc, 320, 180, frames)
+			out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=pix_fmt,color_space,color_range,color_transfer,color_primaries", "-of", "default=nw=1", path).CombinedOutput()
+			if c == AV1 && (!strings.Contains(string(out), "color_transfer=iec61966-2-1") || !strings.Contains(string(out), "color_primaries=bt709")) {
+				t.Fatal(string(out))
+			}
+			if err != nil || !strings.Contains(string(out), "pix_fmt=yuv420p10le") || !strings.Contains(string(out), "color_space=bt709") || !strings.Contains(string(out), "color_range=tv") {
+				t.Fatalf("unexpected stream: %s %v", out, err)
+			}
+		})
 	}
 }

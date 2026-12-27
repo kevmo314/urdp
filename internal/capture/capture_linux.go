@@ -342,6 +342,18 @@ static XRectangle *grabber_rect(grabber *g, int i) { return &g->rects[i]; }
 
 static unsigned char *grabber_data(grabber *g) { return (unsigned char *)g->img->data; }
 static int grabber_stride(grabber *g) { return g->img->bytes_per_line; }
+static void grabber_bgra8(grabber *g, unsigned char *dst) {
+	for (int y = 0; y < g->h; y++) {
+		const unsigned char *src = grabber_data(g) + (size_t)y * g->img->bytes_per_line;
+		for (int x = 0; x < g->w; x++, src += 4) {
+			unsigned int p = src[0] | (src[1] << 8) | (src[2] << 16) | ((unsigned int)src[3] << 24);
+			for (int c = 0; c < 3; c++, p >>= 10)
+				dst[4*x+c] = ((p & 1023) * 255 + 511) / 1023;
+			dst[4*x+3] = 255;
+		}
+		dst += g->img->bytes_per_line;
+	}
+}
 static int grabber_bpp(grabber *g) { return g->img->bits_per_pixel; }
 
 static Atom atom(Display *d, const char *n) { return XInternAtom(d, n, False); }
@@ -462,11 +474,13 @@ import (
 )
 
 type x11Source struct {
-	vk    vkReader
-	mu    sync.Mutex
-	g     *C.grabber
-	win   uint64
-	frame Frame
+	vk     vkReader
+	mu     sync.Mutex
+	g      *C.grabber
+	win    uint64
+	frame  Frame
+	tenBit bool
+	bgra   []byte
 	// Input must not wait behind XDamage polling or GPU capture.
 	boundsMu sync.Mutex
 	rect     image.Rectangle
@@ -582,6 +596,13 @@ func (s *x11Source) stamp() {
 	}
 }
 
+// EnableTenBit requests the native samples on 30-bit displays. Called
+// before the pipeline starts, after openX11 took its initial snapshot.
+func (s *x11Source) EnableTenBit() {
+	s.tenBit = true
+	s.refresh = true
+}
+
 func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -656,6 +677,22 @@ func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 		Stride: stride,
 		Width:  w,
 		Height: h,
+	}
+	if img := s.g.img; img.depth == 30 {
+		if img.red_mask != 0x3ff00000 || img.green_mask != 0xffc00 || img.blue_mask != 0x3ff || img.byte_order != C.LSBFirst {
+			s.frame = Frame{}
+			return nil, false, errors.New("x11: unsupported 30-bit visual")
+		}
+		if s.tenBit {
+			s.frame.XR30 = true
+		} else {
+			// Keep the SHM image intact for incremental damage updates.
+			if cap(s.bgra) < stride*h {
+				s.bgra = make([]byte, stride*h)
+			}
+			s.frame.Pix = s.bgra[:stride*h]
+			C.grabber_bgra8(s.g, (*C.uchar)(unsafe.Pointer(&s.frame.Pix[0])))
+		}
 	}
 	if n := int(s.g.nrects); n > 0 {
 		s.frame.Dirty = make([]image.Rectangle, n)
