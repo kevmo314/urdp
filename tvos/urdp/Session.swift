@@ -24,7 +24,7 @@ final class Session: NSObject {
         return LKRTCPeerConnectionFactory(audioDeviceModuleType: .audioEngine,
                                           bypassVoiceProcessing: true,
                                           encoderFactory: LKRTCDefaultVideoEncoderFactory(),
-                                          decoderFactory: LKRTCDefaultVideoDecoderFactory(),
+                                          decoderFactory: DecoderFactory(),
                                           audioProcessingModule: nil)
     }()
 

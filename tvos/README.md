@@ -1,6 +1,6 @@
 # urdp for Apple TV
 
-A native viewer for tvOS 17 and later. Add a urdp server, then select a display or window. The app uses WebRTC for audio, video and input. It presents decoded frames immediately through `AVSampleBufferDisplayLayer`.
+A native viewer for tvOS 17 and later. Add a urdp server, then select a display or window. The app uses WebRTC for audio, video and input. It presents decoded frames immediately through `AVSampleBufferDisplayLayer`. With H.265 it asks for 10-bit video, which bands less in dark gradients, and falls back to 8-bit if the host can't encode it.
 
 ## Choosing a session
 
