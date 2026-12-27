@@ -90,6 +90,9 @@ import (
 )
 
 func libavGPUSetup(ctx *C.AVCodecContext, device any, w, h int) error {
+	if ctx.pix_fmt == C.AV_PIX_FMT_P010LE {
+		return fmt.Errorf("D3D11 import is 8-bit")
+	}
 	d, ok := device.(capture.D3D11Device)
 	if !ok || d == nil {
 		return fmt.Errorf("unsupported GPU device %T", device)

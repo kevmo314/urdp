@@ -3,12 +3,13 @@
 // rounding, including its four-pixel chroma average.
 layout(local_size_x=16, local_size_y=16) in;
 layout(binding=0) uniform sampler2D desktop;
-layout(r8ui, binding=0) writeonly uniform uimage2D nv12;
+layout(binding=0) writeonly uniform uimage2D nv12;
 uniform bool flip;
+uniform bool ten; // P010, matching yuv10.h
 layout(std430, binding=1) readonly buffer VulkanPixels { uint rgba[]; };
 uniform ivec3 source; // external width (0 for GLX), height, BGRA flag
 
-void putByte(ivec2 pos, int v) {
+void put(ivec2 pos, int v) {
     imageStore(nv12, pos, uvec4(uint(v), 0, 0, 0));
 }
 
@@ -28,10 +29,13 @@ void main() {
         } else {
             c = ivec3(round(texelFetch(desktop, src, 0).rgb * 255.0));
         }
-        putByte(dst, ((47*c.r + 157*c.g + 16*c.b + 128) >> 8) + 16);
+        put(dst, ten ? (64 + ((47864*c.r + 161017*c.g + 16255*c.b + 32768) >> 16)) << 6
+                     : ((47*c.r + 157*c.g + 16*c.b + 128) >> 8) + 16);
         sum += c;
     }
     ivec2 uv = ivec2(p.x, size.y + p.y/2);
-    putByte(uv, ((-26*sum.r - 86*sum.g + 112*sum.b + 512) >> 10) + 128);
-    putByte(uv + ivec2(1,0), ((112*sum.r - 102*sum.g - 10*sum.b + 512) >> 10) + 128);
+    put(uv, ten ? (512 + ((-26383*sum.r - 88755*sum.g + 115138*sum.b + 131072) >> 18)) << 6
+                : ((-26*sum.r - 86*sum.g + 112*sum.b + 512) >> 10) + 128);
+    put(uv + ivec2(1,0), ten ? (512 + ((115138*sum.r - 104580*sum.g - 10558*sum.b + 131072) >> 18)) << 6
+                             : ((112*sum.r - 102*sum.g - 10*sum.b + 512) >> 10) + 128);
 }

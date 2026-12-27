@@ -12,7 +12,8 @@ import (
 )
 
 // Run against a window presenting continuously. Compare the same window
-// with and without the layer, setting URDP_TEST_VK_LAYER=1 for the former. Optionally save HEVC for decoding.
+// with and without the layer, setting URDP_TEST_VK_LAYER=1 for the former. Optionally save HEVC for decoding,
+// or set URDP_TEST_TEN_BIT=1 for Main 10.
 func TestVulkanHEVC(t *testing.T) {
 	window := os.Getenv("URDP_TEST_VK_WINDOW")
 	if window == "" {
@@ -29,11 +30,15 @@ func TestVulkanHEVC(t *testing.T) {
 		SetFrameInterval(time.Duration) bool
 	})
 	r := src.Bounds()
-	enc, err := New(H265, r.Dx(), r.Dy(), Options{Backend: "libav-hevc_nvenc", FPS: 60, BitrateKbps: 20000, GPUDevice: gs.GPUDevice()})
+	enc, err := New(H265, r.Dx(), r.Dy(), Options{Backend: "libav-hevc_nvenc", FPS: 60, BitrateKbps: 20000, GPUDevice: gs.GPUDevice(),
+		TenBit: os.Getenv("URDP_TEST_TEN_BIT") != ""})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer enc.Close()
+	if !enc.(interface{ AcceptsGPUFrames() bool }).AcceptsGPUFrames() {
+		t.Fatal("unexpected CPU fallback")
+	}
 	if err := gs.SetGPUOutput(true); err != nil {
 		t.Fatal(err)
 	}
