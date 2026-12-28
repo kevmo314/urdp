@@ -160,9 +160,10 @@ test('probes 10-bit decoders independently of 8-bit support', async () => {
   try {
     globalThis.VideoDecoder = {
       async isConfigSupported({ codec }) {
-        return { supported: ['av01.0.13M.08', 'vp09.02.51.10', 'hev1.2.4.L153.B0'].includes(codec) };
+        return { supported: ['av01.1.13M.10.0.000.01.01.01.0', 'av01.0.13M.08', 'vp09.02.51.10', 'hev1.2.4.L153.B0'].includes(codec) };
       },
     };
+    assert.deepEqual((await decodableCodecs(true)).sort(), ['AV1', 'AV1-444-10', 'H265-10', 'VP9-10']);
     assert.deepEqual((await decodableCodecs()).sort(), ['AV1', 'H265-10', 'VP9-10']);
   } finally {
     if (previous) globalThis.VideoDecoder = previous;

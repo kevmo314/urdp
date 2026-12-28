@@ -716,3 +716,21 @@ func TestHEVCMain10Probe(t *testing.T) {
 		}
 	}
 }
+
+func TestFullChromaNegotiation(t *testing.T) {
+	s := &Server{}
+	offered := []string{"AV1-444", "AV1"}
+	if s.selectVideo("AV1", offered, false, true).full {
+		t.Fatal("WebRTC must not select High profile")
+	}
+	if !slices.Contains(encoder.Codecs(encoder.Options{FullChroma: true}), encoder.AV1) {
+		t.Skip("no 444 backend")
+	}
+	if got := s.selectVideo("AV1", offered, true, true).name(); got != "AV1-444" {
+		t.Fatal(got)
+	}
+	s.cfg.Encoder.Backend = "hardware"
+	if got := s.selectVideo("AV1", offered, true, true); got.full {
+		t.Fatal("software-only profile selected in hardware mode")
+	}
+}
