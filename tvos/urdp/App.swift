@@ -142,6 +142,7 @@ struct ServerForm: View {
     @Environment(\.dismiss) private var dismiss
     let server: Server?
 
+    @StateObject private var discovery = Discovery()
     @State private var address = ""
     @State private var name = ""
     @State private var password = ""
@@ -153,6 +154,18 @@ struct ServerForm: View {
             Text(server == nil ? "Add Server" : "Edit Server")
                 .font(.title2.bold())
             VStack(spacing: 24) {
+                if server == nil && !discovery.hosts.isEmpty {
+                    Menu("Nearby Servers") {
+                        ForEach(discovery.hosts) { host in
+                            Button("\(host.name) (\(host.address))") {
+                                address = host.address
+                                password = ""
+                                error = nil
+                            }
+                        }
+                    }
+                    .disabled(checking)
+                }
                 TextField("Address, e.g. desk.local or 100.64.0.2:8000", text: $address)
                     .textContentType(.URL)
                     .autocorrectionDisabled()
@@ -191,8 +204,11 @@ struct ServerForm: View {
                 address = server.url.absoluteString
                 name = server.name
                 password = server.password
+            } else {
+                discovery.start()
             }
         }
+        .onDisappear { discovery.stop() }
     }
 
     private func save() async {
