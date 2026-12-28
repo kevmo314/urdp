@@ -88,3 +88,7 @@ Limits:
 - The viewer's OS must not have a driver bound to the device. Desktop Linux needs udev read/write access and no kernel driver on the interface. Windows needs the WinUSB driver.
 - Isochronous transfers are forwarded, but Chrome doesn't support them on Windows.
 - WebUSB can't cancel a transfer. The host's cancelled reads are answered at once. Data that a cancelled read later receives goes to the next read on that endpoint.
+
+## AI Disclosure
+
+The code is essentially all written by AI, but I wouldn't say it's vibe coded. I make regular contributions to [Pion](https://github.com/pion) and have worked in the live video space for many years now, so I still have strong opinions about how the entire stack works.
