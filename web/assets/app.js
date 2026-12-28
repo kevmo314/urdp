@@ -50,7 +50,7 @@ function toast(msg) {
 async function connect() {
   link?.close();
   link = undefined;
-  const reason = transport && (unsupported(transport) || (smooth && 'The playback buffer needs WebRTC.'));
+  const reason = transport && unsupported(transport);
   if (reason) fallBack(reason);
   const conn = pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
   // A newer attempt may start while this one waits. It then owns link and
@@ -245,7 +245,7 @@ async function negotiate(pc, run) {
   check();
   if (run.failed) throw new Error(run.failed);
   try {
-    if (answer.link) run.view?.start(answer.link);
+    if (answer.link) run.view?.start(answer.link, smoothMs);
   } catch (e) {
     fallBack('Could not start the video output.');
     throw e;
@@ -944,8 +944,8 @@ smoothSel.value = smoothMs;
 smoothSel.onchange = () => {
   smoothMs = Number(smoothSel.value);
   try { localStorage.setItem('urdp.bufferMs', smoothMs); } catch { /* storage unavailable */ }
-  if (started && smooth !== smoothMs > 0) {
-    // Going to or from Live changes the zero playout-delay negotiation.
+  if (started && (link || smooth !== (smoothMs > 0))) {
+    // Restart the worker with a new buffer, or renegotiate Live mode.
     smooth = smoothMs > 0;
     reconnect();
     return;

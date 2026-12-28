@@ -282,3 +282,57 @@ export const CODECS = {
   AV1: 'av01.0.13M.08', 'AV1-10': 'av01.0.13M.10',
   H265: 'hev1.1.6.L153.B0', 'H265-10': 'hev1.2.4.L153.B0',
 };
+
+// Hold compressed pictures, not decoder surfaces. Preserve the host's
+// presentation intervals even when several frames arrive in one message.
+export class PlayoutBuffer {
+  constructor(delay, decode) {
+    this.delay = delay;
+    this.decode = decode;
+    this.reset();
+  }
+
+  reset() {
+    clearTimeout(this.timer);
+    this.frames = [];
+    this.bytes = 0;
+    this.last = undefined;
+  }
+
+  push(frame, now) {
+    if (!this.delay) return this.decode(frame);
+    // Capture milliseconds wrap at 2^32. Re-anchor after a discontinuity
+    // rather than waiting for a timestamp far in the future.
+    const target = now + this.delay;
+    if (this.last === undefined) this.due = target;
+    else {
+      this.due += Math.max(0, (frame.ts - this.last) | 0);
+      if (this.due < now || this.due > target + 100) this.due = target;
+    }
+    this.last = frame.ts;
+    this.frames.push({ frame, due: this.due });
+    this.bytes += frame.data.byteLength;
+    if (this.frames.length === 1 || this.full()) {
+      clearTimeout(this.timer);
+      this.drain();
+    }
+  }
+
+  full() {
+    return this.bytes > MAX_HELD || this.frames.length > 512;
+  }
+
+  drain() {
+    while (this.frames.length) {
+      const { frame, due } = this.frames[0];
+      const wait = due - performance.now();
+      if (wait > 0 && !this.full()) {
+        this.timer = setTimeout(() => this.drain(), Math.ceil(wait));
+        return;
+      }
+      this.frames.shift();
+      this.bytes -= frame.data.byteLength;
+      this.decode(frame);
+    }
+  }
+}
