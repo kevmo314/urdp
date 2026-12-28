@@ -27,6 +27,8 @@ Download a [prebuilt binary](https://github.com/kevmo314/urdp/releases) for your
 URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; allow that hostname
 ```
 
+When streaming a Linux window, clicks go to the position you point at, even if the app hides its cursor. For games that use relative mouse movement, choose **Stream → Input & devices → Capture mouse** in a supported browser. Press **Esc** to release the mouse.
+
 ## Playback benchmark
 
 urdp averaged **59.79 fps with zero freezes** across two 23-second [rd-bench](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd) runs from New York to Vietnam. Round-trip time averaged 239.7 ms.

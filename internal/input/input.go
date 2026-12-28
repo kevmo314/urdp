@@ -66,9 +66,6 @@ type Dispatcher struct {
 	Bounds   func() image.Rectangle
 	WindowID uint64
 
-	relative       bool
-	previous       image.Point
-	havePoint      bool
 	wheelX, wheelY float64
 	pressed        map[string]bool
 	buttons        map[int]bool
@@ -95,44 +92,21 @@ func (d *Dispatcher) point(x, y float64) (int, int) {
 
 type relativeMouse interface{ MouseRelative(dx, dy int) error }
 
-// SetRelativePointer handles hidden cursors on window streams whose host
-// supports native relative motion. Never reuse an old absolute position
-// across visibility changes or viewer resets.
-func (d *Dispatcher) SetRelativePointer(hidden bool) bool {
+// SupportsPointerLock reports whether this window can receive mouse deltas.
+// Cursor visibility is independent of the viewer's choice to lock its pointer.
+func (d *Dispatcher) SupportsPointerLock() bool {
 	_, supported := d.Inj.(relativeMouse)
-	on := supported && d.WindowID != 0 && hidden
-	if on != d.relative {
-		d.havePoint = false
-	}
-	d.relative = on
-	return on
+	return supported && d.WindowID != 0
 }
 
 func (d *Dispatcher) move(e Event) error {
-	if !d.relative {
-		if e.Relative {
-			return nil
-		}
+	if !e.Relative {
 		return d.Inj.MouseMove(d.point(e.X, e.Y))
 	}
-	var dx, dy int
-	if e.Relative {
-		d.havePoint = false
-		if math.IsNaN(e.DX+e.DY) || math.IsInf(e.DX+e.DY, 0) || math.Abs(e.DX) > 512 || math.Abs(e.DY) > 512 {
-			return nil
-		}
-		dx, dy = int(math.Round(e.DX)), int(math.Round(e.DY))
-	} else {
-		// Older viewers still send absolute coordinates. Suppress the first
-		// sample and large jumps when re-entering the video.
-		x, y := d.point(e.X, e.Y)
-		prev, valid := d.previous, d.havePoint
-		d.previous, d.havePoint = image.Pt(x, y), true
-		dx, dy = x-prev.X, y-prev.Y
-		if !valid || dx > 128 || dx < -128 || dy > 128 || dy < -128 {
-			return nil
-		}
+	if !d.SupportsPointerLock() || math.IsNaN(e.DX+e.DY) || math.Abs(e.DX) > 512 || math.Abs(e.DY) > 512 {
+		return nil
 	}
+	dx, dy := int(math.Round(e.DX)), int(math.Round(e.DY))
 	if dx == 0 && dy == 0 {
 		return nil
 	}
@@ -169,7 +143,7 @@ func (d *Dispatcher) Apply(e Event) error {
 		if down && d.WindowID != 0 {
 			_ = d.Inj.Focus(d.WindowID)
 		}
-		if !d.relative && !e.Relative {
+		if !e.Relative {
 			if err := d.Inj.MouseMove(d.point(e.X, e.Y)); err != nil {
 				return err
 			}
@@ -224,7 +198,6 @@ func (d *Dispatcher) Apply(e Event) error {
 // Release lifts every key and button still held, e.g. when the client
 // disconnects or loses focus, so nothing stays stuck down on the host.
 func (d *Dispatcher) Release() {
-	d.havePoint = false
 	for code, down := range d.pressed {
 		if down {
 			_ = d.Inj.Key(Keys[code], false)
