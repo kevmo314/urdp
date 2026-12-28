@@ -196,7 +196,7 @@ func newLinkPipeline(id string, c encoder.Codec, src capture.Source, opts encode
 
 // Hardware registration alone does not guarantee support at this size.
 // Confirm the profile before committing it to the answer.
-func (p *pipeline) confirmProfile() bool {
+func (p *pipeline) confirmTenBit() bool {
 	select {
 	case <-p.profileReady:
 		return true

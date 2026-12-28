@@ -601,7 +601,7 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			}
 			return nil, fmt.Errorf("open source %q: %w", id, err)
 		}
-		if (format.ten || format.full) && !p.confirmProfile() {
+		if (format.ten || format.full) && !p.confirmTenBit() {
 			s.release(p)
 			if format.full {
 				offered = slices.DeleteFunc(offered, func(name string) bool { return name == format.name() })
