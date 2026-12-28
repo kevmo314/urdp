@@ -2,6 +2,9 @@ package capture
 
 /*
 #cgo pkg-config: x11 xext xcomposite xdamage xfixes xrandr
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -231,7 +234,10 @@ static int grabber_wait(grabber *g, int64_t timeout_us) {
 		}
 		if (now >= until) break;
 		struct pollfd p = { ConnectionNumber(g->dpy), POLLIN, 0 };
-		int result = poll(&p, 1, (until - now + 999) / 1000);
+		// Preserve sub-millisecond deadlines while waiting for XDamage.
+		int64_t left = until - now;
+		struct timespec timeout = {left / 1000000, (left % 1000000) * 1000};
+		int result = ppoll(&p, 1, &timeout, NULL);
 		if (result < 0 && errno == EINTR) continue;
 		if (result <= 0) break;
 		if (!damaged && now_us() - now >= 1000) waited = 1;

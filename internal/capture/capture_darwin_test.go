@@ -30,6 +30,9 @@ func TestDarwinStitchMixedScales(t *testing.T) {
 		}
 	}
 	s := &darwinDesktop{sources: []Source{left, right}, bounds: image.Rect(-2, -1, 3, 1), first: true, frame: Frame{Width: 5, Height: 2, Stride: 20, Pix: make([]byte, 40)}}
+	if !s.SetFrameInterval(time.Second / 60) {
+		t.Fatal("desktop should use screen update notifications")
+	}
 	f, changed, err := s.Capture(0)
 	if err != nil || !changed {
 		t.Fatalf("initial capture: changed=%v err=%v", changed, err)
@@ -40,10 +43,17 @@ func TestDarwinStitchMixedScales(t *testing.T) {
 			t.Errorf("pixel %d = %d, want %d", i, f.Pix[i*4], v)
 		}
 	}
+	deadline := s.pace.next
+	if deadline.IsZero() {
+		t.Fatal("initial frame did not advance pacing")
+	}
 	start := time.Now()
 	_, changed, err = s.Capture(15 * time.Millisecond)
 	if err != nil || changed {
 		t.Fatalf("idle capture: changed=%v err=%v", changed, err)
+	}
+	if s.pace.next != deadline {
+		t.Fatal("idle capture consumed a frame slot")
 	}
 	if time.Since(start) < 14*time.Millisecond {
 		t.Fatal("idle capture did not wait")

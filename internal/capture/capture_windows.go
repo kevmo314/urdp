@@ -24,8 +24,7 @@ type windowsSource struct {
 	bounds image.Rectangle
 	frame  Frame
 
-	interval time.Duration
-	next     time.Time
+	pace framePacer
 }
 
 func captureError(op string, hr C.long) error {
@@ -68,25 +67,12 @@ func (s *windowsSource) resize() error {
 func (s *windowsSource) SetFrameInterval(interval time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.interval = interval
-	s.next = time.Time{}
-	return interval > 0
+	return s.pace.reset(interval)
 }
 
 func (s *windowsSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
-	if wait > 0 && !s.next.IsZero() {
-		lead := min(2*time.Millisecond, s.interval/8)
-		if early := time.Until(s.next) - lead; early > 0 {
-			// Bounds is also read by the input path. Don't hold its lock
-			// while waiting for the frame rate budget.
-			s.mu.Unlock()
-			start := time.Now()
-			time.Sleep(min(early, wait))
-			wait -= time.Since(start)
-			s.mu.Lock()
-		}
-	}
+	wait = s.pace.wait(&s.mu, wait)
 	defer s.mu.Unlock()
 	if s.native == nil {
 		return nil, false, fmt.Errorf("capture closed")
@@ -129,15 +115,8 @@ func (s *windowsSource) Capture(wait time.Duration) (*Frame, bool, error) {
 			s.frame.Time = time.Now().Add(-age)
 		}
 	}
-	if s.interval > 0 && hr == 0 {
-		stamp := s.frame.Time
-		if stamp.IsZero() || time.Since(stamp) > s.interval {
-			stamp = time.Now()
-		}
-		if s.next.IsZero() || stamp.Sub(s.next) >= s.interval {
-			s.next = stamp
-		}
-		s.next = s.next.Add(s.interval)
+	if hr == 0 {
+		s.pace.advance(s.frame.Time, time.Now())
 	}
 	return &s.frame, hr == 0, nil
 }

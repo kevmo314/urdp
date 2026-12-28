@@ -76,6 +76,9 @@ func TestWindowCapture(t *testing.T) {
 	if src.WindowID() != win.ID || src.Bounds().Min.X < 0 {
 		t.Errorf("window id %x bounds %v", src.WindowID(), src.Bounds())
 	}
+	if paced, ok := src.(interface{ SetFrameInterval(time.Duration) bool }); !ok || !paced.SetFrameInterval(time.Second/60) {
+		t.Fatal("expected XDamage pacing")
+	}
 	// Nothing draws to an idle xterm, so damage tracking should report no
 	// change and the wait should honor its timeout.
 	start := time.Now()
