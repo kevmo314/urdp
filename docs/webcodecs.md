@@ -6,11 +6,11 @@ The point is control over both ends. After a loss, a browser's WebRTC receiver w
 
 ## Requirements
 
-WebCodecs only exists in secure contexts: `localhost` or HTTPS. A page at `http://<LAN address>` can't use it. The viewer needs `VideoDecoder` and `MediaStreamTrackGenerator` (Chromium). The page says why and uses WebRTC if anything is missing, the host is too old, no picture arrives within 10 seconds, the video output can't be started, or the decoder keeps failing.
+WebCodecs only exists in secure contexts: `localhost` or HTTPS. A page at `http://<LAN address>` can't use it. The viewer needs `VideoDecoder` and a canvas transferable to a worker. The page says why and uses WebRTC if anything is missing, the host is too old, no picture arrives within 10 seconds, the video output can't be started, or the decoder keeps failing.
 
 ## Playback
 
-Live mode decodes each complete frame immediately. For bursty links, `?transport=dc&smooth=250` adds a 250 ms playback buffer. Change the playback hint during a session without reconnecting. Selecting Live drains queued references in order and removes the delay. The worker holds compressed frames and uses the host capture timestamps to space out decode requests. It releases frames early if the queue would exceed 512 frames or 64 MiB. Network feedback continues while video waits, and only decoded frames count as usable references.
+The worker decodes complete frames as soon as their references are available and reports them immediately. Live draws each decoded frame directly to the canvas. With `?transport=dc&smooth=250`, each display refresh draws the newest frame due on the host capture timeline, delayed by 250 ms. The queue holds at most 240 decoded frames and shortens the delay under memory pressure (a 256 MiB estimate at four bytes per pixel). Changing the hint takes effect without reconnecting. Switching to Live shows the newest queued picture and releases the rest.
 
 ## Packets
 

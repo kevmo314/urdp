@@ -1,4 +1,4 @@
-// Page side of ?transport=dc: video over our own framing, decoded with WebCodecs in a worker and shown in the usual <video>.
+// Page side of ?transport=dc: video over our own framing, decoded with WebCodecs in a worker and drawn directly to a canvas.
 
 import { CODECS } from './framelink.js';
 
@@ -6,7 +6,7 @@ import { CODECS } from './framelink.js';
 export function unsupported(transport, scope = globalThis) {
   if (transport !== 'dc') return `Unknown transport "${transport}".`;
   if (!scope.isSecureContext) return 'WebCodecs needs HTTPS or localhost.';
-  if (!scope.VideoDecoder || !scope.MediaStreamTrackGenerator) return 'This browser lacks WebCodecs video output.';
+  if (!scope.VideoDecoder || !scope.HTMLCanvasElement?.prototype.transferControlToOffscreen) return 'This browser lacks WebCodecs video output.';
   return '';
 }
 
@@ -23,12 +23,16 @@ export class FrameLinkView {
   // retry is false if WebRTC should be used instead.
   constructor(pc, transport, onclose) {
     this.transport = transport;
-    this.generator = new MediaStreamTrackGenerator({ kind: 'video' });
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.canvas.height = 0;
     this.worker = new Worker('/assets/framelink-worker.js', { type: 'module' });
-    let opened = false; // a picture was decoded
     this.worker.onmessage = ({ data }) => {
-      if (data.open) opened = true;
-      if (data.closed) onclose(data.closed, opened && !data.broken);
+      if (data.width) {
+        this.width = data.width;
+        this.height = data.height;
+        this.onresize();
+      }
+      if (data.closed) onclose(data.closed, !!this.width && !data.broken);
       if (data.stats) this.resolve?.(data.stats);
     };
     this.worker.onerror = () => onclose('The video worker failed.', false);
@@ -45,13 +49,11 @@ export class FrameLinkView {
     }
   }
 
-  get stream() { return new MediaStream([this.generator]); }
-
   // Starts decoding, with the host's answer.
   start({ codec }, delay = 0) {
     this.codec = codec;
-    const { writable } = this.generator;
-    this.worker.postMessage({ codec, writable, delay }, [writable]);
+    const canvas = this.canvas.transferControlToOffscreen();
+    this.worker.postMessage({ codec, canvas, delay }, [canvas]);
   }
 
   setDelay(delay) { this.worker.postMessage({ delay }); }
@@ -65,16 +67,16 @@ export class FrameLinkView {
     if (!s) return;
     return {
       type: 'inbound-rtp', kind: 'video', timestamp: s.now, codec: `${this.codec}/${this.transport}`,
-      framesDecoded: s.decoded, framesReceived: s.frames, framesDropped: s.dropped ?? 0, keyFramesDecoded: s.keyframes,
+      framesDecoded: s.decoded, framesRendered: s.rendered, framesReceived: s.frames, framesDropped: s.dropped ?? 0, keyFramesDecoded: s.keyframes,
       frameWidth: s.width, frameHeight: s.height, bytesReceived: s.bytes, packetsLost: s.lost,
       nackCount: s.requests, pliCount: s.errors, fecPacketsReceived: s.recovered, retransmittedPacketsReceived: 0,
-      jitterBufferDelay: s.waitMs / 1000, jitterBufferEmittedCount: s.frames, totalDecodeTime: s.decodeMs / 1000,
+      jitterBufferDelay: s.waitMs / 1000, jitterBufferEmittedCount: s.rendered, totalDecodeTime: s.decodeMs / 1000,
       totalProcessingDelay: (s.waitMs + s.decodeMs) / 1000, skippedFrames: s.skipped, keyBytes: s.keyBytes,
     };
   }
 
   close() {
     this.worker.terminate();
-    this.generator.stop();
+    this.canvas.remove();
   }
 }

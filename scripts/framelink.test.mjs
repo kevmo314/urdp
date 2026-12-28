@@ -7,10 +7,10 @@ import { unsupported, decodableCodecs } from '../web/assets/framelink-view.js';
 // needs no sender.
 
 test('explains why a page cannot leave WebRTC', () => {
-  const full = { isSecureContext: true, VideoDecoder: class {}, MediaStreamTrackGenerator: class {} };
+  const full = { isSecureContext: true, VideoDecoder: class {}, HTMLCanvasElement: class { transferControlToOffscreen() {} } };
   assert.equal(unsupported('dc', full), '');
   assert.match(unsupported('dc', { ...full, isSecureContext: false }), /HTTPS or localhost/);
-  assert.match(unsupported('dc', { ...full, MediaStreamTrackGenerator: undefined }), /WebCodecs/);
+  assert.match(unsupported('dc', { ...full, HTMLCanvasElement: undefined }), /WebCodecs/);
   assert.match(unsupported('tcp', full), /Unknown/);
 });
 
@@ -171,68 +171,57 @@ test('probes 10-bit decoders independently of 8-bit support', async () => {
   }
 });
 
-test('live playout never waits', () => {
-  const sent = [];
-  new PlayoutBuffer(0, f => sent.push(f.id)).push({ id: 1 }, 0);
-  assert.deepEqual(sent, [1]);
-});
+function playback(t, delay) {
+  let refresh;
+  globalThis.requestAnimationFrame = cb => { assert.equal(refresh, undefined); refresh = cb; return 0; };
+  globalThis.cancelAnimationFrame = () => { refresh = undefined; };
+  t.after(() => { delete globalThis.requestAnimationFrame; delete globalThis.cancelAnimationFrame; });
+  const shown = [], closed = [], stats = { dropped: 0 };
+  const q = new PlayoutBuffer(delay, image => shown.push(image.id), stats);
+  return {
+    q, shown, closed, stats,
+    push(id, ts, now, width = 1280) {
+      q.push({ id, timestamp: ts * 1000, displayWidth: width, displayHeight: width, close: () => closed.push(id) }, now);
+    },
+    tick(time) { const cb = refresh; refresh = undefined; cb?.(time); },
+  };
+}
 
-test('buffered playout follows capture time across bursts, wrap and reset', t => {
-  let now = 0;
-  t.mock.method(performance, 'now', () => now);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const advance = ms => { now += ms; t.mock.timers.tick(ms); };
-  const sent = [];
-  const q = new PlayoutBuffer(100, f => sent.push(f.id));
-  const push = (id, ts) => q.push({ id, ts, data: new Uint8Array(1) }, now);
-  push(1, 0xfffffff0);
-  advance(60);
-  push(2, 0);
-  push(3, 21);
-  advance(40);
-  assert.deepEqual(sent, [1]);
-  advance(16);
-  assert.deepEqual(sent, [1, 2]);
-  advance(21);
-  assert.deepEqual(sent, [1, 2, 3]);
-  push(4, 500000);
-  q.reset();
-  push(5, 0);
-  advance(99);
-  assert.equal(sent.length, 3);
-  advance(1);
-  assert.deepEqual(sent, [1, 2, 3, 5]);
-});
-
-test('playout releases the oldest reference first under memory pressure', t => {
-  t.mock.method(performance, 'now', () => 0);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const sent = [];
-  const q = new PlayoutBuffer(250, f => sent.push(f.id));
-  for (const id of [1, 2, 3]) q.push({ id, ts: id, data: { byteLength: 32 << 20 } }, 0);
-  assert.deepEqual(sent, [1]);
-  q.reset();
-});
-
-test('live jitter hint absorbs a 55 ms burst and can be removed without losing references', t => {
-  let now = 0;
-  t.mock.method(performance, 'now', () => now);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const advance = ms => { now += ms; t.mock.timers.tick(ms); };
-  const sent = [];
-  const q = new PlayoutBuffer(0, f => sent.push(f.ts));
-  const push = ts => q.push({ ts, data: new Uint8Array(1) }, now);
-  push(0);
+test('live draws immediately, a 55 ms burst plays on capture time across wrap', t => {
+  const { q, push, tick, shown } = playback(t, 0);
+  push(1, 0, 0);
+  assert.deepEqual(shown, [1]);
   q.setDelay(80);
-  push(16);
-  advance(55);
-  for (const ts of [32, 48, 64]) push(ts);
-  advance(25);
-  assert.deepEqual(sent, [0, 16]);
-  advance(16);
-  assert.deepEqual(sent, [0, 16, 32]);
+  push(2, 0xfffffff0, 10);
+  push(3, 0, 65);
+  push(4, 17, 65);
+  tick(89);
+  assert.deepEqual(shown, [1]);
+  for (const time of [90, 106, 123]) tick(time);
+  assert.deepEqual(shown, [1, 2, 3, 4]);
+});
+
+test('a missed refresh and switching to Live each draw only the newest eligible frame', t => {
+  const { q, push, tick, shown, closed, stats } = playback(t, 250);
+  for (let i = 0; i < 5; i++) push(i, i * 16, 0);
+  q.setDelay(100);
+  tick(132);
+  assert.deepEqual(shown, [2]);
   q.setDelay(0);
-  push(80);
-  advance(100);
-  assert.deepEqual(sent, [0, 16, 32, 48, 64, 80]);
+  push(5, 80, 133);
+  tick(500);
+  assert.deepEqual(shown, [2, 4, 5]);
+  assert.deepEqual(closed, [0, 1, 3]);
+  assert.equal(stats.dropped, 3);
+});
+
+test('memory pressure shortens playout and reset releases remaining pictures', t => {
+  const { q, push, tick, shown, closed } = playback(t, 250);
+  for (let i = 0; i < 3; i++) push(i, i * 16, i * 16, 5000);
+  tick(33);
+  assert.deepEqual(shown, [1]);
+  q.reset();
+  tick(500);
+  assert.deepEqual(closed, [0, 2]);
+  assert.equal(q.bytes, 0);
 });
