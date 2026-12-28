@@ -239,3 +239,62 @@ func TestAMFBitrate(t *testing.T) {
 		}
 	}
 }
+
+// Set URDP_TEST_ENCODER=amf to exercise all three AMF codecs on D3D11.
+// URDP_TEST_DUMP saves the full and base-only streams for decoder checks.
+func TestAMFTemporal(t *testing.T) {
+	if os.Getenv("URDP_TEST_ENCODER") != "amf" {
+		t.Skip("requires an AMD GPU with temporal layers")
+	}
+	const w, h = 1280, 720
+	tex, err := d3dtest.New(w, h, moving(w, h, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tex.Close()
+	for _, cfg := range libavEncoders {
+		if cfg.name != "h264_amf" && cfg.name != "hevc_amf" && cfg.name != "av1_amf" {
+			continue
+		}
+		t.Run(cfg.name, func(t *testing.T) {
+			o := Options{TemporalLayers: true, FPS: 60, BitrateKbps: 6000, KeyintSeconds: 30, GPUDevice: capture.D3D11Device(tex.Device)}
+			enc, err := newLibav(cfg.name, cfg.codec, cfg.opts, w, h, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer enc.Close()
+			e := enc.(*libavEncoder)
+			if !e.AcceptsGPUFrames() {
+				t.Fatal("fell back to CPU")
+			}
+			var full, base []byte
+			f := &capture.Frame{Width: w, Height: h, GPU: capture.D3D11Texture{Device: tex.Device, Texture: tex.Texture}}
+			for i := 0; i < 48; i++ {
+				tex.Update(w, moving(w, h, i))
+				if i == 16 {
+					if err := e.SetBitrate(4000); err != nil {
+						t.Fatal(err)
+					}
+				}
+				data, key, err := enc.Encode(f, int64(i*17), i%24 == 0)
+				if err != nil || len(data) == 0 {
+					t.Fatalf("frame %d: %v (%d bytes)", i, err, len(data))
+				}
+				if key != (i%24 == 0) || e.Disposable() != (i%2 == 1) {
+					t.Fatalf("frame %d: key=%v disposable=%v", i, key, e.Disposable())
+				}
+				full = append(full, data...)
+				if !e.Disposable() {
+					base = append(base, data...)
+				}
+			}
+			if dump := os.Getenv("URDP_TEST_DUMP"); dump != "" {
+				for suffix, b := range map[string][]byte{"full": full, "base": base} {
+					if err := os.WriteFile(dump+"."+cfg.name+"."+suffix, b, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}

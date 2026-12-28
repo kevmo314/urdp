@@ -177,7 +177,7 @@ func TestLinkStalledReader(t *testing.T) {
 	peak := 0
 	for range 5 {
 		l.plan(false, true)
-		if err := l.send(make([]byte, 4<<20), true, time.Now()); err != nil {
+		if err := l.send(make([]byte, 4<<20), true, false, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		peak = max(peak, l.conn.Backlog())

@@ -441,6 +441,7 @@ func (p *pipeline) run() {
 		}
 		if enc == nil {
 			opts := p.opts
+			opts.TemporalLayers = p.link != nil
 			srgb = f.SRGB
 			opts.SRGB = srgb
 			opts.BitrateKbps = kbps // keep the congestion-controlled cap
@@ -623,7 +624,8 @@ func (p *pipeline) encodeLink(enc encoder.Encoder, f *capture.Frame, pts int64, 
 		return err
 	}
 	started := time.Now()
-	if err := p.link.send(data, isKey, stamp); errors.Is(err, errLinkClosed) {
+	layered, native := enc.(interface{ Disposable() bool })
+	if err := p.link.send(data, isKey, native && layered.Disposable(), stamp); errors.Is(err, errLinkClosed) {
 		return nil // the viewer left; its session cleans up
 	} else if err != nil {
 		return err

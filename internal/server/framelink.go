@@ -288,7 +288,9 @@ func (l *frameLink) plan(canRefer, key bool) (encoder.References, bool) {
 	defer func() { l.wantKey = key }()
 	if !key {
 		if !canRefer {
-			l.pending, l.bases = encoder.References{Use: 1, Update: 1}, []uint32{l.next - 1}
+			// Native temporal encoders decide the layer during Encode.
+			// Only base pictures advance the reference chain.
+			l.pending, l.bases = encoder.References{Use: 1, Update: 1}, []uint32{l.refs.slots[0]}
 			return l.pending, false
 		}
 		var ok bool
@@ -309,7 +311,7 @@ func (l *frameLink) plan(canRefer, key bool) (encoder.References, bool) {
 
 // send packetizes and sends the frame last planned for, waiting while the
 // transport is backed up. If the path is gone it closes the link.
-func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
+func (l *frameLink) send(data []byte, isKey, disposable bool, at time.Time) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed || !l.connected {
@@ -347,6 +349,9 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 		l.stats.Keyframes++
 		l.stats.KeyframeBytes += len(data)
 	} else {
+		if disposable {
+			l.pending.Update = 0
+		}
 		l.refs.sent(id, l.pending)
 		if l.planned {
 			l.stats.Recoveries++
@@ -363,7 +368,7 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 	l.needKey, l.mustKey = l.needKey && !isKey, false
 	l.stats.Frames++
 	l.stats.Parity += parity
-	l.frames[id] = &sentFrame{disposable: !isKey && l.canRefer && l.pending.Update == 0, sent: l.now(), shards: shards, resent: make([]time.Time, len(shards)), arrived: make([]bool, len(shards))}
+	l.frames[id] = &sentFrame{disposable: !isKey && l.pending.Update == 0, sent: l.now(), shards: shards, resent: make([]time.Time, len(shards)), arrived: make([]bool, len(shards))}
 	delete(l.frames, id-frameHistory)
 	if l.received == id-1 {
 		l.waiting = l.now() // packets still unreported no longer matter

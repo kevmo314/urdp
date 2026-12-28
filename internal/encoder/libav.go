@@ -219,6 +219,8 @@ type libavEncoder struct {
 	nv12  NV12
 	w, h  int
 	buf   []byte
+	// Only trust disposable packet flags from an explicitly layered session.
+	layered, disposable bool
 	// verified is set once enough frames have come out synchronously.
 	verified int
 	// GPU encoders submit hw. On Windows bgra stages CPU frames for upload.
@@ -273,12 +275,18 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 	if len(copts) > 0 {
 		popts = (**C.char)(unsafe.Pointer(unsafe.SliceData(copts)))
 	}
-	open := func(gpu bool) (*C.AVCodecContext, error) {
+	tryOpen := func(gpu, layered bool) (*C.AVCodecContext, error) {
 		ctx := C.alloc_encoder(cstr(name), C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps),
 			C.int(o.FPS*o.KeyintSeconds), format, popts, C.int(len(copts)), &cerr)
 		runtime.KeepAlive(copts)
 		if ctx == nil {
 			return nil, averr("open "+name, cerr)
+		}
+		if layered {
+			if r := C.av_opt_set_int(ctx.priv_data, cstr("temporal_layers"), 2, 0); r < 0 {
+				C.avcodec_free_context(&ctx)
+				return nil, averr("set temporal layers", r)
+			}
 		}
 		if o.HDR10 {
 			ctx.color_primaries = C.AVCOL_PRI_BT2020
@@ -309,6 +317,17 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 		return ctx, nil
 	}
 	e := &libavEncoder{name: name, codec: codec, w: w, h: h, blocking: strings.HasSuffix(name, "_amf")}
+	open := func(gpu bool) (*C.AVCodecContext, error) {
+		if o.TemporalLayers && strings.HasSuffix(name, "_amf") {
+			ctx, err := tryOpen(gpu, true)
+			if err == nil {
+				e.layered = true
+				return ctx, nil
+			}
+			log.Printf("encoder: %s temporal layers unavailable, retrying single layer: %v", name, err)
+		}
+		return tryOpen(gpu, false)
+	}
 	// Take frames straight from the capture's GPU device when offered;
 	// anything that fails there falls back to CPU (NV12) frames.
 	if o.GPUDevice != nil {
@@ -345,6 +364,9 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 // AcceptsGPUFrames reports whether Encode takes capture frames that are
 // only in GPU memory.
 func (e *libavEncoder) AcceptsGPUFrames() bool { return e.gpu }
+
+// Disposable reports whether the last encoded packet updates no references.
+func (e *libavEncoder) Disposable() bool { return e.disposable }
 
 func (e *libavEncoder) Codec() Codec     { return e.codec }
 func (e *libavEncoder) Size() (int, int) { return e.w, e.h }
@@ -430,6 +452,7 @@ func (e *libavEncoder) receive() ([]byte, bool, error) {
 	}
 	e.buf = append(e.buf[:0], unsafe.Slice((*byte)(unsafe.Pointer(e.pkt.data)), int(e.pkt.size))...)
 	key := C.pkt_is_key(e.pkt) != 0
+	e.disposable = e.layered && !key && e.pkt.flags&C.AV_PKT_FLAG_DISPOSABLE != 0
 	C.av_packet_unref(e.pkt)
 	if key && e.ctx.color_trc == C.AVCOL_TRC_SMPTE2084 {
 		e.buf = withHDR10Metadata(e.buf)
