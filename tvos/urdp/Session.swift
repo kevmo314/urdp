@@ -49,10 +49,13 @@ final class Session: NSObject {
     enum Suspension { case inactive, disconnected }
     private var suspensions = Set<Suspension>()
     private(set) var statsChannel: LKRTCDataChannel?
-    private var senders = (0..<4).map { PadSender(index: $0) }
+    private var senders: [PadSender]
+    /// Per pad, what the session after this one must not press again.
+    var heldButtons: [Set<Int>] { senders.map(\.held) }
     private var gathered: CheckedContinuation<Void, Never>?
 
-    init(api: API, source: Source, options: StreamOptions) {
+    init(api: API, source: Source, options: StreamOptions, lostButtons: [Set<Int>]? = nil) {
+        senders = (0..<4).map { PadSender(index: $0, lost: lostButtons?[$0] ?? []) }
         self.options = options
         self.api = api
         self.source = source
@@ -276,6 +279,7 @@ final class Session: NSObject {
     var padTiming = PadTiming()
 
     func gamepad(_ index: Int, _ state: PadSender.State?, at now: Double, event: Double? = nil) {
+        senders[index].observe(state)
         guard let pads, let buttons, pads.readyState == .open, buttons.readyState == .open else { return }
         let congested = pads.bufferedAmount >= 256
         let changed = senders[index].previous != state

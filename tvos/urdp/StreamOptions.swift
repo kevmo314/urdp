@@ -56,16 +56,35 @@ struct PadSender {
 
     private(set) var previous: State?
     private var sequence = 0, edge = 0
-    private var sentAt = 0.0, changedAt = 0.0
+    private var sentAt = 0.0, changedAt = 0.0, transitionAt = -1.0
+    /// Buttons held when the previous connection was lost. The player has to
+    /// release them first, or the host would see one press as two.
+    private(set) var lost = Set<Int>()
+
+    /// Buttons that a new connection must not press again. Triggers resume,
+    /// like the sticks.
+    var held: Set<Int> {
+        let down = (previous?.keys ?? []).enumerated().filter { $1 == 2 && $0 != 6 && $0 != 7 }.map(\.offset)
+        return lost.union(down)
+    }
+
+    /// Call this with every state, even while nothing can be sent.
+    mutating func observe(_ state: State?) {
+        lost = lost.filter { i in state.map { i < $0.buttons.count && $0.buttons[i] > 0.5 } ?? false }
+    }
 
     mutating func update(_ state: State?, now: Double, congested: Bool, probe: Int? = nil,
                          send: (Data, Bool) -> Bool) {
+        var state = state
+        for i in lost where i < state?.buttons.count ?? 0 { state?.buttons[i] = 0 }
         let transition = state?.keys != previous?.keys
         let changed = state != previous
         if !transition {
             guard let state, !congested else { return }
             let active = state.buttons.contains { $0 != 0 } || state.axes.contains { $0 != 0 }
-            let interval = active || now - changedAt < 0.15 ? 0.05 : 0.25
+            // Repeat a transition on every tick at first. The next one can't
+            // be applied before it, and SCTP takes long to repeat a lost one.
+            let interval = now - transitionAt < 0.1 ? 0.01 : active || now - changedAt < 0.15 ? 0.05 : 0.25
             guard changed || now - sentAt >= interval else { return }
         }
         let next = edge + (transition ? 1 : 0)
@@ -83,10 +102,14 @@ struct PadSender {
         edge = next
         sentAt = now
         if changed { changedAt = now }
+        if transition { transitionAt = now }
     }
 
     let index: Int
-    init(index: Int) { self.index = index }
+    init(index: Int, lost: Set<Int> = []) {
+        self.index = index
+        self.lost = lost
+    }
 }
 
 /// Main-queue counters. Measure callback to host update and back on one clock.

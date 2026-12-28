@@ -200,12 +200,12 @@ final class StreamViewController: GCEventViewController {
         }
     }
 
-    private func connect() {
+    private func connect(lostButtons: [Set<Int>]? = nil) {
         guard !closed else { return }
         lastStats = nil
         codecChecked = false
         pendingClipboard = nil
-        let s = Session(api: api, source: source, options: options)
+        let s = Session(api: api, source: source, options: options, lostButtons: lostButtons)
         s.delegate = self
         session = s
         if suspended { s.suspendInput(.inactive) }
@@ -222,7 +222,7 @@ final class StreamViewController: GCEventViewController {
                 s.close()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                     guard let self, s === self.session, !self.closed else { return }
-                    self.connect()
+                    self.connect(lostButtons: s.heldButtons)
                 }
             }
         }
@@ -231,12 +231,13 @@ final class StreamViewController: GCEventViewController {
     private func reconnect() {
         guard !closed, !reconnecting else { return }
         reconnecting = true
+        let held = session?.heldButtons // before letting go of them
         releaseAll()
         toast("Connecting to " + source.title + "…")
         session?.close()
         videoTrack?.remove(videoView)
         videoTrack = nil
-        connect()
+        connect(lostButtons: held)
         reconnecting = false
     }
 
