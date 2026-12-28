@@ -1,15 +1,34 @@
-# urdp
+<h1 align="center">
+  <img src="tvos/urdp/Assets.xcassets/App%20Icon%20%26%20Top%20Shelf%20Image.brandassets/Top%20Shelf%20Image%20Wide.imageset/shelf.png" width="580" alt="urdp — remote desktop">
+</h1>
 
-A minimal, low-latency remote desktop that runs in the browser. It's a single Go binary for Linux, Windows or macOS that serves a web page and streams the desktop, one monitor, or a single window over WebRTC, with system audio. Your mouse, keyboard and gamepads are sent back the same way. Your microphone, webcam and (experimentally) USB devices can show up on the host too.
+<p align="center">
+  <strong>Stream a desktop, monitor or window to your browser or Apple TV.</strong>
+</p>
 
-Prebuilt binaries are on the [releases page](https://github.com/kevmo314/urdp/releases): `nightly` tracks `main`.
+<p align="center">
+  <a href="https://github.com/kevmo314/urdp/releases">Download</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#playback-benchmark">Benchmark</a> ·
+  <a href="tvos/README.md">Apple TV</a> ·
+  <a href="#building">Build</a> ·
+  <a href="#security">Security</a>
+</p>
 
-```
+A single Go binary runs on Windows, Linux or macOS. It serves the web viewer and streams video and system audio over WebRTC. Send mouse, keyboard and gamepad input back to the host, or share your microphone and webcam. USB passthrough is experimental.
+
+## Quick start
+
+Download a [prebuilt binary](https://github.com/kevmo314/urdp/releases) for your host. The `nightly` release tracks `main`.
+
+```sh
 ./urdp                 # serves http://<host>:8000
 ./urdp -addr :9000 -fps 60 -bitrate 20000
 ./urdp -list           # print capturable windows
 URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; allow that hostname
 ```
+
+## Using the viewer
 
 - `http://host:8000/` lists every source as a `tree`-style listing: the desktop and its monitors, then windows grouped by application, with their icons. Selecting an app window opens a separate viewer with minimal browser controls. The popup closes when the host window closes. Allow pop-ups for the host if needed. Desktop and monitor streams open in place.
 - **Fit** shows the complete picture. **1:1** maps each video pixel to a physical display pixel. **Zoom** lets you scale the picture locally and scroll. At 100%, each video pixel occupies one browser CSS pixel, including on Retina displays.
@@ -106,6 +125,23 @@ The 10-bit path converts RGB directly to limited-range BT.709 4:2:0 without dith
 - **Opus.** 10ms frames in `RESTRICTED_LOWDELAY` mode.
 - **Input channels.** The web viewer requests high WebRTC priority for gamepads and keyboard input. Gamepad button transitions and unplug events travel on both a reliable ordered channel and the fast unordered channel. Sequence numbers prevent stale updates from overriding newer input. Stick positions are coalesced during congestion and held state refreshes every 50 ms. Mouse moves use an unordered, no-retransmit data channel: a lost position is simply replaced by the next one. Mouse buttons (with their own coordinates), keys, wheel, text, clipboard and resize requests form one ordered stream on another unordered, no-retransmit channel. Unacknowledged events are sent again after 8–25 ms, depending on the round-trip time, so a lost packet costs milliseconds rather than an SCTP retransmission timeout. Bulk typing has at most about 9 KB outstanding, and all but its oldest packet repeat only once an acknowledgement is late. The host applies each event once, in order, and never skips one. After an interruption or ICE restart, the host has released everything held, so both sides drop what hasn't been applied and start afresh. Keys still down then have to be pressed again. If it makes no progress for 10 seconds, or either channel closes, the host drops what it hasn't applied and releases everything held, and the viewer reconnects. Only replies and pasted text use the reliable channel. An older viewer or host uses it for all input. Keys are sent as physical key codes (`KeyboardEvent.code`).
 - **Local cursor.** The cursor is not captured. The browser's own pointer is the cursor, so it never lags. Host shape changes travel over the reliable input channel as CSS names or PNG images with hotspots; each viewer caches shapes by ID. PNGs retain host-pixel sizing, capped at 128 pixels. Windows reports cursor visibility; macOS visibility is best effort. X11 recognizes transparent cursor shapes as hidden, but XFixes does not expose visibility changes made with `XFixesHideCursor`.
+
+### Playback benchmark
+
+When the network paused delivery for 55 ms twice a second, the 60 Hz recorder saw **58.96 fps with a 250 ms buffer** and **54.22 fps in Live mode**. Chrome held frames for about 221 ms on average, up from 5 ms in Live mode. Keep Live for responsive input, or try `?smooth=250` for smoother motion on a jittery connection.
+
+![WebRTC at 1440p with Live, 250 ms and 500 ms playback. Mild jitter measured 54.00, 59.13 and 59.13 fps. Repeated stalls measured 54.22, 58.96 and 54.04 fps.](docs/playback.svg)
+
+The bars count distinct frames in a 60 Hz recording. A second probe read the same on-screen frame IDs every millisecond. With repeated stalls and a 500 ms buffer, that probe saw 59.57 fps while the recording showed 54.04 fps. Two independent 60 Hz clocks can miss updates when a frame appears just after one sample and disappears just before the next. The larger buffer also raised the average wait to 472 ms.
+
+<details>
+<summary>Test setup and limitations</summary>
+
+We ran the four-stage [rd-bench workload](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd) on [urdp 7f8ee81](https://github.com/kevmo314/urdp/commit/7f8ee8142114fa8aa9d913237a1cbe6f18842467) with one 23-second recording per setting. A Windows host captured Chrome with Windows Graphics Capture and encoded H.264 using AMD AMF at a 20 Mbps cap. Chrome on Linux displayed the 2560 × 1440 workload in Xvfb. The recorder downsampled to 1280 × 720 before analysis. All 1,380 barcodes decoded in each run.
+
+A local relay simulated a long-distance link. Each way, the delay in milliseconds was `115 + 3 sin(14t) + 9 max(0, sin(4t))^10`, where `t` is elapsed time in seconds. The stall test also held downstream packets for the first 55 ms of every 500 ms. We injected no packet loss. These measurements cover browser playback on this setup. Hardware, network conditions and recorder timing can change the results.
+
+</details>
 
 ### Measuring latency
 
