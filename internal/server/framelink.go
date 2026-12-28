@@ -165,9 +165,9 @@ func (l *frameLink) notify() {
 	}
 }
 
-func (l *frameLink) waitReady(stop <-chan struct{}) bool {
+func (l *frameLink) waitReady(stop <-chan struct{}, encoderBps int) bool {
 	for {
-		ready, until := l.admission()
+		ready, until := l.admission(encoderBps)
 		if ready {
 			return true
 		}
@@ -222,17 +222,18 @@ func (l *frameLink) close() {
 }
 
 // A zero deadline means only a transport event can unblock capture.
-func (l *frameLink) admission() (bool, time.Time) {
+func (l *frameLink) admission(encoderBps int) (bool, time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.connected || l.closed || l.sending {
 		return false, time.Time{}
 	}
 	now, since := l.now(), l.lastFB
-	// Let what's queued drain first: a round trip's worth at the current
-	// rate, plus some for bursts and delayed acknowledgements.
-	budget := float64(l.bwe.GetTargetBitrate())/8*(l.rtt+150*time.Millisecond).Seconds() + 64<<10
-	if float64(l.conn.Backlog()) > min(budget, maxBacklog) {
+	// Backlog includes a round trip of unacknowledged data. Use the rate
+	// applied to the encoder: after a quiet scene the raw estimate can be
+	// too low to admit enough frames to measure the path again.
+	budget := float64(encoderBps)/8*(l.rtt+maxQueueDelay).Seconds() + 64<<10
+	if float64(l.conn.Backlog()) >= min(budget, maxBacklog) {
 		return false, time.Time{}
 	}
 	complete := l.received == l.next-1

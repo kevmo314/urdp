@@ -841,7 +841,30 @@ func TestLinkRejectedFrame(t *testing.T) {
 	}
 }
 
-func (l *frameLink) ready() bool { ok, _ := l.admission(); return ok }
+// Simulations without an encoder follow the estimate directly.
+func (l *frameLink) ready() bool {
+	ok, _ := l.admission(l.bwe.GetTargetBitrate())
+	return ok
+}
+
+func TestLinkBacklogFollowsEncoderRate(t *testing.T) {
+	l, _ := newFrameLink(20_000_000)
+	defer l.close()
+	var backlog atomic.Int64
+	l.attach(simConn{backlog: &backlog})
+	l.rtt = 235 * time.Millisecond
+	backlog.Store(600_000) // about one RTT of video at 20 Mbps
+	if ready, _ := l.admission(20_000_000); !ready {
+		t.Fatal("healthy in-flight video blocked capture")
+	}
+	if ready, _ := l.admission(2_000_000); ready {
+		t.Fatal("backlog limit did not shrink with the encoder rate")
+	}
+	backlog.Store(maxBacklog)
+	if ready, _ := l.admission(40_000_000); ready {
+		t.Fatal("full transport queue admitted another frame")
+	}
+}
 
 func TestLinkDrainWakesCapture(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -851,7 +874,7 @@ func TestLinkDrainWakesCapture(t *testing.T) {
 		backlog.Store(maxBacklog)
 		l.attach(simConn{backlog: &backlog})
 		ready := make(chan bool, 1)
-		go func() { ready <- l.waitReady(nil) }()
+		go func() { ready <- l.waitReady(nil, 5_000_000) }()
 		synctest.Wait()
 		if len(ready) != 0 {
 			t.Fatal("capture admitted while backed up")
