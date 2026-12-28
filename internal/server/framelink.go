@@ -93,12 +93,13 @@ type linkStats struct {
 }
 
 type sentFrame struct {
-	sent      time.Time
-	shards    [][]byte // complete datagrams; the sequence number is rewritten per send
-	resent    []time.Time
-	arrived   []bool
-	deadline  time.Time // when a reported loss should have been repaired
-	abandoned bool
+	sent       time.Time
+	shards     [][]byte // complete datagrams; the sequence number is rewritten per send
+	resent     []time.Time
+	arrived    []bool
+	deadline   time.Time // when a reported loss should have been repaired
+	abandoned  bool
+	disposable bool
 }
 
 type sentPacket struct {
@@ -293,6 +294,12 @@ func (l *frameLink) plan(canRefer, key bool) (encoder.References, bool) {
 		var ok bool
 		l.pending, l.bases, ok = l.refs.plan(l.planned)
 		key = !ok
+		// Two temporal layers. After each base picture, send one
+		// enhancement picture that leaves every reference slot intact.
+		// Recovery always starts a new base.
+		if ok && !l.planned && l.refs.slots[0] == l.next-1 {
+			l.pending.Update = 0
+		}
 	}
 	if key {
 		l.pending, l.bases = encoder.References{}, nil
@@ -327,6 +334,12 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 		l.mustKey = true
 		return err
 	}
+	// Once a newer picture exists the preceding enhancement is optional.
+	// Until then repair it normally: it may be the final desktop update.
+	if prev := l.frames[id-1]; prev != nil && prev.disposable {
+		prev.abandoned = true
+		prev.deadline = time.Time{}
+	}
 	l.next++
 	if isKey {
 		l.refs.key(id)
@@ -350,7 +363,7 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 	l.needKey, l.mustKey = l.needKey && !isKey, false
 	l.stats.Frames++
 	l.stats.Parity += parity
-	l.frames[id] = &sentFrame{sent: l.now(), shards: shards, resent: make([]time.Time, len(shards)), arrived: make([]bool, len(shards))}
+	l.frames[id] = &sentFrame{disposable: !isKey && l.canRefer && l.pending.Update == 0, sent: l.now(), shards: shards, resent: make([]time.Time, len(shards)), arrived: make([]bool, len(shards))}
 	delete(l.frames, id-frameHistory)
 	if l.received == id-1 {
 		l.waiting = l.now() // packets still unreported no longer matter
@@ -938,7 +951,7 @@ func (e linkEstimator) GetStats() map[string]any {
 }
 
 // refTracker decides which encoder slots hold frames the viewer has.
-// Slot 0 is the latest frame. Slots 1 and 2 alternate: one keeps a frame
+// Slot 0 is the latest base frame. Slots 1 and 2 alternate: one keeps a frame
 // known to be decoded while the other waits for its frame's fate, so there
 // is always something safe to predict from.
 type refTracker struct {

@@ -76,3 +76,9 @@ The channel allows one SCTP retransmission instead of none. With none, pion coun
 ## Why not WebTransport
 
 An earlier version could also use WebTransport datagrams. quic-go only offers congestion control that cuts its window on every loss, and QUIC applies it to datagrams too. In two 20-second runs with 3% random loss and a 20ms round trip it delivered 40 and 46 fps where the data channel kept 60, though that was before later fixes to this protocol. It also needed a second listening port, a certificate, and 2 MB more binary.
+
+## Temporal scalability
+
+Linux libvpx VP9 uses two temporal layers on the data channel. At 60 fps the base layer carries about 30 fps. The intervening frames use the same references without replacing any of them. Losing an entire enhancement frame therefore costs one picture. The next base picture can decode without waiting for feedback. The sender still repairs the last desktop update until a newer picture supersedes it.
+
+Loss of a base picture can still stall playback. Parity, retransmissions and prediction from a confirmed reference remain available. The longer interval between base pictures can reduce compression efficiency during motion.

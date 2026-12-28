@@ -31,6 +31,8 @@ func TestVP9ReferenceRecovery(t *testing.T) {
 		f, _, _ := src.Capture(time.Second)
 		refs := References{Use: 1, Update: 1}
 		switch {
+		case i < 15 && i%2 == 1:
+			refs.Update = 0 // disposable temporal enhancement
 		case i == 15:
 			refs.Update = 1 | 2 // golden now holds frame 15, which arrives
 		case i > lost && i < recovery:
@@ -49,6 +51,16 @@ func TestVP9ReferenceRecovery(t *testing.T) {
 	size := w * h * 3 / 2
 	if len(full) != frames*size || len(lossy) != (frames-recovery+lost)*size {
 		t.Fatalf("decoded %d and %d bytes", len(full), len(lossy))
+	}
+	var base [][]byte
+	for i := 0; i < 15; i += 2 {
+		base = append(base, all[i])
+	}
+	decoded := decodeVP9(t, base, w, h)
+	for i := range base {
+		if len(decoded) != len(base)*size || !bytes.Equal(decoded[i*size:(i+1)*size], full[2*i*size:(2*i+1)*size]) {
+			t.Fatalf("base picture %d depends on a discarded enhancement", 2*i)
+		}
 	}
 	if !bytes.Equal(full[recovery*size:], lossy[lost*size:]) {
 		t.Fatal("pictures after recovery depend on the lost frames")
