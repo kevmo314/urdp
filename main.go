@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
@@ -20,7 +19,6 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"github.com/kevmo314/urdp/internal/capture"
-	"github.com/kevmo314/urdp/internal/discovery"
 	"github.com/kevmo314/urdp/internal/encoder"
 	"github.com/kevmo314/urdp/internal/server"
 	"github.com/kevmo314/urdp/internal/settings"
@@ -34,7 +32,7 @@ func main() {
 	var (
 		configPath = flag.String("config", "", "settings file (default: user config directory/urdp/settings.json)")
 		addr       = flag.String("addr", ":8000", "HTTP listen address")
-		advertise  = flag.Bool("advertise", false, "announce this server on the local network via Bonjour (requires wildcard -addr)")
+		advertise  = flag.Bool("advertise", true, "announce this server on private LANs via Bonjour")
 		fps        = flag.Int("fps", 60, "capture/encode frame rate")
 		bitrate    = flag.Int("bitrate", 20000, "maximum video bitrate in kbps")
 		keyint     = flag.Int("keyint", 30, "seconds between periodic keyframes (they're also sent whenever a viewer reports loss)")
@@ -172,11 +170,7 @@ func main() {
 	}
 	hs := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	if *advertise {
-		go func() {
-			if err := discovery.Advertise(context.Background(), ln.Addr().(*net.TCPAddr)); err != nil {
-				log.Printf("discovery unavailable: %v", err)
-			}
-		}()
+		go advertiseLAN(ln.Addr().(*net.TCPAddr))
 	}
 	log.Fatal(hs.Serve(ln))
 }

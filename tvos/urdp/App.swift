@@ -156,9 +156,9 @@ struct ServerForm: View {
             VStack(spacing: 24) {
                 if server == nil && !discovery.hosts.isEmpty {
                     Menu("Nearby Servers") {
-                        ForEach(discovery.hosts) { host in
-                            Button("\(host.name) (\(host.address))") {
-                                address = host.address
+                        ForEach(discovery.hosts.sorted { $0.key < $1.key }, id: \.key) { host in
+                            Button("\(host.key) (\(host.value))") {
+                                address = host.value
                                 password = ""
                                 error = nil
                             }

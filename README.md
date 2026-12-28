@@ -33,12 +33,13 @@ URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; all
 
 ## Find a host on Apple TV
 
-On a trusted LAN, start the host with `URDP_PASSWORD=… ./urdp -advertise`.
-On Apple TV choose **Add Server → Nearby Servers**, verify the address, enter
-the password and select **Save**. Advertising is opt-in and requires a wildcard
-listen address such as `:8000`. Bonjour announcements are public on the LAN
-and HTTP sends passwords in cleartext. See the [discovery design](docs/discovery.md)
-for network limits and manual setup.
+Open **Add Server → Nearby Servers** to pick a computer on the same LAN.
+urdp announces its name and HTTP port via Bonjour (`_urdp._tcp`) by default on
+multicast interfaces with a private address matching the listener. Use
+`-advertise=false` to opt out. Shared Wi-Fi and virtual networks can qualify too.
+Only run on trusted networks, since anyone who can reach a passwordless host
+can control it. Verify the address before entering a password. Save checks and
+stores the numeric address, so add it again if DHCP changes it.
 
 ## AI agents (MCP)
 

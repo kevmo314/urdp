@@ -4,35 +4,23 @@ import Darwin
 
 // NetService delivers callbacks on the run loop where browsing starts (the UI thread).
 final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, NetServiceDelegate {
-    struct Host: Identifiable {
-        let name: String
-        let address: String
-        var id: String { address }
-    }
-
-    @Published private(set) var hosts: [Host] = []
-    private var browser: NetServiceBrowser?
+    @Published private(set) var hosts: [String: String] = [:]
+    private let browser = NetServiceBrowser()
     private var services: [String: NetService] = [:]
 
     func start() {
-        guard browser == nil else { return }
-        let browser = NetServiceBrowser()
-        self.browser = browser
         browser.delegate = self
         browser.searchForServices(ofType: "_urdp._tcp.", inDomain: "local.")
     }
 
     func stop() {
-        browser?.delegate = nil
-        browser?.stop()
-        browser = nil
+        browser.stop()
         for service in services.values { service.stop() }
         services.removeAll()
-        hosts = []
+        hosts.removeAll()
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
-        guard browser === self.browser else { return }
         services[service.name]?.stop()
         services[service.name] = service
         service.delegate = self
@@ -40,24 +28,16 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
-        guard browser === self.browser else { return }
         services.removeValue(forKey: service.name)?.stop()
-        refresh()
+        hosts[service.name] = nil
     }
 
-    func netServiceDidResolveAddress(_ sender: NetService) {
-        refresh()
-    }
-
-    private func refresh() {
-        var byAddress: [String: Host] = [:]
-        for service in services.values where (1...65535).contains(service.port) {
-            let ips = (service.addresses ?? []).compactMap(Self.numericHost)
-            guard let ip = ips.first(where: { !$0.contains(":") }) ?? ips.first else { continue }
-            let address = "\(ip):\(service.port)"
-            byAddress[address] = Host(name: service.name, address: address)
+    func netServiceDidResolveAddress(_ service: NetService) {
+        guard services[service.name] === service, (1...65535).contains(service.port) else { return }
+        let ips = (service.addresses ?? []).compactMap(Self.numericHost)
+        if let ip = ips.first(where: { !$0.contains(":") }) ?? ips.first {
+            hosts[service.name] = "\(ip):\(service.port)"
         }
-        hosts = byAddress.values.sorted { ($0.name, $0.address) < ($1.name, $1.address) }
     }
 
     // IP literals work with the server's default Host allowlist.
