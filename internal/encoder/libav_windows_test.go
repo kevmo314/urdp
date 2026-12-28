@@ -190,6 +190,11 @@ func TestAMFBitrate(t *testing.T) {
 	if name != "hevc_amf" && name != "h264_amf" && name != "av1_amf" {
 		t.Skip("set URDP_TEST_ENCODER to an AMF encoder")
 	}
+	t.Run("single", func(t *testing.T) { testAMFBitrate(t, name, false) })
+	t.Run("temporal", func(t *testing.T) { testAMFBitrate(t, name, true) })
+}
+
+func testAMFBitrate(t *testing.T, name string, layered bool) {
 	const w, h = 960, 600
 	initial := 500
 	// AVC saturates around 900 kbps at maximum quantization on this pattern.
@@ -200,7 +205,7 @@ func TestAMFBitrate(t *testing.T) {
 	for _, e := range libavEncoders {
 		if e.name == name {
 			var err error
-			enc, err = newLibav(name, e.codec, e.opts, w, h, Options{FPS: 60, BitrateKbps: initial})
+			enc, err = newLibav(name, e.codec, e.opts, w, h, Options{FPS: 60, BitrateKbps: initial, TemporalLayers: layered})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -214,10 +219,13 @@ func TestAMFBitrate(t *testing.T) {
 	pix := make([]byte, w*h*4)
 	f := &capture.Frame{Width: w, Height: h, Pix: pix, Stride: w * 4}
 	for phase, k := range []int{initial, 4000, 1000} {
-		if err := enc.SetBitrate(k); err != nil {
-			t.Fatal(err)
+		// Measure the opening configuration before any live rate updates.
+		if phase > 0 {
+			if err := enc.SetBitrate(k); err != nil {
+				t.Fatal(err)
+			}
 		}
-		total := 0
+		total, enhancement := 0, 0
 		for i := range 120 {
 			// Repeat the same motion at each rate and allow one second to settle.
 			for j := 0; j < len(pix); j += 4 {
@@ -230,7 +238,13 @@ func TestAMFBitrate(t *testing.T) {
 			}
 			if i >= 60 {
 				total += len(data)
+				if enc.(*libavEncoder).Disposable() {
+					enhancement += len(data)
+				}
 			}
+		}
+		if layered && (enhancement == 0 || enhancement == total) {
+			t.Fatal("expected both temporal layers")
 		}
 		got := total * 8 / 1000
 		t.Logf("requested %d kbps, got %d kbps", k, got)
