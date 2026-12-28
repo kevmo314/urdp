@@ -29,7 +29,7 @@ URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; all
 
 ## Playback benchmark
 
-urdp delivered **59.13 fps with zero freezes** in a 23-second [rd-bench](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd) run using WebRTC with a 250 ms playback buffer (`?smooth=250`). Chrome held frames for about 226 ms on average. The default Live mode favors lower input latency.
+urdp delivered **59.13 fps with zero freezes** in a 23-second [rd-bench](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd) run.
 
 ![Delivered fps and freezes in separate tests. urdp measured 59.13 fps on a simulated network. TailRemote led the nine published cross-continental runs at 53.22 fps.](docs/playback.svg)
 
@@ -39,6 +39,7 @@ We ran the 1440p workload on a simulated network. [TailRemote tested nine apps](
 <summary>Method and data sources</summary>
 
 - **urdp** ran on [7f8ee81](https://github.com/kevmo314/urdp/commit/7f8ee8142114fa8aa9d913237a1cbe6f18842467). The host used Windows Graphics Capture for the Chrome window and AMD AMF for H.264 encoding at a 20 Mbps cap. A local relay varied the delay around 115 ms each way with no injected loss. Mean round-trip time was 234 ms.
+- **Playback** used `?smooth=250`, which held frames in Chrome for about 226 ms on average. The default Live mode favors lower input latency but can increase playback jitter, causing the benchmark’s fixed 60 Hz sampling clock to miss some displayed frames.
 - **Recording** used Chrome on Linux with a 2560 × 1440 virtual display. The recorder sampled at 60 Hz and downsampled to 1280 × 720. The default `rd-bench analyze` settings identified 1,360 distinct frames in 1,380 samples. A freeze is a gap longer than 200 ms between distinct frames.
 - **Other apps** use the [published rd-bench v1.0 results](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd/results/v1.0/eu240) from a Windows NVIDIA T4 host and a MacBook Pro viewer. Recording durations vary, so freeze counts cover different amounts of time.
 

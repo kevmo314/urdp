@@ -29,7 +29,7 @@
     <text x="680" y="550" class="caption">60</text>
   </g>
   <g transform="translate(0 123)">
-    <text x="28" y="5" class="host">urdp · WebRTC + 250 ms</text>
+    <text x="28" y="5" class="host">urdp</text>
     <rect x="260" y="-10" width="413.91" height="20" rx="4" fill="#50e2c3"/>
     <text x="754" y="5" text-anchor="end" class="value">59.13</text>
     <text x="850" y="5" text-anchor="end">0</text>
