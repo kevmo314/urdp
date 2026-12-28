@@ -1,6 +1,5 @@
 // Receiving side of the frame link (docs/webcodecs.md): rebuilds frames from
 // datagrams, decides what may be decoded, and tells the host what arrived.
-// No browser APIs here, so scripts/framelink.test.mjs can run it in Node.
 
 const HEADER = 28, MAX_SHARDS = 16384, MAX_PAYLOAD = 1200, HISTORY = 128;
 // Feedback fits one packet: what's missing first, then arrival times.
@@ -106,7 +105,7 @@ export class FrameReceiver {
       const n = v.getUint16(14, true), length = v.getUint32(16, true), k = buf[24], blocks = buf[25];
       if (!n || !blocks || blocks > n || n + k * blocks > MAX_SHARDS || !length || length > n * MAX_PAYLOAD) return [];
       f = {
-        id, key: !!(buf[1] & 1), ts: v.getUint32(8, true), n, k, blocks, length, first: now, count: 0,
+        id, key: !!(buf[1] & 1), ts: v.getUint32(8, true), n, k, blocks, length, count: 0,
         size: 0, held: (n + k * blocks) * (HEADER + MAX_PAYLOAD), shards: new Array(n + k * blocks), refs: [20, 22].map((o) => v.getUint16(o, true)).filter(Boolean).map((d) => id - d),
       };
       let held = f.held;
@@ -283,69 +282,63 @@ export const CODECS = {
   H265: 'hev1.1.6.L153.B0', 'H265-10': 'hev1.2.4.L153.B0',
 };
 
-// Hold compressed pictures, not decoder surfaces. Preserve the host's
-// presentation intervals even when several frames arrive in one message.
+// Only decoded pictures wait. The capture clock sets the spacing, and each
+// display refresh takes the newest picture due, even after a stalled tab.
 export class PlayoutBuffer {
-  constructor(delay, decode) {
+  frames = [];
+  bytes = 0;
+
+  constructor(delay, draw, stats) {
     this.delay = delay;
-    this.decode = decode;
-    this.reset();
+    this.draw = draw;
+    this.stats = stats;
   }
 
   reset() {
-    clearTimeout(this.timer);
-    this.frames = [];
-    this.bytes = 0;
-    this.last = undefined;
+    cancelAnimationFrame(this.raf);
+    this.raf = this.last = undefined;
+    while (this.frames.length) this.take(false);
+  }
+
+  take(show) {
+    const { image, now, bytes } = this.frames.shift();
+    this.bytes -= bytes;
+    if (show) this.draw(image, performance.now() - now);
+    else { image.close(); this.stats.dropped++; }
   }
 
   setDelay(delay) {
-    if (delay === this.delay) return;
-    const shift = delay - this.delay;
     this.delay = delay;
-    this.last = undefined;
-    for (const entry of this.frames) entry.due = delay ? entry.due + shift : 0;
-    clearTimeout(this.timer);
-    this.drain();
-  }
-
-  push(frame, now) {
-    if (!this.delay) return this.decode(frame);
-    // Capture milliseconds wrap at 2^32. Re-anchor after a discontinuity
-    // rather than waiting for a timestamp far in the future.
-    const target = now + this.delay;
-    if (this.last === undefined) this.due = target;
-    else {
-      this.due += Math.max(0, (frame.ts - this.last) | 0);
-      // A late repair should play immediately. Rebuffering here would
-      // add the entire hint to a freeze that already exhausted it.
-      if (this.due < now - this.delay || this.due > target + 100) this.due = target;
-      else this.due = Math.max(now, this.due);
-    }
-    this.last = frame.ts;
-    this.frames.push({ frame, due: this.due });
-    this.bytes += frame.data.byteLength;
-    if (this.frames.length === 1 || this.full()) {
-      clearTimeout(this.timer);
-      this.drain();
+    if (!delay) {
+      cancelAnimationFrame(this.raf);
+      this.render(Infinity);
+      this.last = undefined;
     }
   }
 
-  full() {
-    return this.bytes > MAX_HELD || this.frames.length > 512;
+  push(image, now) {
+    if (!this.delay) return this.draw(image, 0);
+    // Signed subtraction handles a wrapping 32-bit capture clock.
+    const ts = Math.floor(image.timestamp / 1000);
+    const next = this.at + Math.max(0, (ts - this.last) | 0);
+    this.at = this.last === undefined || Math.abs(next - now) > this.delay + 100 ? now : next;
+    this.last = ts;
+    const bytes = image.displayWidth * image.displayHeight * 4;
+    this.bytes += bytes;
+    this.frames.push({ image, now, bytes, at: this.at });
+    // Bound retained decoder surfaces even if refresh callbacks are suspended.
+    while (this.frames.length > 1 && (this.bytes > (256 << 20) || this.frames.length > 240)) {
+      this.take(false);
+      this.delay = Math.min(this.delay, Math.max(1, now - this.frames[0].at));
+    }
+    this.raf ??= requestAnimationFrame(this.render);
   }
 
-  drain() {
-    while (this.frames.length) {
-      const { frame, due } = this.frames[0];
-      const wait = due - performance.now();
-      if (wait > 0 && !this.full()) {
-        this.timer = setTimeout(() => this.drain(), Math.ceil(wait));
-        return;
-      }
-      this.frames.shift();
-      this.bytes -= frame.data.byteLength;
-      this.decode(frame);
-    }
-  }
+  render = time => {
+    this.raf = undefined;
+    const until = time - this.delay;
+    while (this.frames.length > 1 && this.frames[1].at <= until) this.take(false);
+    if (this.frames[0]?.at <= until) this.take(true);
+    if (this.frames.length) this.raf = requestAnimationFrame(this.render);
+  };
 }

@@ -64,7 +64,7 @@ for (let i = 0; i < +secs; i++) {
   if (transport && /\dfps/.test(stats) && !stats.includes(`/${transport} `)) { console.error(`fell back from transport=${transport}`); await done(1); }
   if (m && (!transport || stats.includes(`/${transport} `))) p50s.push(+m[1]);
 }
-const width = await evaluate("document.getElementById('video').videoWidth");
+const width = await evaluate(transport ? "document.querySelector('#display canvas')?.width" : "document.getElementById('video').videoWidth");
 if (!width) { console.error('no video decoded'); await done(1); }
 if (!p50s.length) { console.error('latency probe produced no samples'); await done(1); }
 const median = p50s.sort((a, b) => a - b)[p50s.length >> 1];

@@ -5,8 +5,8 @@ const rx = new FrameReceiver();
 let decoder, playout, codec, output, send, lastFeedback = 0, timer, closed = false;
 let early = []; // packets that arrived before the codec was known
 let failures = []; // when the decoder failed in the last minute
-const pending = new Map(); // chunk timestamp → when decoding started
-const stats = { decoded: 0, decodeMs: 0, waitMs: 0, errors: 0, dropped: 0, width: 0, height: 0 };
+const pending = new Map(); // capture timestamp → reference id and decode start
+const stats = { decoded: 0, rendered: 0, decodeMs: 0, waitMs: 0, errors: 0, dropped: 0, width: 0, height: 0 };
 
 // broken: trying again won't help, so use WebRTC even if this worked before.
 function fail(message, broken = false) {
@@ -16,40 +16,30 @@ function fail(message, broken = false) {
   postMessage({ closed: message, broken });
 }
 
-// Show the newest picture; never let the page's sink build a queue.
-let writing, waiting;
-async function show(frame) {
-  if (writing) {
-    if (waiting) { waiting.close(); stats.dropped++; }
-    waiting = frame;
-    return;
+function draw(image, wait) {
+  const { displayWidth: w, displayHeight: h } = image;
+  if (w !== stats.width || h !== stats.height) {
+    output.canvas.width = stats.width = w;
+    output.canvas.height = stats.height = h;
+    postMessage({ width: w, height: h });
   }
-  writing = true;
-  for (let f = frame; f; f = waiting, waiting = undefined) {
-    try {
-      await output.write(f);
-    } catch {
-      f.close();
-      fail('The video output failed.', true);
-    }
-  }
-  writing = false;
+  try { output.drawImage(image, 0, 0); }
+  finally { image.close(); }
+  stats.waitMs += wait;
+  stats.rendered++;
 }
 
 function configure() {
   decoder = new VideoDecoder({
     output(frame) {
-      const started = pending.get(frame.timestamp);
-      if (started !== undefined) {
-        stats.decodeMs += performance.now() - started;
-        pending.delete(frame.timestamp);
-      }
-      if (!stats.decoded++) postMessage({ open: true });
-      rx.confirm(frame.timestamp / 1000);
-      stats.width = frame.displayWidth;
-      stats.height = frame.displayHeight;
-      show(frame);
+      const now = performance.now();
+      const { id, started } = pending.get(frame.timestamp);
+      pending.delete(frame.timestamp);
+      stats.decodeMs += now - started;
+      stats.decoded++;
+      rx.confirm(id);
       report(false);
+      playout.push(frame, now);
     },
     error() {
       stats.errors++;
@@ -89,7 +79,13 @@ function receive(data, now = performance.now()) {
   if (closed) return;
   if (!decoder) return early.push([data, now]);
   const frames = rx.receive(new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength), now);
-  for (const f of frames) playout.push(f, now);
+  for (const { id, ts, key, data } of frames) {
+    // WebCodecs takes microseconds. Distinguish captures in the same millisecond.
+    let timestamp = ts * 1000;
+    while (pending.has(timestamp)) timestamp++;
+    pending.set(timestamp, { id, started: performance.now() });
+    decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data }));
+  }
   // A finished frame is reported once it's decoded. Keep the work per packet
   // small: time spent here delays the arrival times of the packets behind it.
   if (rx.gap) report(true);
@@ -114,16 +110,11 @@ onmessage = ({ data }) => {
     return postMessage({ stats: { ...stats, ...rx.stats, queue: decoder?.decodeQueueSize ?? 0, now: performance.now() } });
   }
   if (data.channel) return openChannel(data.channel);
-  if (!data.writable) return playout?.setDelay(data.delay);
-  playout = new PlayoutBuffer(data.delay, (f) => {
-    const now = performance.now();
-    stats.waitMs += now - f.first;
-    const timestamp = f.id * 1000; // frame id for decoder feedback
-    pending.set(timestamp, now);
-    decoder.decode(new EncodedVideoChunk({ type: f.key ? 'key' : 'delta', timestamp, data: f.data }));
-  });
+  if (!data.canvas) return playout?.setDelay(data.delay);
+  playout = new PlayoutBuffer(data.delay, draw, stats);
   codec = data.codec;
-  output = data.writable.getWriter();
+  output = data.canvas.getContext('2d', { alpha: false });
+  if (!output) return fail('Could not create the video canvas.', true);
   configure();
   for (const [packet, at] of early) receive(packet, at);
   early = undefined;

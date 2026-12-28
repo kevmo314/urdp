@@ -12,6 +12,7 @@ import { FrameLinkView, decodableCodecs, unsupported } from './framelink-view.js
 import { inputChannels, LostKeys } from './input.js';
 
 const video = document.getElementById('video');
+const display = document.getElementById('display');
 const gate = document.getElementById('gate');
 const hud = document.getElementById('hud');
 const statsEl = document.getElementById('stats');
@@ -103,8 +104,9 @@ async function negotiate(pc, run) {
       fallBack('Could not start the video worker.');
       throw e;
     }
-    video.srcObject = view.stream;
-    video.play().catch(() => {});
+    video.srcObject = null;
+    display.append(view.canvas);
+    view.onresize = applyScale;
   }
   padError = undefined;
   ({ buttons: padButtons, motion: pads } = gamepadChannels(pc));
@@ -352,7 +354,7 @@ new ResizeObserver(updateRect).observe(video);
 // Normalized [0,1] position within the letterboxed video content.
 function contentRect() {
   const r = videoRect;
-  const vw = video.videoWidth || r.width, vh = video.videoHeight || r.height;
+  const vw = (link?.width ?? video.videoWidth) || r.width, vh = (link?.height ?? video.videoHeight) || r.height;
   const scale = Math.min(r.width / vw, r.height / vh);
   const w = vw * scale, h = vh * scale;
   return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };
@@ -894,23 +896,24 @@ if (probe) {
   sample.canvas.width = BITS;
   sample.canvas.height = 1;
   const read = () => {
-    video.requestVideoFrameCallback(read);
+    if (transport) requestAnimationFrame(read);
+    else video.requestVideoFrameCallback(read);
+    const source = link?.canvas ?? video;
+    if (link ? !source.width : !video.videoWidth) return;
     // Where the probe sits on the physical screen, in video pixels.
     const dpr = nativeProbe ? 1 : devicePixelRatio;
     const x0 = nativeProbe ? 0 : (screenX + (outerWidth - innerWidth) / 2) * dpr;
     const y0 = nativeProbe ? 0 : (screenY + outerHeight - innerHeight) * dpr;
     const cell = CELL * dpr;
-    // Sample the center of each block.
-    for (let i = 0; i < BITS; i++) {
-      sample.drawImage(video, x0 + (i + 0.5) * cell - 1, y0 + cell / 2 - 1, 2, 2, i, 0, 1, 1);
-    }
+    // One readback for the entire strip, sampling each block at its center.
+    sample.drawImage(source, x0, y0, BITS * cell, cell, 0, 0, BITS, 1);
     const px = sample.getImageData(0, 0, BITS, 1).data;
     let t = 0;
     for (let i = 0; i < BITS; i++) t = (t << 1) | (px[i * 4 + 1] > 128 ? 1 : 0);
     const lat = (probeNow() - t + 0x1000) & 0xfff;
     if (lat < 1000) probeLatency.push(lat);
   };
-  video.requestVideoFrameCallback(read);
+  read();
 }
 
 function probeStats() {
@@ -997,8 +1000,9 @@ function applyScale() {
   if (zoom && uiScale.value === 'device') uiScale.value = '100';
   const factor = zoom ? Number(uiScale.value) / 100 : 1 / devicePixelRatio;
   document.documentElement.classList.toggle('native', scroll);
-  video.style.width = scroll && video.videoWidth ? `${video.videoWidth * factor}px` : '';
-  video.style.height = scroll && video.videoHeight ? `${video.videoHeight * factor}px` : '';
+  const width = link?.width ?? video.videoWidth, height = link?.height ?? video.videoHeight;
+  display.style.width = scroll && width ? `${width * factor}px` : '';
+  display.style.height = scroll && height ? `${height * factor}px` : '';
   scaleSelect.value = scaleMode;
   updateRect();
 }

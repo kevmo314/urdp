@@ -39,6 +39,7 @@ export function setupRecorder(video, notify) {
   record.onclick = async () => {
     if (done) return stop();
     if (!worker) return notify(isSecureContext ? 'Recording needs a browser with WebRTC encoded transforms.' : 'Open URDP over HTTPS to record.');
+    if (video.parentElement.querySelector('canvas')) return notify('Recording needs the WebRTC transport.');
     if (!video.videoWidth || pc.connectionState !== 'connected') return notify('Waiting for video. Try again once connected.');
     const connection = pc;
     let stats;
@@ -50,7 +51,6 @@ export function setupRecorder(video, notify) {
       if (s.type !== 'inbound-rtp' || !s.packetsReceived) continue;
       options[s.kind] = stats.get(s.codecId)?.mimeType;
     }
-    if (video.srcObject?.getVideoTracks()[0] instanceof (window.MediaStreamTrackGenerator ?? Function)) return notify('Recording needs the WebRTC transport.');
     if (!options.video) return notify('Waiting for video codec. Try again in a moment.');
     done = new Promise(r => { resolve = r; });
     label('Cancel · Waiting for keyframe');
