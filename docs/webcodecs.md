@@ -6,7 +6,11 @@ The point is control over both ends. After a loss, a browser's WebRTC receiver w
 
 ## Requirements
 
-WebCodecs only exists in secure contexts: `localhost` or HTTPS. A page at `http://<LAN address>` can't use it. The viewer needs `VideoDecoder` and `MediaStreamTrackGenerator` (Chromium). The page says why and uses WebRTC if anything is missing, the host is too old, a playback buffer is selected, no picture arrives within 10 seconds, the video output can't be started, or the decoder keeps failing.
+WebCodecs only exists in secure contexts: `localhost` or HTTPS. A page at `http://<LAN address>` can't use it. The viewer needs `VideoDecoder` and `MediaStreamTrackGenerator` (Chromium). The page says why and uses WebRTC if anything is missing, the host is too old, no picture arrives within 10 seconds, the video output can't be started, or the decoder keeps failing.
+
+## Playback
+
+Live mode decodes each complete frame immediately. For bursty links, `?transport=dc&smooth=250` adds a 250 ms playback buffer. Change the playback hint during a session without reconnecting. Selecting Live drains queued references in order and removes the delay. The worker holds compressed frames and uses the host capture timestamps to space out decode requests. It releases frames early if the queue would exceed 512 frames or 64 MiB. Network feedback continues while video waits, and only decoded frames count as usable references.
 
 ## Packets
 
@@ -36,14 +40,14 @@ The viewer reports when a frame is decoded or a packet is missing, or every few 
 | 0 | 1 | 2 (feedback) |
 | 1 | 1 | bit 0: the decoder failed and needs a keyframe |
 | 2 | 2 | first sequence number covered |
-| 4 | 4 | newest frame handed to the decoder |
+| 4 | 4 | newest complete frame accepted for playback |
 | 8 | 4 | newest frame the decoder returned; 0 for none |
 | 12 | 8 | bit `i`: it returned the frame `i + 1` before that too |
 | 20 | 4 | viewer clock, 100µs |
 | 24 | 2 | time since the latest packet arrived, 100µs |
 | 26 | 2 | packets covered |
 | 28 | 1 | incomplete frames listed |
-| 29 | 1 | frames waiting for the decoder |
+| 29 | 1 | frames in the decoder queue, excluding the playback buffer |
 | 32 | 2 each | how long ago each packet arrived, 100µs; 0xffff if it hasn't |
 | … | 5 + 2n | per incomplete frame: id, count, packet indexes needed (none: all) |
 

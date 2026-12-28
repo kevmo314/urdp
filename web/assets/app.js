@@ -50,7 +50,7 @@ function toast(msg) {
 async function connect() {
   link?.close();
   link = undefined;
-  const reason = transport && (unsupported(transport) || (smooth && 'The playback buffer needs WebRTC.'));
+  const reason = transport && unsupported(transport);
   if (reason) fallBack(reason);
   const conn = pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
   // A newer attempt may start while this one waits. It then owns link and
@@ -245,7 +245,7 @@ async function negotiate(pc, run) {
   check();
   if (run.failed) throw new Error(run.failed);
   try {
-    if (answer.link) run.view?.start(answer.link);
+    if (answer.link) run.view?.start(answer.link, smoothMs);
   } catch (e) {
     fallBack('Could not start the video output.');
     throw e;
@@ -927,7 +927,7 @@ function probeStats() {
 // play evenly over a jittery network (and stay roughly in step), at that
 // much extra latency. ?smooth=<ms> in the URL sets it (?smooth alone: 150).
 
-const BUFFER_CHOICES = [0, 50, 100, 150, 250, 400, 750];
+const BUFFER_CHOICES = [0, 50, 80, 100, 150, 250, 400, 750];
 const smoothSel = document.getElementById('smooth');
 let smoothMs = 0;
 try { smoothMs = Number(localStorage.getItem('urdp.bufferMs')) || 0; } catch { /* storage unavailable */ }
@@ -936,7 +936,7 @@ try { smoothMs = Number(localStorage.getItem('urdp.bufferMs')) || 0; } catch { /
   if (q.has('smooth')) smoothMs = Number(q.get('smooth')) || 150;
 }
 smoothMs = Math.max(0, Math.min(4000, smoothMs));
-let smooth = smoothMs > 0; // fixed for the connection: changes the offer
+let smooth = smoothMs > 0;
 for (const ms of new Set([...BUFFER_CHOICES, smoothMs].sort((a, b) => a - b))) {
   smoothSel.add(new Option(ms ? `${ms}ms buffer` : 'Live', ms));
 }
@@ -944,15 +944,17 @@ smoothSel.value = smoothMs;
 smoothSel.onchange = () => {
   smoothMs = Number(smoothSel.value);
   try { localStorage.setItem('urdp.bufferMs', smoothMs); } catch { /* storage unavailable */ }
-  if (started && smooth !== smoothMs > 0) {
-    // Going to or from Live changes the zero playout-delay negotiation.
-    smooth = smoothMs > 0;
+  const renegotiate = smooth !== (smoothMs > 0);
+  smooth = smoothMs > 0;
+  if (link) link.setDelay(smoothMs);
+  else if (started && renegotiate) {
     reconnect();
     return;
   }
   // Between buffer sizes, the receivers adjust in place.
   pc?.getReceivers().forEach((r) => {
     if ('jitterBufferTarget' in r) r.jitterBufferTarget = smoothMs;
+    if ('playoutDelayHint' in r) r.playoutDelayHint = smoothMs / 1000;
   });
 };
 
