@@ -8,6 +8,8 @@ package capture
 #include <stdint.h>
 uint64_t ur_generation(void);
 void ur_wait(uint64_t, double);
+void ur_interrupt_capture(void *);
+void ur_notify_update(void);
 char *ur_list(int, char **);
 void *ur_open(uint32_t, int, char **);
 int ur_gpu_output(void *, int, char **);
@@ -23,6 +25,7 @@ import (
 	"fmt"
 	"image"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -32,12 +35,13 @@ import (
 type DarwinPixelBuffer struct{ Pointer unsafe.Pointer }
 
 type darwinSource struct {
-	mu     sync.Mutex
-	native unsafe.Pointer
-	id     uint64
-	bounds image.Rectangle
-	frame  Frame
-	first  bool
+	boundsMu sync.Mutex
+	mu       sync.Mutex
+	native   unsafe.Pointer
+	id       uint64
+	bounds   image.Rectangle
+	frame    Frame
+	first    bool
 	// release ends this source's hold on keeping the display awake.
 	release func()
 }
@@ -101,6 +105,10 @@ func openDarwin(id uint64, display int) (Source, error) {
 	s.first = true
 	return s, nil
 }
+
+func (s *darwinSource) Wake()           { C.ur_interrupt_capture(s.native) }
+func (*darwinSource) EventDriven() bool { return true }
+
 func (s *darwinSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -112,6 +120,9 @@ func (s *darwinSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	var r [4]C.double
 	var e *C.char
 	var age C.double
+	if s.first {
+		wait = 0
+	}
 	n := C.ur_frame(s.native, C.double(max(0, wait.Seconds())), &p, &gpu, &w, &h, &stride, &r[0], &age, &e)
 	if n == -2 {
 		return nil, false, ErrNotFound
@@ -119,7 +130,9 @@ func (s *darwinSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	if n < 0 {
 		return nil, false, nativeError(e)
 	}
+	s.boundsMu.Lock()
 	s.bounds = image.Rect(int(r[0]), int(r[1]), int(r[0]+r[2]), int(r[1]+r[3]))
+	s.boundsMu.Unlock()
 	if p == nil && gpu == nil {
 		return nil, false, errors.New("ScreenCaptureKit has not delivered a frame")
 	}
@@ -155,8 +168,12 @@ func (s *darwinSource) SetGPUOutput(enabled bool) error {
 	}
 	return nil
 }
-func (s *darwinSource) Bounds() image.Rectangle { s.mu.Lock(); defer s.mu.Unlock(); return s.bounds }
-func (s *darwinSource) WindowID() uint64        { return s.id }
+func (s *darwinSource) Bounds() image.Rectangle {
+	s.boundsMu.Lock()
+	defer s.boundsMu.Unlock()
+	return s.bounds
+}
+func (s *darwinSource) WindowID() uint64 { return s.id }
 func (s *darwinSource) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -189,11 +206,12 @@ func windowIcon(id uint64, size int) (image.Image, error) {
 // stitched at one pixel per global point, including gaps and negative origins.
 // This deliberately downsamples Retina displays to align mixed-scale monitors.
 type darwinDesktop struct {
-	mu      sync.Mutex
-	sources []Source
-	bounds  image.Rectangle
-	frame   Frame
-	first   bool
+	interrupted atomic.Bool
+	mu          sync.Mutex
+	sources     []Source
+	bounds      image.Rectangle
+	frame       Frame
+	first       bool
 }
 
 func openDesktop() (Source, error) {
@@ -221,6 +239,10 @@ func openDesktop() (Source, error) {
 	s.frame.Pix = make([]byte, s.frame.Stride*s.frame.Height)
 	return s, nil
 }
+
+func (s *darwinDesktop) Wake()           { s.interrupted.Store(true); C.ur_notify_update() }
+func (*darwinDesktop) EventDriven() bool { return true }
+
 func (s *darwinDesktop) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -254,7 +276,7 @@ func (s *darwinDesktop) Capture(wait time.Duration) (*Frame, bool, error) {
 				}
 			}
 		}
-		if changed || !time.Now().Before(deadline) {
+		if s.interrupted.Swap(false) || changed || !time.Now().Before(deadline) {
 			s.first = false
 			return &s.frame, changed, nil
 		}

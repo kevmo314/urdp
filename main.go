@@ -33,7 +33,7 @@ func main() {
 		configPath = flag.String("config", "", "settings file (default: user config directory/urdp/settings.json)")
 		addr       = flag.String("addr", ":8000", "HTTP listen address")
 		advertise  = flag.Bool("advertise", true, "announce this server on private LANs via Bonjour")
-		fps        = flag.Int("fps", 60, "capture/encode frame rate")
+		fps        = flag.Int("fps", 60, "nominal encoder fps and polling fallback rate")
 		bitrate    = flag.Int("bitrate", 20000, "maximum video bitrate in kbps")
 		keyint     = flag.Int("keyint", 30, "seconds between periodic keyframes (they're also sent whenever a viewer reports loss)")
 		audioKbps  = flag.Int("audio", 128, "Opus bitrate in kbps (0 disables audio)")

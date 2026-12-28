@@ -470,7 +470,7 @@ func (s *Server) acquire(id string, format videoFormat, link *frameLink, hdr boo
 			delete(s.pipelines, key) // source died; start fresh
 		default:
 			p.refs++
-			p.keyframe.Store(true) // new viewer needs an IDR to start decoding
+			p.requestKeyframe() // new viewer needs an IDR to start decoding
 			return p, nil
 		}
 	}
@@ -639,10 +639,6 @@ func (s *Server) negotiate(hdr bool, id string, offer webrtc.SessionDescription,
 	}
 	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: s.cfg.ICEServers})
 	if err != nil {
-		// Pion doesn't close the interceptors it built.
-		if b, ok := bwe().(*repairBWE); ok && b.pacer.i != nil {
-			_ = b.pacer.i.Close()
-		}
 		s.release(p)
 		return nil, err
 	}
@@ -736,7 +732,7 @@ func (s *Server) negotiate(hdr bool, id string, offer webrtc.SessionDescription,
 			// earlier was dropped, and a static screen sends nothing else.
 			// A frame link doesn't start encoding until it's open.
 			if link == nil {
-				p.keyframe.Store(true)
+				p.requestKeyframe()
 			}
 			s.pathChanged(sess)
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
@@ -835,7 +831,7 @@ func readRTCP(sender *webrtc.RTPSender, p *pipeline) {
 		}
 		for _, pkt := range pkts {
 			if isKeyframeRequest(pkt) {
-				p.keyframe.Store(true)
+				p.requestKeyframe()
 			}
 		}
 	}

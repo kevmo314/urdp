@@ -27,7 +27,6 @@ func TestVulkanHEVC(t *testing.T) {
 	gs := src.(interface {
 		GPUDevice() any
 		SetGPUOutput(bool) error
-		SetFrameInterval(time.Duration) bool
 	})
 	r := src.Bounds()
 	enc, err := New(H265, r.Dx(), r.Dy(), Options{Backend: "libav-hevc_nvenc", FPS: 60, BitrateKbps: 20000, GPUDevice: gs.GPUDevice(),
@@ -43,7 +42,6 @@ func TestVulkanHEVC(t *testing.T) {
 		t.Fatal(err)
 	}
 	const interval = time.Second / 60
-	gs.SetFrameInterval(interval)
 	var out *os.File
 	if path := os.Getenv("URDP_TEST_HEVC_OUTPUT"); path != "" {
 		out, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)

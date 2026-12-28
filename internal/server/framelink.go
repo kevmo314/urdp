@@ -22,13 +22,16 @@ import (
 // which frames it decoded, and after a loss the next frame is predicted
 // from one of those. See docs/webcodecs.md for the wire format.
 type frameLink struct {
-	conn datagramConn
-	bwe  *lossV2
+	wakeCapture func()
+	conn        datagramConn
+	bwe         *lossV2
 	// delivery checks the estimator's delay signal: the viewer timestamps
 	// packets in JavaScript, where a busy thread looks like a queue.
 	delivery deliveryMonitor
 	now      func() time.Time
 	done     chan struct{} // closed with the link
+	changed  chan struct{} // coalesced feedback, connect and buffer drain
+	alarm    *time.Timer   // earliest outstanding repair or tail probe
 
 	mu        sync.Mutex
 	closed    bool
@@ -152,26 +155,35 @@ func newFrameLink(maxBps int) (*frameLink, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &frameLink{bwe: bwe, now: time.Now, frames: map[uint32]*sentFrame{}, next: 1, refs: refTracker{keeper: 1}, rtt: 50 * time.Millisecond, done: make(chan struct{})}, nil
+	return &frameLink{bwe: bwe, now: time.Now, frames: map[uint32]*sentFrame{}, next: 1, refs: refTracker{keeper: 1}, rtt: 50 * time.Millisecond, done: make(chan struct{}), changed: make(chan struct{}, 1)}, nil
 }
 
-func (l *frameLink) connect(c datagramConn) bool {
-	if !l.attach(c) {
-		return false
+func (l *frameLink) notify() {
+	select {
+	case l.changed <- struct{}{}:
+	default:
 	}
-	go func() {
-		t := time.NewTicker(10 * time.Millisecond)
-		defer t.Stop()
-		for {
-			select {
-			case <-t.C:
-				l.tick()
-			case <-l.done:
-				return
-			}
+}
+
+func (l *frameLink) waitReady(stop <-chan struct{}) bool {
+	for {
+		ready, until := l.admission()
+		if ready {
+			return true
 		}
-	}()
-	return true
+		var expiry <-chan time.Time
+		if !until.IsZero() {
+			expiry = time.After(time.Until(until))
+		}
+		select {
+		case <-l.changed:
+		case <-expiry:
+		case <-l.done:
+			return false
+		case <-stop:
+			return false
+		}
+	}
 }
 
 func (l *frameLink) isConnected() bool {
@@ -187,6 +199,7 @@ func (l *frameLink) attach(c datagramConn) bool {
 		return false
 	}
 	l.conn, l.connected, l.lastFB = c, true, l.now()
+	l.notify()
 	return true
 }
 
@@ -199,26 +212,28 @@ func (l *frameLink) close() {
 	c := l.conn
 	l.closed = true
 	close(l.done)
+	if l.alarm != nil {
+		l.alarm.Stop()
+	}
 	l.mu.Unlock()
 	if c != nil {
 		_ = c.Close()
 	}
 }
 
-// ready reports whether to capture another frame. Holding off before
-// capture means nothing goes stale in a queue and no reference is lost.
-func (l *frameLink) ready() bool {
+// A zero deadline means only a transport event can unblock capture.
+func (l *frameLink) admission() (bool, time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.connected || l.closed || l.sending {
-		return false
+		return false, time.Time{}
 	}
 	now, since := l.now(), l.lastFB
 	// Let what's queued drain first: a round trip's worth at the current
 	// rate, plus some for bursts and delayed acknowledgements.
 	budget := float64(l.bwe.GetTargetBitrate())/8*(l.rtt+150*time.Millisecond).Seconds() + 64<<10
 	if float64(l.conn.Backlog()) > min(budget, maxBacklog) {
-		return false
+		return false, time.Time{}
 	}
 	complete := l.received == l.next-1
 	if p := &l.packets[l.acked%packetHistory]; !complete && l.acked < l.seq && p.seq == l.acked && now.Sub(l.lastSend) < 2*time.Second {
@@ -227,12 +242,12 @@ func (l *frameLink) ready() bool {
 			queued = l.waiting
 		}
 		if now.Sub(queued) > l.pathRTT()+maxQueueDelay {
-			return false
+			return false, l.lastSend.Add(2 * time.Second)
 		}
 	}
 	// The viewer repeats a report like this, so an old one no longer holds.
 	if l.queue > maxDecodeQueue && now.Sub(l.lastFB) < 250*time.Millisecond {
-		return false
+		return false, l.lastFB.Add(250 * time.Millisecond)
 	}
 	// Feedback stopped with packets outstanding: the path is down or badly
 	// queued. Only tail probes go out until the viewer answers.
@@ -240,8 +255,11 @@ func (l *frameLink) ready() bool {
 		since = l.waiting
 	}
 	// The latest frame is complete, or everything arrived: nothing to wait for.
-	return complete || l.acked == l.seq || now.Sub(since) < 2*l.rtt+300*time.Millisecond ||
-		now.Sub(l.lastSend) > 2*time.Second
+	if complete || l.acked == l.seq || now.Sub(since) < 2*l.rtt+300*time.Millisecond ||
+		now.Sub(l.lastSend) >= 2*time.Second {
+		return true, time.Time{}
+	}
+	return false, l.lastSend.Add(2 * time.Second)
 }
 
 // recovering reports whether to encode even an unchanged picture.
@@ -338,7 +356,7 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 	}
 	conn := l.conn
 	l.sending = true
-	defer func() { l.sending = false }()
+	defer func() { l.sending = false; l.schedule() }()
 	giveUp := l.now().Add(sendTimeout)
 	for i := range shards {
 		for !l.reserve(len(shards[i])) {
@@ -347,7 +365,11 @@ func (l *frameLink) send(data []byte, isKey bool, at time.Time) error {
 				return nil
 			}
 			l.mu.Unlock()
-			time.Sleep(time.Millisecond)
+			select {
+			case <-l.changed:
+			case <-l.done:
+			case <-time.After(time.Until(giveUp)):
+			}
 			l.mu.Lock()
 			if l.closed {
 				return errLinkClosed
@@ -387,6 +409,9 @@ func (l *frameLink) transmit(pkts [][]byte) error {
 		err := l.conn.Send(p)
 		l.mu.Lock()
 		l.unsent -= len(p)
+		if l.sending {
+			l.notify()
+		}
 		l.mu.Unlock()
 		if err != nil {
 			l.close()
@@ -489,8 +514,45 @@ func frameShards(id uint32, key bool, bases []uint32, recovery, ts uint32, data 
 	return out, k * blocks, nil
 }
 
-// tick runs often while connected: it probes for a lost tail, which nothing
-// later would reveal on a still screen, and escalates failed repairs.
+// Arm a one-shot alarm only for missing feedback or a repair deadline.
+// Simulated transports advance their own clocks and invoke tick directly.
+func (l *frameLink) schedule() {
+	if l.closed || l.sending || l.wakeCapture == nil {
+		return
+	}
+	var due time.Time
+	if l.received < l.next-1 {
+		due = l.lastSend.Add(l.probeDelay())
+	}
+	for _, f := range l.frames {
+		if !f.deadline.IsZero() && (due.IsZero() || f.deadline.Before(due)) {
+			due = f.deadline
+		}
+	}
+	if l.needRecovery || l.needKey || l.mustKey {
+		l.wakeCapture()
+		if l.keyframeInFlight(l.now()) {
+			hold := l.keySent.Add(l.keyHold())
+			if due.IsZero() || hold.Before(due) {
+				due = hold
+			}
+		}
+	}
+	if !due.IsZero() {
+		if l.alarm == nil {
+			l.alarm = time.AfterFunc(time.Until(due), l.tick)
+		} else {
+			l.alarm.Reset(time.Until(due))
+		}
+	} else if l.alarm != nil {
+		l.alarm.Stop()
+	}
+}
+
+func (l *frameLink) probeDelay() time.Duration {
+	return min((l.rtt*3/2+30*time.Millisecond)<<min(l.probes, 5), 2*time.Second)
+}
+
 func (l *frameLink) tick() {
 	l.mu.Lock()
 	if l.closed || !l.connected || l.sending {
@@ -499,7 +561,7 @@ func (l *frameLink) tick() {
 	}
 	now := l.now()
 	for id, f := range l.frames {
-		if !f.deadline.IsZero() && now.After(f.deadline) {
+		if !f.deadline.IsZero() && !now.Before(f.deadline) {
 			f.deadline = time.Time{}
 			if id >= l.recovery && id > l.received {
 				l.needRecovery = true
@@ -507,11 +569,12 @@ func (l *frameLink) tick() {
 		}
 	}
 	last := l.frames[l.next-1]
-	wait := (l.rtt*3/2 + 30*time.Millisecond) << min(l.probes, 5)
+
 	var pkts [][]byte
-	if last != nil && l.received < l.next-1 && now.Sub(l.lastSend) > min(wait, 2*time.Second) {
+	if last != nil && l.received < l.next-1 && now.Sub(l.lastSend) >= l.probeDelay() {
 		l.probes++
 		l.stats.Probes++
+		l.lastSend = now // back off even if there is no room for a probe
 		// The final packets alone let the viewer report what's missing.
 		for i := len(last.shards) - 1; i >= 0 && len(pkts) < 2; i-- {
 			if (!last.arrived[i] || i == len(last.shards)-1) && l.reserve(len(last.shards[i])) {
@@ -520,6 +583,8 @@ func (l *frameLink) tick() {
 			}
 		}
 	}
+	l.schedule()
+	l.notify()
 	l.mu.Unlock()
 	_ = l.transmit(pkts)
 }
@@ -615,14 +680,20 @@ func (l *frameLink) receive(b []byte) error {
 		l.needKey = true
 	}
 	pkts := l.repair(now, f)
+	l.schedule()
+	l.notify()
 	l.mu.Unlock()
 	return l.transmit(pkts)
+}
+
+func (l *frameLink) keyHold() time.Duration {
+	return max(l.rtt*3/2+50*time.Millisecond, minKeyInterval)
 }
 
 // keyframeInFlight reports whether a keyframe sent recently may still
 // satisfy a request made before it arrived. l.mu is held.
 func (l *frameLink) keyframeInFlight(now time.Time) bool {
-	return !l.keySent.IsZero() && now.Sub(l.keySent) < max(l.rtt*3/2+50*time.Millisecond, minKeyInterval)
+	return !l.keySent.IsZero() && now.Sub(l.keySent) < l.keyHold()
 }
 
 // settle feeds packet arrivals and losses to the estimator. l.mu is held.

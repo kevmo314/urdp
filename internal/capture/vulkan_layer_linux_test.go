@@ -77,7 +77,7 @@ func TestVulkanLayer(t *testing.T) {
 			if time.Now().After(deadline) {
 				t.Fatalf("window %x: %d frames", window, frames)
 			}
-			f, ok := r.read(50*time.Millisecond, 0, w, h, func(id uint32) bool { return id == window })
+			f, ok := r.read(50*time.Millisecond, w, h, func(id uint32) bool { return id == window })
 			if !ok || f == nil {
 				time.Sleep(time.Millisecond)
 				continue

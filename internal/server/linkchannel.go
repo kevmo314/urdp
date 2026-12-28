@@ -48,7 +48,10 @@ func (l *frameLink) attachChannel(dc *webrtc.DataChannel) {
 		}
 	})
 	dc.OnOpen(func() {
-		if !l.connect(conn) {
+		// Even at the smallest admission budget, this crossing frees room.
+		dc.SetBufferedAmountLowThreshold(64 << 10)
+		dc.OnBufferedAmountLow(l.notify)
+		if !l.attach(conn) {
 			_ = dc.Close()
 		}
 	})

@@ -32,10 +32,10 @@ func TestX11PresentPacing(t *testing.T) {
 	gs := src.(interface {
 		GPUDevice() any
 		SetGPUOutput(bool) error
-		SetFrameInterval(time.Duration) bool
+		EventDriven() bool
 	})
 	const interval = time.Second / 60
-	if !gs.SetFrameInterval(interval) {
+	if !gs.EventDriven() {
 		t.Fatal("no X11 event pacing")
 	}
 	r := src.Bounds()
@@ -103,10 +103,10 @@ func TestX11PresentPacing(t *testing.T) {
 		if err := cmd.Wait(); err != nil {
 			t.Fatal(err)
 		}
-		if len(times) < 60 || len(times) > int((duration+3*interval)/interval)+2 {
+		if len(times) < 60 || len(times) > 3*hz+5 {
 			t.Fatalf("unexpected frame count %d at %d Hz", len(times), hz)
 		}
 		slices.Sort(times)
-		t.Logf("%d Hz producer, 60 fps cap: %d frames, present to packet p50 %v p95 %v", hz, len(times), times[len(times)/2], times[len(times)*95/100])
+		t.Logf("%d Hz producer: %d frames, present to packet p50 %v p95 %v", hz, len(times), times[len(times)/2], times[len(times)*95/100])
 	}
 }

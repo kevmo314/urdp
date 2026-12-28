@@ -26,7 +26,14 @@ struct DxgiAccess : IUnknown {
 static const GUID iidDxgiAccess = {
     0xa9b3d012, 0x3df2, 0x4ee3, {0xb8, 0xd1, 0x86, 0x95, 0xf4, 0x57, 0xd3, 0xc1}};
 
-// MinGW's capture header predates IGraphicsCaptureSession6 (Windows 11 24H2).
+// MinGW's capture header predates IGraphicsCaptureSession5 and 6 (Windows 11 24H2).
+struct CaptureSession5 : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan *value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan value) = 0;
+};
+static const GUID iidCaptureSession5 = {
+    0x67c0ea62, 0x1f85, 0x5061, {0x92, 0x5a, 0x23, 0x9b, 0xe0, 0xac, 0x09, 0xcb}};
+
 struct CaptureSession6 : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE get_IncludeSecondaryWindows(boolean *value) = 0;
     virtual HRESULT STDMETHODCALLTYPE put_IncludeSecondaryWindows(boolean value) = 0;
@@ -164,6 +171,12 @@ extern "C" HRESULT capture_wgc_open(HWND hwnd, ID3D11Device *device, capture_wgc
             cursor->put_IsCursorCaptureEnabled(false);
         if (SUCCEEDED(s->session.As(&border)))
             border->put_IsBorderRequired(false);
+        // Let FrameArrived follow the compositor. The default WGC throttle
+        // can skip refreshes even at 60 Hz.
+        ComPtr<CaptureSession5> pacing;
+        if (SUCCEEDED(s->session->QueryInterface(
+                iidCaptureSession5, reinterpret_cast<void **>(pacing.GetAddressOf()))))
+            pacing->put_MinUpdateInterval({0});
         // Have DWM composite overlapping menus and tool windows directly
         // into the captured texture. Older systems keep single-window capture.
         ComPtr<CaptureSession6> secondary;
@@ -188,7 +201,7 @@ extern "C" HRESULT capture_wgc_open(HWND hwnd, ID3D11Device *device, capture_wgc
     *out = s;
     return S_OK;
 }
-extern "C" HRESULT capture_wgc_frame(capture_wgc *s, unsigned int timeout_ms, int64_t *present,
+extern "C" HRESULT capture_wgc_frame(capture_wgc *s, HANDLE wake, unsigned int timeout_ms, int64_t *present,
                                      ID3D11Texture2D **texture, D3D11_BOX *box) {
     Apartment apartment;
     if (FAILED(apartment.hr))
@@ -209,8 +222,9 @@ extern "C" HRESULT capture_wgc_frame(capture_wgc *s, unsigned int timeout_ms, in
         ULONGLONG now = GetTickCount64();
         if (now >= deadline)
             return S_FALSE;
-        DWORD result = WaitForSingleObject(s->arrived->event, (DWORD)(deadline - now));
-        if (result == WAIT_TIMEOUT)
+        HANDLE events[] = {s->arrived->event, wake};
+        DWORD result = WaitForMultipleObjects(2, events, FALSE, (DWORD)(deadline - now));
+        if (result == WAIT_TIMEOUT || result == WAIT_OBJECT_0 + 1)
             return S_FALSE;
         if (result == WAIT_FAILED)
             return HRESULT_FROM_WIN32(GetLastError());

@@ -49,6 +49,8 @@ int capture_set_gpu(capture_native *s, int on);
 int capture_set_scale(capture_native *s, int scale);
 // capture_device is the ID3D11Device GPU textures will live on, or NULL.
 void *capture_device(capture_native *s);
+void capture_wake(capture_native *s);
+int capture_event_driven(capture_native *s);
 long capture_frame(capture_native *s, capture_image *image, unsigned int timeout_ms);
 void capture_close(capture_native *s);
 long capture_list(capture_window **out, int *count);

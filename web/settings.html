@@ -30,8 +30,9 @@
       <p class="hint" id="startup-hint">On Windows, urdp starts at boot before sign-in as a system service. Changing this setting requires administrator approval on the host. Enabling takes effect on the next boot; disabling prevents future automatic starts.</p>
       <h2>Streaming defaults</h2>
       <p class="hint">Saved defaults apply after restarting urdp. Existing streams continue with their current configuration.</p>
-      <label for="fps">Frame rate (fps)</label>
+      <label for="fps">Nominal encoder rate (fps)</label>
       <input id="fps" type="number" min="1" max="240" required>
+      <p class="hint">Capture follows desktop updates. This value guides the encoder and sets the rate for polling fallbacks.</p>
       <label for="bitrate">Maximum video bitrate (kbps)</label>
       <input id="bitrate" type="number" min="100" max="200000" required>
       <label for="audio">Audio bitrate (kbps, 0 disables audio)</label>

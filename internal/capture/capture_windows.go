@@ -18,14 +18,12 @@ import (
 var dpiOnce sync.Once
 
 type windowsSource struct {
-	mu     sync.Mutex
-	native *C.capture_native
-	id     uint64
-	bounds image.Rectangle
-	frame  Frame
-
-	interval time.Duration
-	next     time.Time
+	mu       sync.Mutex
+	native   *C.capture_native
+	id       uint64
+	boundsMu sync.Mutex
+	bounds   image.Rectangle
+	frame    Frame
 }
 
 func captureError(op string, hr C.long) error {
@@ -58,35 +56,23 @@ func (s *windowsSource) resize() error {
 	if hr := C.capture_bounds(s.native, &r); hr < 0 {
 		return captureError("capture bounds", hr)
 	}
+	s.boundsMu.Lock()
+	defer s.boundsMu.Unlock()
 	s.bounds = image.Rect(int(r.x), int(r.y), int(r.x+r.w), int(r.y+r.h))
 	return nil
 }
 
-// SetFrameInterval aligns the next acquisition to the last DXGI or WGC
-// presentation. Enter the OS wait slightly early so the compositor wakes
-// capture directly, without accumulating timer overshoot frame by frame.
-func (s *windowsSource) SetFrameInterval(interval time.Duration) bool {
+func (s *windowsSource) Wake() { C.capture_wake(s.native) }
+
+// WGC can fall back to synchronous GDI after a device failure.
+func (s *windowsSource) EventDriven() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.interval = interval
-	s.next = time.Time{}
-	return interval > 0
+	return s.native != nil && C.capture_event_driven(s.native) != 0
 }
 
 func (s *windowsSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
-	if wait > 0 && !s.next.IsZero() {
-		lead := min(2*time.Millisecond, s.interval/8)
-		if early := time.Until(s.next) - lead; early > 0 {
-			// Bounds is also read by the input path. Don't hold its lock
-			// while waiting for the frame rate budget.
-			s.mu.Unlock()
-			start := time.Now()
-			time.Sleep(min(early, wait))
-			wait -= time.Since(start)
-			s.mu.Lock()
-		}
-	}
 	defer s.mu.Unlock()
 	if s.native == nil {
 		return nil, false, fmt.Errorf("capture closed")
@@ -128,16 +114,6 @@ func (s *windowsSource) Capture(wait time.Duration) (*Frame, bool, error) {
 		if age := time.Duration(C.capture_now_100ns()-image.present) * 100; age >= 0 && age < time.Second {
 			s.frame.Time = time.Now().Add(-age)
 		}
-	}
-	if s.interval > 0 && hr == 0 {
-		stamp := s.frame.Time
-		if stamp.IsZero() || time.Since(stamp) > s.interval {
-			stamp = time.Now()
-		}
-		if s.next.IsZero() || stamp.Sub(s.next) >= s.interval {
-			s.next = stamp
-		}
-		s.next = s.next.Add(s.interval)
 	}
 	return &s.frame, hr == 0, nil
 }
@@ -206,8 +182,8 @@ func cbool(b bool) C.int {
 	return 0
 }
 func (s *windowsSource) Bounds() image.Rectangle {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.boundsMu.Lock()
+	defer s.boundsMu.Unlock()
 	return s.bounds
 }
 func (s *windowsSource) WindowID() uint64 { return s.id }

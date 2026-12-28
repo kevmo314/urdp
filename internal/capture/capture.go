@@ -56,6 +56,13 @@ type Source interface {
 	Close() error
 }
 
+// EventDriven reports whether Capture waits for changes. Check after each
+// capture because a native source can fall back to polling at runtime.
+func EventDriven(src Source) bool {
+	s, ok := src.(interface{ EventDriven() bool })
+	return ok && s.EventDriven()
+}
+
 // Window describes a capturable top-level window.
 type Window struct {
 	ID    uint64 `json:"id"`

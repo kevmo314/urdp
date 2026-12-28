@@ -13,7 +13,7 @@ static NSCondition *updates(void) {
   });
   return condition;
 }
-static void notifyUpdate(void) {
+void ur_notify_update(void) {
   NSCondition *c = updates();
   [c lock];
   generation++;
@@ -54,7 +54,7 @@ void ur_wait(uint64_t previous, double seconds) {
 @property uint32_t windowID;
 @property SCStreamConfiguration *configuration;
 @property CGFloat scale;
-@property BOOL closed;
+@property BOOL closed, interrupted;
 @property BOOL gpu;
 @property BOOL heldLocked;
 @end
@@ -63,7 +63,7 @@ void ur_wait(uint64_t previous, double seconds) {
   [self.condition lock];
   self.failure = error.localizedDescription;
   [self.condition broadcast];
-  notifyUpdate();
+  ur_notify_update();
   [self.condition unlock];
 }
 - (void)stream:(SCStream *)stream
@@ -93,7 +93,7 @@ void ur_wait(uint64_t previous, double seconds) {
   NSNumber *shown = attachments.firstObject[SCStreamFrameInfoDisplayTime];
   self.pendingTime = shown ? shown.unsignedLongLongValue : mach_absolute_time();
   [self.condition broadcast];
-  notifyUpdate();
+  ur_notify_update();
   [self.condition unlock];
 }
 @end
@@ -262,7 +262,7 @@ void *ur_open(uint32_t window, int display, char **err) {
       if (mode)
         CGDisplayModeRelease(mode);
     }
-    cfg.minimumFrameInterval = CMTimeMake(1, 120);
+    cfg.minimumFrameInterval = kCMTimeZero;
     cfg.queueDepth = 3;
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     // Encoders tag BT.709 (sRGB primaries); have SCK convert to sRGB and, in
@@ -345,6 +345,13 @@ int ur_gpu_output(void *ptr, int enabled, char **err) {
     return 0;
   }
 }
+void ur_interrupt_capture(void *ptr) {
+  URCapture *s = (__bridge URCapture *)ptr;
+  [s.condition lock];
+  s.interrupted = YES;
+  [s.condition signal];
+  [s.condition unlock];
+}
 // Returns -2 when a window disappears, -1 on error, 0 on timeout, 1 on change.
 int ur_frame(void *ptr, double wait, void **pixels, void **gpu, int *width,
              int *height, int *stride, double *bounds, double *age,
@@ -383,9 +390,10 @@ int ur_frame(void *ptr, double wait, void **pixels, void **gpu, int *width,
     }
     [s.condition lock];
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:MAX(0, wait)];
-    while (!s.pending && !s.failure && wait > 0)
+    while (!s.pending && !s.failure && !s.interrupted && wait > 0)
       if (![s.condition waitUntilDate:deadline])
         break;
+    s.interrupted = NO;
     if (s.failure) {
       *err = strdup(s.failure.UTF8String);
       [s.condition unlock];

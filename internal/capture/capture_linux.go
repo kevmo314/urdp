@@ -2,6 +2,9 @@ package capture
 
 /*
 #cgo pkg-config: x11 xext xcomposite xdamage xfixes xrandr
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -13,6 +16,8 @@ package capture
 #include <X11/extensions/Xrandr.h>
 #include <errno.h>
 #include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <time.h>
 
 #cgo nvgl vadri3 xpresent CFLAGS: -DURDP_PRESENT
@@ -36,9 +41,9 @@ typedef struct {
 	int x, y;   // position of target in root coordinates
 	int cx, cy, cw, ch; // crop of the root window (one monitor); cw == 0 for none
 	Damage damage;
-	int damage_event;
+	int damage_event, wake;
 	int present_opcode;
-	int64_t present_us, next_us, interval_us;
+	int64_t present_us;
 	XSyncFence fence;
 	Pixmap gpu_pix; // server-side, never mapped into CPU memory
 	// With MIT-SHM pixmaps, damaged areas are copied server-side straight
@@ -134,9 +139,12 @@ static grabber *grabber_open(unsigned long win) {
 	if (!XShmQueryExtension(dpy)) { XCloseDisplay(dpy); return NULL; }
 	grabber *g = calloc(1, sizeof(grabber));
 	if (!g) { XCloseDisplay(dpy); return NULL; }
+	g->wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (g->wake < 0) { free(g); XCloseDisplay(dpy); return NULL; }
 	g->dpy = dpy;
 	g->win = win;
 	g->target = win ? win : DefaultRootWindow(dpy);
+	XSelectInput(dpy, g->target, StructureNotifyMask);
 	if (win) {
 		int ev, er;
 		// Redirecting keeps an off-screen copy of the window so obscured
@@ -172,7 +180,7 @@ static int64_t now_us(void) {
 // A root drawable does not receive every child's presents. Keep XDamage
 // as the wakeup for those updates and for non-Present drawing.
 static void grabber_event(grabber *g, XEvent *e, int *damaged) {
-	if (e->type == g->damage_event) *damaged = 1;
+	if (e->type == g->damage_event || e->type == ConfigureNotify || e->type == DestroyNotify || e->type == UnmapNotify) *damaged = 1;
 #ifdef URDP_PRESENT
 	if (e->type != GenericEvent || !g->present_opcode ||
 		e->xcookie.extension != g->present_opcode || e->xcookie.evtype != PresentCompleteNotify ||
@@ -192,24 +200,19 @@ static int64_t presentation_age(grabber *g) {
 	return g->present_us && age >= 0 && age < 1000000 ? age : -1;
 }
 
-// Wait immediately for producer events. Only sleep for the frame cap if
-// an update arrives early, coalescing later draws before the actual grab.
+// A keyframe request or shutdown interrupts the same wait as XDamage.
 static int grabber_wait(grabber *g, int64_t timeout_us) {
 	g->present_us = 0;
 	if (!g->damage) return 1;
 	int64_t deadline = now_us() + timeout_us;
-	// Keep a bounded tolerance for display jitter, without allowing
-	// repeated early frames to increase the configured average rate.
-	int64_t slack = g->interval_us / 8;
-	if (slack > 1500) slack = 1500;
-	int damaged = 0, synced = 0, waited = 0;
+	int damaged = 0, synced = 0;
 	for (;;) {
 		while (XPending(g->dpy)) {
 			XEvent e;
 			XNextEvent(g->dpy, &e);
 			grabber_event(g, &e, &damaged);
 		}
-		int64_t now = now_us(), until = deadline;
+		int64_t now = now_us();
 		if (damaged) {
 			// Damage and Present completion for one drawing operation
 			// can arrive in separate socket reads.
@@ -218,31 +221,17 @@ static int grabber_wait(grabber *g, int64_t timeout_us) {
 				synced = 1;
 				continue;
 			}
-			// A fresh update after blocking on an idle drawable can be
-			// out of phase with our timer after a stall. Borrow up to one
-			// slot without advancing the clock origin. Continuous drawing
-			// still coalesces, and the next deadline charges the slot.
-			int64_t early = waited ? g->interval_us : slack;
-			if (!g->interval_us || !timeout_us || now >= g->next_us - early) break;
-			// Above the cap, keep draining presents for the most recent
-			// frame. If the producer stops, still deliver its last update.
-			int64_t limit = g->next_us + (g->present_us ? slack : 0);
-			if (limit < until) until = limit;
+			break;
 		}
-		if (now >= until) break;
-		struct pollfd p = { ConnectionNumber(g->dpy), POLLIN, 0 };
-		int result = poll(&p, 1, (until - now + 999) / 1000);
+		if (now >= deadline) break;
+		struct pollfd p[] = {{ConnectionNumber(g->dpy), POLLIN, 0}, {g->wake, POLLIN, 0}};
+		// Preserve sub-millisecond deadlines while waiting for XDamage.
+		int64_t left = deadline - now;
+		struct timespec timeout = {left / 1000000, (left % 1000000) * 1000};
+		int result = ppoll(p, 2, &timeout, NULL);
+		if (result > 0 && p[1].revents) { eventfd_t n; eventfd_read(g->wake, &n); break; }
 		if (result < 0 && errno == EINTR) continue;
 		if (result <= 0) break;
-		if (!damaged && now_us() - now >= 1000) waited = 1;
-	}
-	if (damaged && g->interval_us) {
-		int64_t now = now_us(), base = g->present_us;
-		if (base > now || base < now - g->interval_us) base = now;
-		// Preserve phase across a late wakeup. After a missed slot or
-		// an idle period, start a fresh cadence instead of catching up.
-		if (g->next_us <= base - g->interval_us || !timeout_us) g->next_us = base;
-		g->next_us += g->interval_us;
 	}
 	// Clear before grabbing, so drawing that lands mid-grab re-arms the
 	// notification instead of being lost. Keep what was damaged so only
@@ -264,7 +253,8 @@ static void grabber_close(grabber *g) {
 	if (g->rects) free(g->rects);
 	if (g->damage) XDamageDestroy(g->dpy, g->damage);
 	if (g->win) XCompositeUnredirectWindow(g->dpy, g->win, CompositeRedirectAutomatic);
-	XCloseDisplay(g->dpy);
+	close(g->wake);
+ XCloseDisplay(g->dpy);
 	free(g);
 }
 
@@ -577,17 +567,12 @@ func windowIcon(id uint64, size int) (image.Image, error) {
 	return img, nil
 }
 
-// SetFrameInterval lets the pipeline wait directly on X11, keeping the
-// configured FPS as a ceiling. Polling sources still need the server timer.
-func (s *x11Source) SetFrameInterval(interval time.Duration) bool {
+func (s *x11Source) Wake() { C.eventfd_write(s.g.wake, 1) }
+
+func (s *x11Source) EventDriven() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.g == nil || s.g.damage == 0 {
-		return false
-	}
-	s.g.interval_us = C.int64_t(interval.Microseconds())
-	s.g.next_us = 0
-	return true
+	return s.g != nil && (s.g.damage != 0 || s.vk.conn != nil)
 }
 
 func (s *x11Source) stamp() {
@@ -607,7 +592,7 @@ func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.gpu && !s.vk.disabled && s.vk.dir != "" && s.win != 0 {
-		if f, ok := s.vk.read(wait, time.Duration(s.g.interval_us)*time.Microsecond, int(s.g.w), int(s.g.h), func(win uint32) bool { return C.matches_window(s.g, C.Window(win)) != 0 }); ok {
+		if f, ok := s.vk.read(min(wait, 250*time.Millisecond), int(s.g.w), int(s.g.h), func(win uint32) bool { return C.matches_window(s.g, C.Window(win)) != 0 }); ok {
 			if f == nil {
 				return &Frame{Pending: true}, false, nil
 			}
