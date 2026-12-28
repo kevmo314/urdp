@@ -32,7 +32,6 @@ import (
 type DarwinPixelBuffer struct{ Pointer unsafe.Pointer }
 
 type darwinSource struct {
-	pace   framePacer
 	mu     sync.Mutex
 	native unsafe.Pointer
 	id     uint64
@@ -102,16 +101,11 @@ func openDarwin(id uint64, display int) (Source, error) {
 	s.first = true
 	return s, nil
 }
-func (s *darwinSource) SetFrameInterval(interval time.Duration) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.pace.reset(interval)
-}
+func (*darwinSource) EventDriven() bool { return true }
 
 func (s *darwinSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	wait = s.pace.wait(&s.mu, wait)
 	if s.native == nil {
 		return nil, false, errors.New("capture closed")
 	}
@@ -143,9 +137,6 @@ func (s *darwinSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	}
 	changed := n > 0 || s.first
 	s.first = false
-	if changed {
-		s.pace.advance(s.frame.Time, time.Now())
-	}
 	return &s.frame, changed, nil
 }
 
@@ -200,7 +191,6 @@ func windowIcon(id uint64, size int) (image.Image, error) {
 // stitched at one pixel per global point, including gaps and negative origins.
 // This deliberately downsamples Retina displays to align mixed-scale monitors.
 type darwinDesktop struct {
-	pace    framePacer
 	mu      sync.Mutex
 	sources []Source
 	bounds  image.Rectangle
@@ -233,16 +223,11 @@ func openDesktop() (Source, error) {
 	s.frame.Pix = make([]byte, s.frame.Stride*s.frame.Height)
 	return s, nil
 }
-func (s *darwinDesktop) SetFrameInterval(interval time.Duration) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.pace.reset(interval)
-}
+func (*darwinDesktop) EventDriven() bool { return true }
 
 func (s *darwinDesktop) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	wait = s.pace.wait(&s.mu, wait)
 	if len(s.sources) == 0 {
 		return nil, false, errors.New("capture closed")
 	}
@@ -275,9 +260,6 @@ func (s *darwinDesktop) Capture(wait time.Duration) (*Frame, bool, error) {
 		}
 		if changed || !time.Now().Before(deadline) {
 			s.first = false
-			if changed {
-				s.pace.advance(s.frame.Time, time.Now())
-			}
 			return &s.frame, changed, nil
 		}
 		C.ur_wait(generation, C.double(time.Until(deadline).Seconds()))

@@ -47,7 +47,7 @@ func TestVulkanFrameLease(t *testing.T) {
 			ack <- e == nil && n == 1 && data[0] == 2
 		}()
 		match := func(w uint32) bool { return w == 7 }
-		f, ok := reader.read(time.Second, 0, 32, 32, match)
+		f, ok := reader.read(time.Second, 32, 32, match)
 		if ok != (window == 7) {
 			t.Fatalf("window %d accepted=%v", window, ok)
 		}
@@ -59,7 +59,7 @@ func TestVulkanFrameLease(t *testing.T) {
 			if _, e := unix.FcntlInt(uintptr(b.FD), unix.F_GETFD, 0); e != nil {
 				t.Fatal(e)
 			}
-			reader.read(time.Second, 0, 32, 32, match)
+			reader.read(time.Second, 32, 32, match)
 		}
 		if got := <-ack; got != ok {
 			t.Fatal("wrong acknowledgement", got)

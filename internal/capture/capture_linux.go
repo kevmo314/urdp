@@ -41,7 +41,7 @@ typedef struct {
 	Damage damage;
 	int damage_event;
 	int present_opcode;
-	int64_t present_us, next_us, interval_us;
+	int64_t present_us;
 	XSyncFence fence;
 	Pixmap gpu_pix; // server-side, never mapped into CPU memory
 	// With MIT-SHM pixmaps, damaged areas are copied server-side straight
@@ -201,11 +201,7 @@ static int grabber_wait(grabber *g, int64_t timeout_us) {
 	g->present_us = 0;
 	if (!g->damage) return 1;
 	int64_t deadline = now_us() + timeout_us;
-	// Keep a bounded tolerance for display jitter, without allowing
-	// repeated early frames to increase the configured average rate.
-	int64_t slack = g->interval_us / 8;
-	if (slack > 1500) slack = 1500;
-	int damaged = 0, synced = 0, waited = 0;
+	int damaged = 0, synced = 0;
 	for (;;) {
 		while (XPending(g->dpy)) {
 			XEvent e;
@@ -221,16 +217,7 @@ static int grabber_wait(grabber *g, int64_t timeout_us) {
 				synced = 1;
 				continue;
 			}
-			// A fresh update after blocking on an idle drawable can be
-			// out of phase with our timer after a stall. Borrow up to one
-			// slot without advancing the clock origin. Continuous drawing
-			// still coalesces, and the next deadline charges the slot.
-			int64_t early = waited ? g->interval_us : slack;
-			if (!g->interval_us || !timeout_us || now >= g->next_us - early) break;
-			// Above the cap, keep draining presents for the most recent
-			// frame. If the producer stops, still deliver its last update.
-			int64_t limit = g->next_us + (g->present_us ? slack : 0);
-			if (limit < until) until = limit;
+			break;
 		}
 		if (now >= until) break;
 		struct pollfd p = { ConnectionNumber(g->dpy), POLLIN, 0 };
@@ -240,15 +227,6 @@ static int grabber_wait(grabber *g, int64_t timeout_us) {
 		int result = ppoll(&p, 1, &timeout, NULL);
 		if (result < 0 && errno == EINTR) continue;
 		if (result <= 0) break;
-		if (!damaged && now_us() - now >= 1000) waited = 1;
-	}
-	if (damaged && g->interval_us) {
-		int64_t now = now_us(), base = g->present_us;
-		if (base > now || base < now - g->interval_us) base = now;
-		// Preserve phase across a late wakeup. After a missed slot or
-		// an idle period, start a fresh cadence instead of catching up.
-		if (g->next_us <= base - g->interval_us || !timeout_us) g->next_us = base;
-		g->next_us += g->interval_us;
 	}
 	// Clear before grabbing, so drawing that lands mid-grab re-arms the
 	// notification instead of being lost. Keep what was damaged so only
@@ -583,17 +561,10 @@ func windowIcon(id uint64, size int) (image.Image, error) {
 	return img, nil
 }
 
-// SetFrameInterval lets the pipeline wait directly on X11, keeping the
-// configured FPS as a ceiling. Polling sources still need the server timer.
-func (s *x11Source) SetFrameInterval(interval time.Duration) bool {
+func (s *x11Source) EventDriven() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.g == nil || s.g.damage == 0 {
-		return false
-	}
-	s.g.interval_us = C.int64_t(interval.Microseconds())
-	s.g.next_us = 0
-	return true
+	return s.g != nil && (s.g.damage != 0 || s.vk.conn != nil)
 }
 
 func (s *x11Source) stamp() {
@@ -613,7 +584,7 @@ func (s *x11Source) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.gpu && !s.vk.disabled && s.vk.dir != "" && s.win != 0 {
-		if f, ok := s.vk.read(wait, time.Duration(s.g.interval_us)*time.Microsecond, int(s.g.w), int(s.g.h), func(win uint32) bool { return C.matches_window(s.g, C.Window(win)) != 0 }); ok {
+		if f, ok := s.vk.read(wait, int(s.g.w), int(s.g.h), func(win uint32) bool { return C.matches_window(s.g, C.Window(win)) != 0 }); ok {
 			if f == nil {
 				return &Frame{Pending: true}, false, nil
 			}

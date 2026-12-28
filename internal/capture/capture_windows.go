@@ -23,8 +23,6 @@ type windowsSource struct {
 	id     uint64
 	bounds image.Rectangle
 	frame  Frame
-
-	pace framePacer
 }
 
 func captureError(op string, hr C.long) error {
@@ -61,18 +59,15 @@ func (s *windowsSource) resize() error {
 	return nil
 }
 
-// SetFrameInterval aligns the next acquisition to the last DXGI or WGC
-// presentation. Enter the OS wait slightly early so the compositor wakes
-// capture directly, without accumulating timer overshoot frame by frame.
-func (s *windowsSource) SetFrameInterval(interval time.Duration) bool {
+// WGC can fall back to synchronous GDI after a device failure.
+func (s *windowsSource) EventDriven() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pace.reset(interval)
+	return s.native != nil && C.capture_event_driven(s.native) != 0
 }
 
 func (s *windowsSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	s.mu.Lock()
-	wait = s.pace.wait(&s.mu, wait)
 	defer s.mu.Unlock()
 	if s.native == nil {
 		return nil, false, fmt.Errorf("capture closed")
@@ -114,9 +109,6 @@ func (s *windowsSource) Capture(wait time.Duration) (*Frame, bool, error) {
 		if age := time.Duration(C.capture_now_100ns()-image.present) * 100; age >= 0 && age < time.Second {
 			s.frame.Time = time.Now().Add(-age)
 		}
-	}
-	if hr == 0 {
-		s.pace.advance(s.frame.Time, time.Now())
 	}
 	return &s.frame, hr == 0, nil
 }

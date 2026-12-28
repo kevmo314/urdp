@@ -651,6 +651,9 @@ static HRESULT texture_frame(capture_native *s, ID3D11Texture2D *texture, const 
 }
 static HRESULT composite_frame(capture_native *s, unsigned int timeout_ms);
 static long frame(capture_native *s, capture_image *image, unsigned int timeout_ms);
+int capture_event_driven(capture_native *s) {
+    return !s->hwnd || s->wgc != NULL;
+}
 long capture_frame(capture_native *s, capture_image *image, unsigned int timeout_ms) {
     // DuplicateOutput and GDI only see the calling thread's desktop. Joining
     // the input desktop for each frame means a switch to Winlogon (UAC's

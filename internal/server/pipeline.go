@@ -250,12 +250,13 @@ func (p *pipeline) run() {
 	}()
 
 	interval := time.Second / time.Duration(p.opts.FPS)
-	sourcePaced := false
-	if src, ok := p.src.(interface{ SetFrameInterval(time.Duration) bool }); ok {
-		sourcePaced = src.SetFrameInterval(interval)
-	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	var wake <-chan time.Time
+	delay := func(d time.Duration) {
+		timer.Reset(d)
+		wake = timer.C
+	}
 	start := time.Now()
 	kbps := p.opts.BitrateKbps
 	lastRate := start
@@ -326,11 +327,10 @@ func (p *pipeline) run() {
 	tally := func() {
 		if elapsed := time.Since(countStart); elapsed >= time.Second {
 			res.observeFPS(counts.Sent, elapsed)
-			if next := p.captureInterval(time.Now()); next != interval {
-				interval = next
-				deadline = time.Time{}
-				if src, ok := p.src.(interface{ SetFrameInterval(time.Duration) bool }); ok {
-					sourcePaced = src.SetFrameInterval(interval)
+			if !capture.EventDriven(p.src) {
+				if next := p.captureInterval(time.Now()); next != interval {
+					interval = next
+					deadline = time.Time{}
 				}
 			}
 			if n := float64(counts.Sent - 1); n > 0 {
@@ -346,22 +346,43 @@ func (p *pipeline) run() {
 	}
 
 	for {
-		select {
-		case <-p.stop:
-			return
-		case <-timer.C:
+		if wake != nil {
+			select {
+			case <-p.stop:
+				return
+			case <-wake:
+			}
+			wake = nil
+		} else {
+			select {
+			case <-p.stop:
+				return
+			default:
+			}
 		}
 
-		// Sources that block in Capture until the screen updates hand
-		// frames over the moment they're presented; the timer below only
-		// enforces the frame-rate cap after a frame has been produced.
+		// Only pull when both stages have capacity. During Encode or a network
+		// stall the native capture queue replaces stale pictures with fresh ones.
 		tally()
 		if pendingFormat {
 			applyCapture()
 			pendingFormat = false
 		}
+		if !probing && p.link == nil {
+			if drained := p.networkBusy(); drained != nil {
+				// Recheck membership if a viewer disconnects with packets in flight.
+				timer.Reset(50 * time.Millisecond)
+				select {
+				case <-p.stop:
+					return
+				case <-drained:
+				case <-timer.C:
+				}
+				continue
+			}
+		}
 		if !probing && p.link != nil && !p.link.ready() {
-			timer.Reset(2 * time.Millisecond)
+			delay(2 * time.Millisecond)
 			continue
 		}
 		captureStart := time.Now()
@@ -375,21 +396,18 @@ func (p *pipeline) run() {
 		if err != nil {
 			log.Printf("source %s: capture: %v", p.id, err)
 			counts.CaptureErrors++
-			timer.Reset(interval)
+			delay(interval)
 			continue
+		}
+		if !capture.EventDriven(p.src) {
+			deadline = nextCapture(deadline, captureStart, t0, interval)
+			delay(time.Until(deadline))
 		}
 		// Nothing new on screen: send nothing rather than re-encode an
 		// identical picture, unless a viewer needs a keyframe.
 		if !changed && (f.Pending || (enc != nil && !p.keyframe.Load() && (p.link == nil || !p.link.recovering()))) {
 			counts.Unchanged++
-			timer.Reset(0)
 			continue
-		}
-		if sourcePaced {
-			timer.Reset(0)
-		} else {
-			deadline = nextCapture(deadline, captureStart, t0, interval)
-			timer.Reset(time.Until(deadline))
 		}
 		t1 := time.Now()
 
@@ -444,9 +462,9 @@ func (p *pipeline) run() {
 				enc = nil
 				if errors.Is(err, encoder.ErrHardwareBusy) {
 					// On a codec switch the old peer may still be closing.
-					timer.Reset(250 * time.Millisecond)
+					delay(250 * time.Millisecond)
 				} else {
-					timer.Reset(time.Second)
+					delay(time.Second)
 				}
 				continue
 			}
@@ -499,9 +517,8 @@ func (p *pipeline) run() {
 			}
 		}
 
-		// Stamp the frame with when it was on screen when the source says
-		// (the grab can lag that by up to an interval of pacing), kept
-		// increasing by enough that no two frames share an RTP timestamp.
+		// Prefer the presentation time. Keep RTP timestamps increasing even
+		// when two captures report the same presentation.
 		stamp := t0
 		if !f.Time.IsZero() && f.Time.Before(t0) && t0.Sub(f.Time) < time.Second {
 			stamp = f.Time

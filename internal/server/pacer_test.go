@@ -180,3 +180,51 @@ func TestPacerKeepsUpWithEncoder(t *testing.T) {
 		t.Errorf("packets wait %v after a second", d)
 	}
 }
+
+func TestNetworkBusyUntilFrameDrains(t *testing.T) {
+	pacer := newVideoPacer(10000000)
+	i, err := pacer.NewInterceptor("blocked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer i.Close()
+	p := &pipeline{viewers: map[*session]*viewerRate{}}
+	p.opts.BitrateKbps = 10000
+	p.addViewer(nil, &repairBWE{pacer: pacer})
+	release := make(chan struct{})
+	defer close(release)
+	blocked := make(chan struct{}, 1)
+	video := i.BindLocalStream(&interceptor.StreamInfo{MimeType: "video/H264"}, interceptor.RTPWriterFunc(func(h *rtp.Header, b []byte, _ interceptor.Attributes) (int, error) {
+		if h.Marker {
+			blocked <- struct{}{}
+			<-release
+		}
+		return len(b), nil
+	}))
+	if p.networkBusy() != nil {
+		t.Fatal("empty queue blocked capture")
+	}
+	for _, marker := range []bool{false, true} {
+		if _, err := video.Write(&rtp.Header{Marker: marker}, []byte{1}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("frame did not reach writer")
+	}
+	drained := p.networkBusy()
+	if drained == nil {
+		t.Fatal("capture admitted with a blocked frame")
+	}
+	release <- struct{}{}
+	select {
+	case <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("no drain notification")
+	}
+	if p.networkBusy() != nil {
+		t.Fatal("did not resume after last packet")
+	}
+}

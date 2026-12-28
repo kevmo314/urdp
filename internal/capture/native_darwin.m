@@ -262,7 +262,7 @@ void *ur_open(uint32_t window, int display, char **err) {
       if (mode)
         CGDisplayModeRelease(mode);
     }
-    cfg.minimumFrameInterval = CMTimeMake(1, 120);
+    cfg.minimumFrameInterval = kCMTimeZero;
     cfg.queueDepth = 3;
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     // Encoders tag BT.709 (sRGB primaries); have SCK convert to sRGB and, in

@@ -43,13 +43,13 @@ func vulkanDir() string {
 }
 
 type vkReader struct {
-	disabled                      bool
-	dir                           string
-	conn                          *net.UnixConn
-	frame                         *VulkanBuffer
-	id                            uint64
-	nextBounds, retry, next, last time.Time
-	window                        uint32
+	disabled                bool
+	dir                     string
+	conn                    *net.UnixConn
+	frame                   *VulkanBuffer
+	id                      uint64
+	nextBounds, retry, last time.Time
+	window                  uint32
 }
 
 func (r *vkReader) close() {
@@ -64,7 +64,7 @@ func (r *vkReader) close() {
 	r.retry = time.Now().Add(time.Second)
 }
 
-func (r *vkReader) read(wait, interval time.Duration, w, h int, accepts func(uint32) bool) (*Frame, bool) {
+func (r *vkReader) read(wait time.Duration, w, h int, accepts func(uint32) bool) (*Frame, bool) {
 	if r.dir == "" || time.Now().Before(r.retry) {
 		return nil, false
 	}
@@ -78,7 +78,6 @@ func (r *vkReader) read(wait, interval time.Duration, w, h int, accepts func(uin
 		r.id = vkGeneration.Add(1)
 		r.window = 0
 		r.last = time.Now()
-		r.next = time.Time{}
 	}
 	deadline := time.Now().Add(max(wait, time.Millisecond))
 	// Return credit early. Sleeping until the deadline before requesting
@@ -145,13 +144,6 @@ func (r *vkReader) read(wait, interval time.Duration, w, h int, accepts func(uin
 		if r.waiting() {
 			continue // a newer frame is ready
 		}
-		if wait > 0 && stamp(40).Before(r.next.Add(-min(3*time.Millisecond, interval/4))) && time.Now().Before(deadline) {
-			continue
-		}
-		if r.next.Before(now.Add(-interval)) {
-			r.next = now
-		}
-		r.next = r.next.Add(interval)
 		return &Frame{Width: w, Height: h, GPU: *r.frame, Time: stamp(40)}, true
 	}
 }

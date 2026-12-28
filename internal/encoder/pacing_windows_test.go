@@ -44,17 +44,10 @@ func TestWindowsPresentPacing(t *testing.T) {
 		t.Fatal(err)
 	}
 	const interval = time.Second / 60
-	paced := false
-	if s, ok := src.(interface{ SetFrameInterval(time.Duration) bool }); ok {
-		paced = s.SetFrameInterval(interval)
-	}
-	timer := time.NewTimer(0)
-	defer timer.Stop()
 	var age, encode, total []time.Duration
 	start := time.Now()
 	count := 0
 	for time.Since(start) < 4*time.Second {
-		<-timer.C
 		a := time.Now()
 		f, changed, err := src.Capture(interval)
 		b := time.Now()
@@ -62,17 +55,7 @@ func TestWindowsPresentPacing(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !changed || f.GPU == nil {
-			timer.Reset(0)
 			continue
-		}
-		if paced {
-			timer.Reset(0)
-		} else {
-			grabbed := a
-			if g := b.Add(-interval / 4); g.After(grabbed) {
-				grabbed = g
-			}
-			timer.Reset(interval - time.Since(grabbed))
 		}
 		data, _, err := enc.Encode(f, b.Sub(start).Milliseconds(), count == 0)
 		end := time.Now()
@@ -87,7 +70,7 @@ func TestWindowsPresentPacing(t *testing.T) {
 		encode = append(encode, end.Sub(b))
 		total = append(total, end.Sub(f.Time))
 	}
-	t.Logf("%v, source paced %v, %d frames in %v", r, paced, count, time.Since(start))
+	t.Logf("%v, event driven %v, %d frames in %v", r, capture.EventDriven(src), count, time.Since(start))
 	if len(total) == 0 {
 		t.Skip("no timestamped motion")
 	}
