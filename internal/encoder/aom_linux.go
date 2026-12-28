@@ -29,7 +29,7 @@ static void aenc_rate(aom_codec_enc_cfg_t *c, int kbps) {
 	c->rc_buf_optimal_sz = 90;
 }
 
-static aenc *aenc_open(int ten, int srgb, int w, int h, int fps, int kbps, int threads, int speed,
+static aenc *aenc_open(int full, int ten, int srgb, int w, int h, int fps, int kbps, int threads, int speed,
 		uint8_t *y, int ys, uint8_t *u, uint8_t *v, int cs, const char **err) {
 	aom_codec_iface_t *iface = aom_codec_av1_cx();
 	aenc *e = calloc(1, sizeof *e);
@@ -49,7 +49,7 @@ static aenc *aenc_open(int ten, int srgb, int w, int h, int fps, int kbps, int t
 	c->g_threads = threads;
 	c->g_lag_in_frames = 0;
 	c->g_pass = AOM_RC_ONE_PASS;
-	c->g_profile = 0;
+	c->g_profile = full;
 	c->rc_end_usage = AOM_CBR;
 	c->rc_dropframe_thresh = 0; // never drop: one in, one out
 	c->rc_resize_mode = 0;
@@ -92,7 +92,7 @@ static aenc *aenc_open(int ten, int srgb, int w, int h, int fps, int kbps, int t
 	aom_codec_control(x, AV1E_SET_TRANSFER_CHARACTERISTICS, srgb ? AOM_CICP_TC_SRGB : AOM_CICP_TC_BT_709);
 	aom_codec_control(x, AV1E_SET_MATRIX_COEFFICIENTS, AOM_CICP_MC_BT_709);
 	aom_codec_control(x, AV1E_SET_COLOR_RANGE, AOM_CR_STUDIO_RANGE);
-	aom_img_wrap(&e->img, ten ? AOM_IMG_FMT_I42016 : AOM_IMG_FMT_I420, w, h, 1, y);
+	aom_img_wrap(&e->img, full ? (ten ? AOM_IMG_FMT_I44416 : AOM_IMG_FMT_I444) : (ten ? AOM_IMG_FMT_I42016 : AOM_IMG_FMT_I420), w, h, 1, y);
 	e->img.bit_depth = ten ? 10 : 8;
 	e->img.planes[AOM_PLANE_Y] = y;
 	e->img.planes[AOM_PLANE_U] = u;
@@ -149,7 +149,7 @@ import (
 )
 
 func init() {
-	Register(Backend{Name: "aom-av1", TenBit: C.aom_codec_get_caps(C.aom_codec_av1_cx())&C.AOM_CODEC_CAP_HIGHBITDEPTH != 0, Codec: AV1, New: func(w, h int, o Options) (Encoder, error) { return newAOM(w, h, o) }})
+	Register(Backend{Name: "aom-av1", FullChroma: true, TenBit: C.aom_codec_get_caps(C.aom_codec_av1_cx())&C.AOM_CODEC_CAP_HIGHBITDEPTH != 0, Codec: AV1, New: func(w, h int, o Options) (Encoder, error) { return newAOM(w, h, o) }})
 }
 
 type aomEncoder struct {
@@ -167,9 +167,9 @@ func newAOM(w, h int, o Options) (*aomEncoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	pic := newPlanar(w, h, o.TenBit)
+	pic := newYUV(w, h, o.TenBit, o.FullChroma)
 	var cerr *C.char
-	e := C.aenc_open(cbool(o.TenBit), cbool(o.SRGB), C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(min(runtime.NumCPU(), 8)), 10,
+	e := C.aenc_open(cbool(o.FullChroma), cbool(o.TenBit), cbool(o.SRGB), C.int(w), C.int(h), C.int(o.FPS), C.int(o.BitrateKbps), C.int(min(runtime.NumCPU(), 8)), 10,
 		(*C.uint8_t)(unsafe.Pointer(&pic.Y[0])), C.int(pic.YStride),
 		(*C.uint8_t)(unsafe.Pointer(&pic.U[0])), (*C.uint8_t)(unsafe.Pointer(&pic.V[0])), C.int(pic.CStride), &cerr)
 	if e == nil {

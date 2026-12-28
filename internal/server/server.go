@@ -455,6 +455,7 @@ func (s *Server) acquire(id string, format videoFormat, link *frameLink) (*pipel
 	key := id + "@" + format.name()
 	opts := s.cfg.Encoder
 	opts.TenBit = format.ten
+	opts.FullChroma = format.full
 	if link != nil {
 		key += "#" + rand.Text()
 		opts.KeyintSeconds = 3600 // the link asks when it needs one
@@ -583,7 +584,8 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 		cfg.linkChannel = true
 	}
 	var p *pipeline
-	for allowTen := true; ; allowTen = false {
+	allowTen := true
+	for {
 		format := s.selectVideo(codec, offered, link != nil, allowTen)
 		if format.codec == "" {
 			if link != nil {
@@ -599,9 +601,14 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			}
 			return nil, fmt.Errorf("open source %q: %w", id, err)
 		}
-		if format.ten && !p.confirmTenBit() {
+		if (format.ten || format.full) && !p.confirmProfile() {
 			s.release(p)
-			log.Printf("source %s: %s unavailable, trying 8-bit", id, format.name())
+			if format.full {
+				offered = slices.DeleteFunc(offered, func(name string) bool { return name == format.name() })
+			} else {
+				allowTen = false
+			}
+			log.Printf("source %s: %s unavailable, trying next format", id, format.name())
 			continue
 		}
 		cfg.videoFormat = format

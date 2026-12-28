@@ -220,7 +220,7 @@ async function negotiate(pc, run) {
   codecWarning = !transport && ['AV1', 'H264', 'H265', 'VP8', 'VP9'].includes(requested) && !offered.includes(requested)
     ? `Browser did not offer ${requested}. Using auto.` : '';
   document.getElementById('codec-warning').textContent = codecWarning;
-  const linkQuery = transport ? `&transport=${transport}&decodes=${await decodableCodecs()}` : '';
+  const linkQuery = transport ? `&transport=${transport}&decodes=${await decodableCodecs(new URLSearchParams(location.search).get('chroma') === '444')}` : '';
   const res = await fetch(`/api/offer?source=${encodeURIComponent(source)}&codec=${encodeURIComponent(codec)}&cc=${encodeURIComponent(ccEl.value)}${linkQuery}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
