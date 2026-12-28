@@ -21,18 +21,19 @@ update(0.05, 1, busy: true)
 update(0.06, 0, busy: true, accepted: false)
 update(0.07, 0, busy: true)
 precondition(sent.count == 4 && sent.last! == (4, 4, true, false))
-update(0.10, 0)
-update(0.13, 0)
+update(0.10, 0) // repeats the transition
 precondition(sent.count == 5 && sent.last! == (5, 4, false, false))
+update(0.13, 0)
+precondition(sent.count == 6 && sent.last! == (6, 4, false, false))
 update(0.26, 0)
-precondition(sent.count == 5)
+precondition(sent.count == 6)
 update(0.39, 0)
-precondition(sent.last! == (6, 4, false, false))
+precondition(sent.last! == (7, 4, false, false))
 update(0.41, nil, busy: true)
-precondition(sent.last! == (7, 5, true, true))
+precondition(sent.last! == (8, 5, true, true))
 update(0.42, nil)
 update(0.43, 0)
-precondition(sent.last! == (8, 6, true, false))
+precondition(sent.last! == (9, 6, true, false))
 
 let header = "a=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n"
 let base = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n"
@@ -72,6 +73,40 @@ for (time, value) in [(0.0, Float(0)), (0.002, Float(1)), (0.008, Float(0)), (0.
     }
 }
 precondition(edges == [1, 2, 3])
+
+// A transition repeats on every tick at first, then the refresh slows down.
+var repeats = PadSender(index: 0)
+var tap = PadSender.State.neutral
+tap.buttons[0] = 1
+var repeatedAt: [Int] = []
+for tick in 0..<20 {
+    repeats.update(tap, now: Double(tick) / 60, congested: false) { _, _ in
+        repeatedAt.append(tick)
+        return true
+    }
+}
+precondition(repeatedAt.prefix(6) == [0, 1, 2, 3, 4, 5] && repeatedAt.count < 14)
+
+// A button held across a reconnect isn't pressed again until it's released,
+// even if that happens before the new connection opens. Triggers resume.
+tap.buttons[7] = 1
+repeats.update(tap, now: 1, congested: false) { _, _ in true }
+precondition(repeats.held == [0])
+var next = PadSender(index: 0, lost: repeats.held)
+var pressed: [[Float]] = []
+func forward(_ state: PadSender.State, _ now: Double) {
+    next.observe(state)
+    next.update(state, now: now, congested: false) { _, _ in true }
+    pressed.append([next.previous!.buttons[0], next.previous!.buttons[7]])
+}
+forward(tap, 2)
+precondition(next.held == [0])
+forward(.neutral, 2.1)
+forward(tap, 2.2)
+precondition(pressed == [[0, 1], [0, 0], [1, 1]])
+next = PadSender(index: 0, lost: [0])
+next.observe(.neutral)
+precondition(next.held.isEmpty)
 
 var timing = PadTiming()
 let probe = timing.candidate(at: 10)!

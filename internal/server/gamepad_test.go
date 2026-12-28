@@ -135,3 +135,46 @@ func TestGamepadUDPDisconnect(t *testing.T) {
 	g.close() // the viewer left
 	wait(1, 0)
 }
+
+// A button held while the host lets go of everything must not count as
+// pressed twice. Sticks and triggers have no press to repeat, so they resume.
+func TestGamepadHeldAcrossInterruption(t *testing.T) {
+	pad := &fakePad{states: make(chan vdev.GamepadState, 16)}
+	g := &gamepads{open: func() (vdev.Gamepad, error) { return pad, nil }}
+	defer g.close()
+	// apply returns A, B, RT and the left stick after a message.
+	apply := func(msg string) [4]float64 {
+		t.Helper()
+		g.handle([]byte(msg))
+		if len(pad.states) != 1 {
+			t.Fatalf("%s: %d updates, want 1", msg, len(pad.states))
+		}
+		st := <-pad.states
+		return [4]float64{st.Buttons[0], st.Buttons[1], st.Buttons[7], st.Axes[0]}
+	}
+	expect := func(got, want [4]float64) {
+		t.Helper()
+		if got != want {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	expect(apply(`{"i":0,"seq":1,"edge":1,"b":[1,0,0,0,0,0,0,1],"a":[1]}`), [4]float64{1, 0, 1, 1})
+	for range 2 { // disconnected, then restarted
+		g.center()
+		expect([4]float64{(<-pad.states).Buttons[0]}, [4]float64{})
+	}
+	expect(apply(`{"i":0,"seq":2,"edge":1,"b":[1,0,0,0,0,0,0,1],"a":[1]}`), [4]float64{0, 0, 1, 1})
+	expect(apply(`{"i":0,"seq":3,"edge":2,"b":[1,1]}`), [4]float64{0, 1, 0, 0})
+	expect(apply(`{"i":0,"seq":4,"edge":3,"b":[0,1]}`), [4]float64{0, 1, 0, 0})
+	expect(apply(`{"i":0,"seq":5,"edge":4,"b":[1,1]}`), [4]float64{1, 1, 0, 0})
+
+	// A release from before the restart isn't applied, but it still makes the
+	// next press a new one.
+	g.restarted(1)
+	<-pad.states
+	g.handle([]byte(`{"i":0,"seq":6,"edge":5,"b":[0,1]}`))
+	if len(pad.states) != 0 {
+		t.Fatal("applied a state from before the restart")
+	}
+	expect(apply(`{"i":0,"seq":7,"edge":6,"restart":1,"b":[1,1]}`), [4]float64{1, 0, 0, 0})
+}

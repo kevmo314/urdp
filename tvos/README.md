@@ -57,7 +57,7 @@ The host's cursor isn't part of the video, so the app draws it, using the shapes
 
 **Text and Clipboard** lets you type text or paste Unicode through the host clipboard. Copy Host Selection holds the selected text in app memory for reuse with Paste Copied Text. Backgrounding the app clears the copy. tvOS has no shared system clipboard. Original-stream recording remains available in the web client.
 
-Button transitions use a reliable channel alongside frequent gamepad snapshots. The viewer reports playback statistics to the server even when the stats overlay is hidden.
+Button transitions use a reliable channel alongside frequent gamepad snapshots, which repeat each transition for 100ms in case packets are lost. After the connection drops, a button that is still held has to be released before it counts again. Sticks and triggers resume by themselves. The viewer reports playback statistics to the server even when the stats overlay is hidden.
 
 ### Gamepad rumble
 

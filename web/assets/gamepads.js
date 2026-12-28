@@ -81,10 +81,16 @@ export class GamepadForwarder {
       const msg = JSON.stringify([b, a]);
       const changed = msg !== prev?.msg;
       const active = b.some(Boolean) || a.some(Boolean);
-      const refresh = active || now - prev?.changedAt < 150 ? 50 : 250;
+      // Repeat a transition on every poll at first. The next one can't be
+      // applied before it, and SCTP takes long to repeat a lost one.
+      const refresh = now - prev?.transitionAt < 100 ? 10 : active || now - prev?.changedAt < 150 ? 50 : 250;
       if (changed || now - prev.at >= refresh) {
         this.send({ i, b, a }, transition);
-        this.slots[i] = { index: gp.index, keys, msg, at: now, changedAt: changed ? now : prev.changedAt };
+        this.slots[i] = {
+          index: gp.index, keys, msg, at: now,
+          changedAt: changed ? now : prev.changedAt,
+          transitionAt: transition ? now : prev.transitionAt,
+        };
       }
     }
     return 'Sending ' + count + (count === 1 ? ' gamepad.' : ' gamepads.') +

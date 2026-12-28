@@ -31,7 +31,7 @@ test('refresh on change, timeout and reconnect', () => {
   const { devices, poll, sent, channel, buttons, pads } = setup();
   devices.push(pad(0));
   poll();
-  poll(30);
+  poll(5);
   assert.equal(sent.length, 1);
   devices[0].buttons[0].value = 0;
   poll(101);
@@ -112,4 +112,18 @@ test('rumble plays on the pad in the slot, not at its browser index', () => {
     ['dual-rumble', { duration: 800, strongMagnitude: 1, weakMagnitude: 0 }],
     'reset',
   ]);
+});
+
+test('a transition repeats on every poll at first', () => {
+  const { devices, sent, reliable, poll } = setup();
+  devices.push({ ...pad(0), buttons: [{ value: 0 }] });
+  poll();
+  devices[0].buttons[0].value = 1;
+  sent.length = reliable.length = 0;
+  for (let t = 1000; t < 1100; t += 20) poll(t);
+  assert.equal(sent.length, 5);
+  assert.ok(sent.every(m => m.edge === 2 && m.b[0] === 1));
+  assert.equal(reliable.length, 1);
+  poll(1120);
+  assert.equal(sent.length, 5);
 });

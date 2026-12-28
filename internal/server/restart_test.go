@@ -356,8 +356,8 @@ func TestRestartLetsGo(t *testing.T) {
 
 	v.answer(answer)
 	v.send(v.pad, `{"i":0,"seq":2,"b":[1]}`) // from before the restart
-	v.send(v.pad, `{"i":0,"seq":3,"restart":1,"b":[0.5]}`)
-	held(0.5)
+	v.send(v.pad, `{"i":0,"seq":3,"restart":1,"b":[0.25]}`)
+	held(0.25)
 	waitFor(t, "companions to resume", func() bool {
 		v.s.cursorMu.Lock()
 		defer v.s.cursorMu.Unlock()

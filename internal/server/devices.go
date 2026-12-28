@@ -171,7 +171,18 @@ type gamepads struct {
 	failed bool
 
 	restart uint32 // the viewer's last ICE restart, by attempt number
+
+	// Buttons that are down on the host, and buttons that were when it let go
+	// of everything. The viewer has to release the latter before they count
+	// again, or one press would arrive as two.
+	held [maxGamepads]padButtons
+	lost [maxGamepads]padButtons
 }
+
+type padButtons [len(vdev.GamepadState{}.Buttons)]bool
+
+// Triggers resume like sticks do.
+func isTrigger(button int) bool { return button == 6 || button == 7 }
 
 const maxGamepads = 4
 
@@ -205,7 +216,15 @@ func (g *gamepads) handle(data []byte) uint64 {
 			pad.Close()
 			delete(g.pads, m.Index)
 		}
+		g.held[i], g.lost[i] = padButtons{}, padButtons{}
 		return 0
+	}
+	var st vdev.GamepadState
+	copy(st.Buttons[:], m.Buttons)
+	copy(st.Axes[:], m.Axes)
+	// A release counts even in a state that is otherwise too old to apply.
+	for k, v := range st.Buttons {
+		g.lost[i][k] = g.lost[i][k] && v >= 0.5
 	}
 	if m.Restart < g.restart {
 		return 0
@@ -231,9 +250,12 @@ func (g *gamepads) handle(data []byte) uint64 {
 			}
 		}
 	}
-	var st vdev.GamepadState
-	copy(st.Buttons[:], m.Buttons)
-	copy(st.Axes[:], m.Axes)
+	for k, v := range st.Buttons {
+		if g.lost[i][k] {
+			st.Buttons[k] = 0
+		}
+		g.held[i][k] = v >= 0.5 && !g.lost[i][k] && !isTrigger(k)
+	}
 	if err := pad.Update(st); err != nil {
 		log.Printf("viewer gamepad: %v", err)
 		return 0
@@ -261,7 +283,8 @@ func (s *session) rumble(i int, r vdev.Rumble) {
 }
 
 // center lets go of everything while the viewer is unreachable. Its next
-// update, at most 50ms after it returns, restores what is still held.
+// update, at most 50ms after it returns, restores the sticks and triggers.
+// Buttons stay up until they're pressed again.
 func (g *gamepads) center() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -278,7 +301,11 @@ func (g *gamepads) restarted(attempt uint32) {
 }
 
 func (g *gamepads) centerLocked() {
-	for _, p := range g.pads {
+	for i, p := range g.pads {
+		for k, held := range g.held[i] {
+			g.lost[i][k] = g.lost[i][k] || held
+		}
+		g.held[i] = padButtons{}
 		_ = p.Update(vdev.GamepadState{})
 	}
 }
