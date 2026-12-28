@@ -29,7 +29,7 @@ URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; all
 
 ## Playback benchmark
 
-urdp averaged **59.79 fps with zero freezes** across two 23-second [rd-bench](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd) runs from a Windows host to a Linux viewer in Vietnam. Round-trip time averaged about 240 ms.
+urdp averaged **59.79 fps with zero freezes** across two 23-second [rd-bench](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd) runs from New York to Vietnam. Round-trip time averaged 239.7 ms.
 
 ![Delivered fps and freezes in separate tests. urdp averaged 59.79 fps with zero freezes. TailRemote led the nine published Belgium-to-Japan runs at 53.22 fps.](docs/playback.svg)
 
@@ -38,9 +38,9 @@ These results measure playback smoothness. [TailRemote tested nine apps](https:/
 <details>
 <summary>Method and data sources</summary>
 
-- **Host** — [urdp at f2354ea](https://github.com/kevmo314/urdp/commit/f2354ea8a10449744ad303496920d947b585e3a6) captured the 1440p Chrome workload with Windows Graphics Capture and encoded H.264 with AMD AMF at a 6 Mbps cap.
-- **Viewer** — Chrome on Linux used [WebCodecs](docs/webcodecs.md) with `?transport=dc&smooth=250` and GPU-accelerated Canvas on a GTX 1660 Super. The default Live mode favors lower input latency but can add playback jitter that conflicts with the benchmark’s fixed 60 Hz sampling clock.
-- **Recording** — We sampled the 2560 × 1440 desktop at 60 Hz and downsampled to 1280 × 720. With default settings, `rd-bench analyze` identified 1,379 and 1,371 distinct frames in 1,380 samples per run. The two runs delivered **59.97 fps** and **59.61 fps**. Neither had a gap longer than 200 ms between distinct frames.
+- **Host** — On Windows in New York, [urdp at f2354ea](https://github.com/kevmo314/urdp/commit/f2354ea8a10449744ad303496920d947b585e3a6) captured the 1440p Chrome workload with Windows Graphics Capture and encoded H.264 with AMD AMF at a 6 Mbps cap.
+- **Viewer** — Chrome on Linux in Vietnam used [WebCodecs](docs/webcodecs.md) with `?transport=dc&smooth=250` and GPU-accelerated Canvas on a GTX 1660 Super. The default Live mode favors lower input latency but can add playback jitter that conflicts with the benchmark’s fixed 60 Hz sampling clock.
+- **Recording** — We sampled the 2560 × 1440 desktop at 60 Hz and downsampled to 1280 × 720. With default settings, `rd-bench analyze` identified 1,379 and 1,371 distinct frames in 1,380 samples per run. The two runs delivered **59.97 fps** and **59.61 fps**. The corresponding mean round-trip times were 241.2 ms and 238.3 ms. Neither run had a gap longer than 200 ms between distinct frames.
 - **Other apps** use the [published rd-bench v1.0 results](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd/results/v1.0/eu240) from a Windows NVIDIA T4 host and a MacBook Pro viewer. Recording durations vary, so freeze counts cover different amounts of time.
 
 </details>
