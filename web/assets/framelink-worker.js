@@ -114,6 +114,7 @@ onmessage = ({ data }) => {
     return postMessage({ stats: { ...stats, ...rx.stats, queue: decoder?.decodeQueueSize ?? 0, now: performance.now() } });
   }
   if (data.channel) return openChannel(data.channel);
+  if (!data.writable) return playout?.setDelay(data.delay);
   playout = new PlayoutBuffer(data.delay, (f) => {
     const now = performance.now();
     stats.waitMs += now - f.first;

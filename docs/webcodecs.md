@@ -10,7 +10,7 @@ WebCodecs only exists in secure contexts: `localhost` or HTTPS. A page at `http:
 
 ## Playback
 
-Live mode decodes each complete frame immediately. For bursty links, `?transport=dc&smooth=250` adds a 250 ms playback buffer. Changing the buffer reconnects the viewer. The worker holds compressed frames and uses the host capture timestamps to space out decode requests. It releases frames early if the queue would exceed 512 frames or 64 MiB. Network feedback continues while video waits, and only decoded frames count as usable references.
+Live mode decodes each complete frame immediately. For bursty links, `?transport=dc&smooth=250` adds a 250 ms playback buffer. Change the playback hint during a session without reconnecting. Selecting Live drains queued references in order and removes the delay. The worker holds compressed frames and uses the host capture timestamps to space out decode requests. It releases frames early if the queue would exceed 512 frames or 64 MiB. Network feedback continues while video waits, and only decoded frames count as usable references.
 
 ## Packets
 

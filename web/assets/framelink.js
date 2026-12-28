@@ -299,6 +299,16 @@ export class PlayoutBuffer {
     this.last = undefined;
   }
 
+  setDelay(delay) {
+    if (delay === this.delay) return;
+    const shift = delay - this.delay;
+    this.delay = delay;
+    this.last = undefined;
+    for (const entry of this.frames) entry.due = delay ? entry.due + shift : 0;
+    clearTimeout(this.timer);
+    this.drain();
+  }
+
   push(frame, now) {
     if (!this.delay) return this.decode(frame);
     // Capture milliseconds wrap at 2^32. Re-anchor after a discontinuity
@@ -307,7 +317,10 @@ export class PlayoutBuffer {
     if (this.last === undefined) this.due = target;
     else {
       this.due += Math.max(0, (frame.ts - this.last) | 0);
-      if (this.due < now || this.due > target + 100) this.due = target;
+      // A late repair should play immediately. Rebuffering here would
+      // add the entire hint to a freeze that already exhausted it.
+      if (this.due < now - this.delay || this.due > target + 100) this.due = target;
+      else this.due = Math.max(now, this.due);
     }
     this.last = frame.ts;
     this.frames.push({ frame, due: this.due });

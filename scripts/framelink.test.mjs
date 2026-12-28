@@ -213,3 +213,26 @@ test('playout releases the oldest reference first under memory pressure', t => {
   assert.deepEqual(sent, [1]);
   q.reset();
 });
+
+test('live jitter hint absorbs a 55 ms burst and can be removed without losing references', t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const advance = ms => { now += ms; t.mock.timers.tick(ms); };
+  const sent = [];
+  const q = new PlayoutBuffer(0, f => sent.push(f.ts));
+  const push = ts => q.push({ ts, data: new Uint8Array(1) }, now);
+  push(0);
+  q.setDelay(80);
+  push(16);
+  advance(55);
+  for (const ts of [32, 48, 64]) push(ts);
+  advance(25);
+  assert.deepEqual(sent, [0, 16]);
+  advance(16);
+  assert.deepEqual(sent, [0, 16, 32]);
+  q.setDelay(0);
+  push(80);
+  advance(100);
+  assert.deepEqual(sent, [0, 16, 32, 48, 64, 80]);
+});

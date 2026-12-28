@@ -54,6 +54,8 @@ export class FrameLinkView {
     this.worker.postMessage({ codec, writable, delay }, [writable]);
   }
 
+  setDelay(delay) { this.worker.postMessage({ delay }); }
+
   // Shaped like an inbound-rtp report, for the statistics panel.
   async stats() {
     const s = await Promise.race([
