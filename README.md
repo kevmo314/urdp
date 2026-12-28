@@ -29,18 +29,18 @@ URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; all
 
 ## Playback benchmark
 
-urdp delivered **59.13 fps with zero freezes** in a 23-second [rd-bench](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd) run.
+urdp averaged **59.79 fps with zero freezes** across two 23-second [rd-bench](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd) runs from a Windows host to a Linux viewer in Vietnam. Round-trip time averaged about 240 ms.
 
-![Delivered fps and freezes in separate tests. urdp measured 59.13 fps on a simulated network. TailRemote led the nine published cross-continental runs at 53.22 fps.](docs/playback.svg)
+![Delivered fps and freezes in separate tests. urdp averaged 59.79 fps with zero freezes. TailRemote led the nine published Belgium-to-Japan runs at 53.22 fps.](docs/playback.svg)
 
-We ran the 1440p workload on a simulated network. [TailRemote tested nine apps](https://tailremote.com/blog/fastest-remote-desktop-benchmark) on different hardware over a real connection between Belgium and Japan. The scores describe playback smoothness only.
+These results measure playback smoothness. [TailRemote tested nine apps](https://tailremote.com/blog/fastest-remote-desktop-benchmark) on different hardware and a different network route, so the scores aren’t directly comparable.
 
 <details>
 <summary>Method and data sources</summary>
 
-- **urdp** ran on [7f8ee81](https://github.com/kevmo314/urdp/commit/7f8ee8142114fa8aa9d913237a1cbe6f18842467). The host used Windows Graphics Capture for the Chrome window and AMD AMF for H.264 encoding at a 20 Mbps cap. A local relay varied the delay around 115 ms each way with no injected loss. Mean round-trip time was 234 ms.
-- **Playback** used `?smooth=250`, which held frames in Chrome for about 226 ms on average. The default Live mode favors lower input latency but can increase playback jitter, causing the benchmark’s fixed 60 Hz sampling clock to miss some displayed frames.
-- **Recording** used Chrome on Linux with a 2560 × 1440 virtual display. The recorder sampled at 60 Hz and downsampled to 1280 × 720. The default `rd-bench analyze` settings identified 1,360 distinct frames in 1,380 samples. A freeze is a gap longer than 200 ms between distinct frames.
+- **Host** — [urdp at f2354ea](https://github.com/kevmo314/urdp/commit/f2354ea8a10449744ad303496920d947b585e3a6) captured the 1440p Chrome workload with Windows Graphics Capture and encoded H.264 with AMD AMF at a 6 Mbps cap.
+- **Viewer** — Chrome on Linux used [WebCodecs](docs/webcodecs.md) with `?transport=dc&smooth=250` and GPU-accelerated Canvas on a GTX 1660 Super. The default Live mode favors lower input latency but can add playback jitter that conflicts with the benchmark’s fixed 60 Hz sampling clock.
+- **Recording** — We sampled the 2560 × 1440 desktop at 60 Hz and downsampled to 1280 × 720. With default settings, `rd-bench analyze` identified 1,379 and 1,371 distinct frames in 1,380 samples per run. The two runs delivered **59.97 fps** and **59.61 fps**. Neither had a gap longer than 200 ms between distinct frames.
 - **Other apps** use the [published rd-bench v1.0 results](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd/results/v1.0/eu240) from a Windows NVIDIA T4 host and a MacBook Pro viewer. Recording durations vary, so freeze counts cover different amounts of time.
 
 </details>
