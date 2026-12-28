@@ -48,11 +48,13 @@ export class FrameLinkView {
   get stream() { return new MediaStream([this.generator]); }
 
   // Starts decoding, with the host's answer.
-  start({ codec }) {
+  start({ codec }, delay = 0) {
     this.codec = codec;
     const { writable } = this.generator;
-    this.worker.postMessage({ codec, writable }, [writable]);
+    this.worker.postMessage({ codec, writable, delay }, [writable]);
   }
+
+  setDelay(delay) { this.worker.postMessage({ delay }); }
 
   // Shaped like an inbound-rtp report, for the statistics panel.
   async stats() {

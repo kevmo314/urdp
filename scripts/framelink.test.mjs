@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { FrameReceiver, FRAME } from '../web/assets/framelink.js';
+import { FrameReceiver, FRAME, PlayoutBuffer } from '../web/assets/framelink.js';
 import { unsupported, decodableCodecs } from '../web/assets/framelink-view.js';
 
 // The Go tests drive this receiver with the real sender. These cover what
@@ -169,4 +169,70 @@ test('probes 10-bit decoders independently of 8-bit support', async () => {
     if (previous) globalThis.VideoDecoder = previous;
     else delete globalThis.VideoDecoder;
   }
+});
+
+test('live playout never waits', () => {
+  const sent = [];
+  new PlayoutBuffer(0, f => sent.push(f.id)).push({ id: 1 }, 0);
+  assert.deepEqual(sent, [1]);
+});
+
+test('buffered playout follows capture time across bursts, wrap and reset', t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const advance = ms => { now += ms; t.mock.timers.tick(ms); };
+  const sent = [];
+  const q = new PlayoutBuffer(100, f => sent.push(f.id));
+  const push = (id, ts) => q.push({ id, ts, data: new Uint8Array(1) }, now);
+  push(1, 0xfffffff0);
+  advance(60);
+  push(2, 0);
+  push(3, 21);
+  advance(40);
+  assert.deepEqual(sent, [1]);
+  advance(16);
+  assert.deepEqual(sent, [1, 2]);
+  advance(21);
+  assert.deepEqual(sent, [1, 2, 3]);
+  push(4, 500000);
+  q.reset();
+  push(5, 0);
+  advance(99);
+  assert.equal(sent.length, 3);
+  advance(1);
+  assert.deepEqual(sent, [1, 2, 3, 5]);
+});
+
+test('playout releases the oldest reference first under memory pressure', t => {
+  t.mock.method(performance, 'now', () => 0);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const q = new PlayoutBuffer(250, f => sent.push(f.id));
+  for (const id of [1, 2, 3]) q.push({ id, ts: id, data: { byteLength: 32 << 20 } }, 0);
+  assert.deepEqual(sent, [1]);
+  q.reset();
+});
+
+test('live jitter hint absorbs a 55 ms burst and can be removed without losing references', t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const advance = ms => { now += ms; t.mock.timers.tick(ms); };
+  const sent = [];
+  const q = new PlayoutBuffer(0, f => sent.push(f.ts));
+  const push = ts => q.push({ ts, data: new Uint8Array(1) }, now);
+  push(0);
+  q.setDelay(80);
+  push(16);
+  advance(55);
+  for (const ts of [32, 48, 64]) push(ts);
+  advance(25);
+  assert.deepEqual(sent, [0, 16]);
+  advance(16);
+  assert.deepEqual(sent, [0, 16, 32]);
+  q.setDelay(0);
+  push(80);
+  advance(100);
+  assert.deepEqual(sent, [0, 16, 32, 48, 64, 80]);
 });
