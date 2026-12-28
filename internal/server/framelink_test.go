@@ -887,3 +887,40 @@ func TestLinkDrainWakesCapture(t *testing.T) {
 		}
 	})
 }
+
+// Remove the entire enhancement layer, including its parity. The next
+// base must reach the viewer even before any feedback has returned.
+func TestFrameLinkTemporalLayers(t *testing.T) {
+	viewer := newJSViewer(t)
+	l, err := newFrameLink(5_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []uint32
+	l.attach(simConn{send: func(b []byte) {
+		if binary.LittleEndian.Uint32(b[4:])%2 == 0 {
+			return
+		}
+		for _, f := range viewer.call(map[string]any{"packet": b, "now": 1}).Frames {
+			decoded = append(decoded, f.ID)
+		}
+	}})
+	for id := uint32(1); id <= 9; id++ {
+		refs, key := l.plan(true, false)
+		if key != (id == 1) || !key && (refs.Update == 0) != (id%2 == 0) {
+			t.Fatalf("frame %d: key %v, slots %+v", id, key, refs)
+		}
+		if err := l.send([]byte("frame"), key, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if l.frames[id].abandoned {
+			t.Fatal("final desktop update must remain repairable")
+		}
+		if id > 1 && id%2 == 1 && !l.frames[id-1].abandoned {
+			t.Fatal("obsolete enhancement still eligible for repair")
+		}
+	}
+	if !slices.Equal(decoded, []uint32{1, 3, 5, 7, 9}) {
+		t.Fatalf("base frames delivered: %v", decoded)
+	}
+}
