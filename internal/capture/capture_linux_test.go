@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"testing"
 	"time"
+
+	"github.com/kevmo314/urdp/internal/capture/x11test"
 )
 
 func needX(t *testing.T) {
@@ -37,15 +39,8 @@ func TestDesktopCapture(t *testing.T) {
 
 func TestWindowCapture(t *testing.T) {
 	needX(t)
-	if _, err := exec.LookPath("xterm"); err != nil {
-		t.Skip("xterm not installed")
-	}
-	cmd := exec.Command("xterm", "-title", "urdp-capture-test", "-geometry", "80x24+40+30", "-e", "sleep", "30")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer cmd.Process.Kill()
-
+	// An xterm can repaint after it is listed, waking an idle capture.
+	window := x11test.New(t)
 	var win *Window
 	for deadline := time.Now().Add(5 * time.Second); win == nil && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		wins, err := List()
@@ -53,7 +48,7 @@ func TestWindowCapture(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, w := range wins {
-			if w.Title == "urdp-capture-test" {
+			if w.ID == window.ID() && w.Title == "urdp-capture-test" {
 				win = &w
 			}
 		}
@@ -79,8 +74,7 @@ func TestWindowCapture(t *testing.T) {
 	if !EventDriven(src) {
 		t.Fatal("expected XDamage pacing")
 	}
-	// Nothing draws to an idle xterm, so damage tracking should report no
-	// change and the wait should honor its timeout.
+	// No drawing since the initial capture: wait for the full timeout.
 	start := time.Now()
 	if _, changed, err := src.Capture(100 * time.Millisecond); err != nil || changed {
 		t.Errorf("idle capture: changed=%v err=%v", changed, err)
@@ -95,14 +89,12 @@ func TestWindowCapture(t *testing.T) {
 		t.Fatalf("wake: changed=%v err=%v elapsed=%v", changed, err, time.Since(startWake))
 	}
 
-	exec.Command("xdotool", "windowsize", FormatID(win.ID), "500", "300").Run()
+	window.Resize(500, 300)
 	if _, changed, err := src.Capture(time.Second); err != nil || !changed {
 		t.Errorf("capture after resize: changed=%v err=%v", changed, err)
 	}
 
-	cmd.Process.Kill()
-	cmd.Wait()
-	time.Sleep(200 * time.Millisecond)
+	window.Destroy()
 	if _, _, err := src.Capture(0); err != ErrNotFound {
 		t.Errorf("capture after close: %v, want ErrNotFound", err)
 	}
