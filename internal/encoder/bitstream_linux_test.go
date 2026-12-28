@@ -156,3 +156,39 @@ func TestAV1FullChroma(t *testing.T) {
 		}
 	}
 }
+
+// Exercise motion search beyond the first few frames and across tile boundaries.
+func TestAV1FullChromaScroll(t *testing.T) {
+	if testing.Short() {
+		t.Skip("1440p software encode")
+	}
+	const w, h = 2560, 1440
+	opts := Options{FullChroma: true, TenBit: true, FPS: 60, BitrateKbps: 20000}
+	if !slices.Contains(Codecs(opts), AV1) {
+		t.Skip("library built without high bit depth")
+	}
+	e, err := New(AV1, w, h, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	f := &capture.Frame{Pix: make([]byte, w*h*4), Width: w, Height: h, Stride: 4 * w}
+	for i := range 20 {
+		for y := range h {
+			line := y + 83*i
+			for x := range w {
+				p := f.Pix[y*f.Stride+x*4:]
+				shade := byte((x / 9) ^ (line / 11))
+				if line%20 < 14 && x%9 < 6 && shade&3 != 0 {
+					p[0], p[1], p[2] = shade, 240, 120
+				} else {
+					p[0], p[1], p[2] = 40, 30, 20
+				}
+			}
+		}
+		data, _, err := e.Encode(f, int64(i*17), i == 0)
+		if err != nil || len(data) == 0 {
+			t.Fatalf("frame %d: %d bytes, %v", i, len(data), err)
+		}
+	}
+}

@@ -1,7 +1,7 @@
 package encoder
 
 // Software AV1 with libaom in its realtime mode (the one WebRTC uses):
-// speed 10, no lag, no frame dropping, CBR with a 100ms buffer, and
+// speed 10 (6 for 4:4:4), no lag, no frame dropping, CBR with a 100ms buffer, and
 // keyframes only when asked for (or every KeyintSeconds). Each Encode
 // returns one temporal unit in low-overhead OBU format; libaom puts a
 // sequence header OBU in every keyframe.
@@ -66,7 +66,14 @@ static aenc *aenc_open(int full, int ten, int srgb, int w, int h, int fps, int k
 		return NULL;
 	}
 	aom_codec_ctx_t *x = &e->ctx;
-	aom_codec_control(x, AOME_SET_CPUUSED, speed);
+	// At speed 7 and above libaom switches to non-RD mode selection.
+	// Its motion search can abort on scrolling 4:4:4 input (libaom 3.13.1).
+	if (aom_codec_control(x, AOME_SET_CPUUSED, full ? 6 : speed) != AOM_CODEC_OK) {
+		*err = "libaom rejected the requested speed";
+		aom_codec_destroy(x);
+		free(e);
+		return NULL;
+	}
 	aom_codec_control(x, AV1E_SET_ROW_MT, 1);
 	aom_codec_control(x, AV1E_SET_TILE_COLUMNS, 2); // log2; clamped to what the width allows
 	aom_codec_control(x, AV1E_SET_AQ_MODE, 3);      // cyclic refresh
