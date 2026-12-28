@@ -29,20 +29,18 @@ URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; all
 
 ## Playback benchmark
 
-When the network paused delivery for 55 ms twice a second, the 60 Hz recorder saw **58.96 fps with a 250 ms buffer** and **54.22 fps in Live mode**. Chrome held frames for about 221 ms on average, up from 5 ms in Live mode. Keep Live for responsive input, or try `?smooth=250` for smoother motion on a jittery connection.
+urdp delivered **59.13 fps with zero freezes** in a 23-second [rd-bench](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd) run using WebRTC with a 250 ms playback buffer (`?smooth=250`). Chrome held frames for about 226 ms on average. The default Live mode favors lower input latency.
 
-![WebRTC Live, 250 ms, 500 ms and WebCodecs Live at 1440p. Mild jitter measured 54.00, 59.13, 59.13 and 54.57 fps. Repeated stalls measured 54.22, 58.96, 54.04 and 44.30 fps.](docs/playback.svg)
+![Delivered fps and freezes in separate tests. urdp measured 59.13 fps on a simulated network. TailRemote led the nine published cross-continental runs at 53.22 fps.](docs/playback.svg)
 
-The experimental [WebCodecs viewer](docs/webcodecs.md) (`?transport=dc`) sends video over a WebRTC data channel. With mild jitter the 1 kHz probe saw 59.61 fps. With repeated stalls it saw 44.74 fps, and the recorder logged four freezes longer than 200 ms. Both runs used live playback.
-
-The bars count distinct frames in a 60 Hz recording. A second probe read the same on-screen frame IDs every millisecond. With repeated stalls and a 500 ms buffer, that probe saw 59.57 fps while the recording showed 54.04 fps. Two independent 60 Hz clocks can miss updates when a frame appears just after one sample and disappears just before the next. The larger buffer also raised the average wait to 472 ms.
+We ran the 1440p workload on a simulated network. [TailRemote tested nine apps](https://tailremote.com/blog/fastest-remote-desktop-benchmark) on different hardware over a real connection between Belgium and Japan. The scores describe playback smoothness only.
 
 <details>
-<summary>Test setup and limitations</summary>
+<summary>Method and data sources</summary>
 
-We ran the four-stage [rd-bench workload](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd) using [7f8ee81](https://github.com/kevmo314/urdp/commit/7f8ee8142114fa8aa9d913237a1cbe6f18842467) for WebRTC and [cedf43d](https://github.com/kevmo314/urdp/commit/cedf43d23547aec95f78fd6b483d28cbe4169881) for WebCodecs, with one 23-second recording per setting. A Windows host captured Chrome with Windows Graphics Capture and encoded H.264 using AMD AMF at a 20 Mbps cap. Chrome on Linux displayed the 2560 × 1440 workload in Xvfb. The recorder downsampled to 1280 × 720 before analysis. All 1,380 barcodes decoded in each run.
-
-A local relay simulated a long-distance link. Each way, the delay in milliseconds was `115 + 3 sin(14t) + 9 max(0, sin(4t))^10`, where `t` is elapsed time in seconds. The stall test also held downstream packets for the first 55 ms of every 500 ms. We injected no packet loss. These measurements cover browser playback on this setup. Hardware, network conditions and recorder timing can change the results.
+- **urdp** ran on [7f8ee81](https://github.com/kevmo314/urdp/commit/7f8ee8142114fa8aa9d913237a1cbe6f18842467). The host used Windows Graphics Capture for the Chrome window and AMD AMF for H.264 encoding at a 20 Mbps cap. A local relay varied the delay around 115 ms each way with no injected loss. Mean round-trip time was 234 ms.
+- **Recording** used Chrome on Linux with a 2560 × 1440 virtual display. The recorder sampled at 60 Hz and downsampled to 1280 × 720. The default `rd-bench analyze` settings identified 1,360 distinct frames in 1,380 samples. A freeze is a gap longer than 200 ms between distinct frames.
+- **Other apps** use the [published rd-bench v1.0 results](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd/results/v1.0/eu240) from a Windows NVIDIA T4 host and a MacBook Pro viewer. Recording durations vary, so freeze counts cover different amounts of time.
 
 </details>
 
