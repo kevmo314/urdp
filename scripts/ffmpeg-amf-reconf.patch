@@ -1,5 +1,5 @@
 diff --git a/libavcodec/amfenc.c b/libavcodec/amfenc.c
-index 20bc22d..811847b 100644
+index 20bc22d..d62b457 100644
 --- a/libavcodec/amfenc.c
 +++ b/libavcodec/amfenc.c
 @@ -34,6 +34,7 @@
@@ -61,31 +61,37 @@ index 20bc22d..811847b 100644
      switch (avctx->codec->id) {
      case AV_CODEC_ID_H264:
          buffer->pVtbl->GetProperty(buffer, AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &var);
-@@ -389,6 +418,96 @@ static AMF_RESULT amf_release_attached_frame_ref(AMFEncoderContext *ctx, AMFBuff
+@@ -389,6 +418,102 @@ static AMF_RESULT amf_release_attached_frame_ref(AMFEncoderContext *ctx, AMFBuff
      return res;
  }
 
-+// With SVC, unqualified properties can update only the base layer.
-+// Both layers use the full stream frame rate and bits per second, giving
-+// each picture the same bit budget regardless of its temporal ID.
-+AMF_RESULT ff_amf_rate_int(AMFEncoderContext *ctx, const wchar_t *name, int64_t value)
++// Unqualified settings can affect only the base layer. Give both layers
++// the stream bitrate and frame rate for the same bits per picture.
++AMF_RESULT ff_amf_set_rate(AMFEncoderContext *ctx, const wchar_t *name, AMFVariantStruct value)
 +{
-+    AMF_RESULT res;
-+    if (ctx->temporal_layers == 1) {
-+        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, name, value);
-+        return res;
-+    }
++    if (ctx->temporal_layers <= 1)
++        return ctx->encoder->pVtbl->SetProperty(ctx->encoder, name, value);
 +
-+    wchar_t key[64] = L"TL0.QL0.";
-+    if (wcslen(key) + wcslen(name) >= FF_ARRAY_ELEMS(key))
-+        return AMF_INVALID_ARG;
-+    wcscat(key, name);
-+    AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, key, value);
-+    if (res == AMF_OK) {
-+        key[2] = L'1';
-+        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, key, value);
++    for (int i = 0; i < ctx->temporal_layers; i++) {
++        wchar_t key[64];
++        AMF_RESULT res;
++        int len = swprintf(key, FF_ARRAY_ELEMS(key), L"TL%d.QL0.%ls", i, name);
++        if (len < 0 || len >= FF_ARRAY_ELEMS(key))
++            return AMF_INVALID_ARG;
++        res = ctx->encoder->pVtbl->SetProperty(ctx->encoder, key, value);
++        if (res != AMF_OK) {
++            av_log(ctx, AV_LOG_ERROR, "Failed to set %ls: %d\n", key, res);
++            return res;
++        }
 +    }
-+    return res;
++    return AMF_OK;
++}
++
++static AMF_RESULT amf_rate_int(AMFEncoderContext *ctx, const wchar_t *name, int64_t value)
++{
++    AMFVariantStruct var = { 0 };
++    AMFVariantAssignInt64(&var, value);
++    return ff_amf_set_rate(ctx, name, var);
 +}
 +
 +av_cold int ff_amf_encode_reconf(AVCodecContext *avctx, AVDictionary **dict)
@@ -137,16 +143,16 @@ index 20bc22d..811847b 100644
 +        device->lock(device->lock_ctx);
 +    // Keep the target within the peak throughout a rate transition.
 +    if (new_peak > old_peak) {
-+        res = ff_amf_rate_int(ctx, peak, new_peak);
++        res = amf_rate_int(ctx, peak, new_peak);
 +    }
 +    if (res == AMF_OK) {
-+        res = ff_amf_rate_int(ctx, target, avctx->bit_rate);
++        res = amf_rate_int(ctx, target, avctx->bit_rate);
 +    }
 +    if (res == AMF_OK && new_peak <= old_peak) {
-+        res = ff_amf_rate_int(ctx, peak, new_peak);
++        res = amf_rate_int(ctx, peak, new_peak);
 +    }
 +    if (res == AMF_OK && avctx->rc_buffer_size > 0) {
-+        res = ff_amf_rate_int(ctx, buffer, avctx->rc_buffer_size);
++        res = amf_rate_int(ctx, buffer, avctx->rc_buffer_size);
 +    }
 +    if (device->unlock)
 +        device->unlock(device->lock_ctx);
@@ -159,7 +165,7 @@ index 20bc22d..811847b 100644
  {
      AMFEncoderContext      *ctx = avctx->priv_data;
 diff --git a/libavcodec/amfenc.h b/libavcodec/amfenc.h
-index 6a38020..90740fc 100644
+index 6a38020..e0995bd 100644
 --- a/libavcodec/amfenc.h
 +++ b/libavcodec/amfenc.h
 @@ -66,6 +66,7 @@ typedef struct AMFEncoderContext {
@@ -174,13 +180,27 @@ index 6a38020..90740fc 100644
  * Common encoder initization function
  */
  int ff_amf_encode_init(AVCodecContext *avctx);
-+AMF_RESULT ff_amf_rate_int(AMFEncoderContext *ctx, const wchar_t *name, int64_t value);
++AMF_RESULT ff_amf_set_rate(AMFEncoderContext *ctx, const wchar_t *name, AMFVariantStruct value);
 +int ff_amf_encode_reconf(AVCodecContext *avctx, AVDictionary **dict);
  /**
  * Common encoder termination function
  */
+@@ -173,4 +176,13 @@ extern const enum AVPixelFormat ff_amf_pix_fmts[];
+         return ret_value; \
+     }
+
++// Preserve the single-layer encoder's best-effort initialization.
++#define AMF_INIT_RATE(ctx, type, name, value) do {                    \
++    AMFVariantStruct var = { 0 };                                     \
++    AMFVariantAssign##type(&var, value);                              \
++    if (ff_amf_set_rate(ctx, name, var) != AMF_OK &&                   \
++        (ctx)->temporal_layers > 1)                                   \
++        return AVERROR_EXTERNAL;                                      \
++} while (0)
++
+ #endif //AVCODEC_AMFENC_H
 diff --git a/libavcodec/amfenc_av1.c b/libavcodec/amfenc_av1.c
-index a572d43..61076b3 100644
+index a572d43..2db3390 100644
 --- a/libavcodec/amfenc_av1.c
 +++ b/libavcodec/amfenc_av1.c
 @@ -30,6 +30,7 @@
@@ -191,7 +211,7 @@ index a572d43..61076b3 100644
      { "usage",                  "Set the encoding usage",                   OFFSET(usage),  AV_OPT_TYPE_INT,   {.i64 = -1 }, -1, AMF_VIDEO_ENCODER_AV1_USAGE_LOW_LATENCY_HIGH_QUALITY, VE, .unit = "usage" },
      { "transcoding",            "Generic Transcoding",                      0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_AV1_USAGE_TRANSCODING               }, 0, 0, VE, .unit = "usage" },
      { "ultralowlatency",        "ultra low latency transcoding",             0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY         }, 0, 0, VE, .unit = "usage" },
-@@ -231,7 +232,21 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
+@@ -231,7 +232,14 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
 
      AMF_ASSIGN_PROPERTY_SIZE(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_FRAMESIZE, framesize);
 
@@ -203,52 +223,41 @@ index a572d43..61076b3 100644
 +        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF temporal layers failed: %d\n", res);
 +    }
 +
-+    if (ctx->temporal_layers == 2) {
-+        AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, L"TL0.QL0." AMF_VIDEO_ENCODER_AV1_FRAMERATE, framerate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF base frame rate failed: %d\n", res);
-+        AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, L"TL1.QL0." AMF_VIDEO_ENCODER_AV1_FRAMERATE, framerate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF enhancement frame rate failed: %d\n", res);
-+    } else {
-+        AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_FRAMERATE, framerate);
-+    }
++    AMF_INIT_RATE(ctx, Rate, AMF_VIDEO_ENCODER_AV1_FRAMERATE, &framerate);
 
      switch (avctx->profile) {
      case AV_PROFILE_AV1_MAIN:
-@@ -377,7 +392,8 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
+@@ -377,7 +385,7 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
      AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD, ctx->rate_control_mode);
 
      if (avctx->rc_buffer_size) {
 -        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, avctx->rc_buffer_size);
-+        res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, avctx->rc_buffer_size);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++        AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, avctx->rc_buffer_size);
 
          if (avctx->rc_initial_buffer_occupancy != 0) {
              int amf_buffer_fullness = avctx->rc_initial_buffer_occupancy * 64 / avctx->rc_buffer_size;
-@@ -397,17 +413,20 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
+@@ -397,17 +405,17 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
      }
 
      if (avctx->bit_rate) {
 -        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, avctx->bit_rate);
-+        res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, avctx->bit_rate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++        AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, avctx->bit_rate);
      }
 
      if (ctx->rate_control_mode == AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR) {
          if (avctx->bit_rate) {
 -            AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, avctx->bit_rate);
-+            res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, avctx->bit_rate);
-+            AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++            AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, avctx->bit_rate);
          }
      }
 
      if (avctx->rc_max_rate) {
 -        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, avctx->rc_max_rate);
-+        res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, avctx->rc_max_rate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++        AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, avctx->rc_max_rate);
      }
      else if (ctx->rate_control_mode == AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR) {
          av_log(ctx, AV_LOG_DEBUG, "rate control mode is vbr_peak but max_rate is not set, default max_rate will be applied.\n");
-@@ -724,7 +743,9 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
+@@ -724,7 +732,9 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
  static const FFCodecDefault defaults[] = {
      { "refs",       "-1"  },
      { "aspect",     "0"   },
@@ -259,7 +268,7 @@ index a572d43..61076b3 100644
      { "g",          "-1"  },
      { "qmin",       "-1"  },
      { "qmax",       "-1"  },
-@@ -746,10 +767,12 @@ const FFCodec ff_av1_amf_encoder = {
+@@ -746,10 +756,12 @@ const FFCodec ff_av1_amf_encoder = {
      .init           = amf_encode_init_av1,
      FF_CODEC_RECEIVE_PACKET_CB(ff_amf_receive_packet),
      .close          = ff_amf_encode_close,
@@ -273,7 +282,7 @@ index a572d43..61076b3 100644
      .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
      CODEC_PIXFMTS_ARRAY(ff_amf_pix_fmts),
 diff --git a/libavcodec/amfenc_h264.c b/libavcodec/amfenc_h264.c
-index 214fac6..810a7f9 100644
+index 214fac6..cb73713 100644
 --- a/libavcodec/amfenc_h264.c
 +++ b/libavcodec/amfenc_h264.c
 @@ -32,6 +32,7 @@
@@ -284,7 +293,7 @@ index 214fac6..810a7f9 100644
      { "usage",          "Encoder Usage",        OFFSET(usage),  AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY_HIGH_QUALITY, VE, .unit = "usage" },
      { "transcoding",    "Generic Transcoding",          0,      AV_OPT_TYPE_CONST, { .i64 = AMF_VIDEO_ENCODER_USAGE_TRANSCODING       }, 0, 0, VE, .unit = "usage" },
      { "ultralowlatency","Ultra low latency usecase",    0,      AV_OPT_TYPE_CONST, { .i64 = AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY }, 0, 0, VE, .unit = "usage" },
-@@ -228,7 +229,21 @@ static av_cold int amf_encode_init_h264(AVCodecContext *avctx)
+@@ -228,7 +229,14 @@ static av_cold int amf_encode_init_h264(AVCodecContext *avctx)
 
      AMF_ASSIGN_PROPERTY_SIZE(res, ctx->encoder, AMF_VIDEO_ENCODER_FRAMESIZE, framesize);
 
@@ -296,52 +305,41 @@ index 214fac6..810a7f9 100644
 +        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF temporal layers failed: %d\n", res);
 +    }
 +
-+    if (ctx->temporal_layers == 2) {
-+        AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, L"TL0.QL0." AMF_VIDEO_ENCODER_FRAMERATE, framerate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF base frame rate failed: %d\n", res);
-+        AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, L"TL1.QL0." AMF_VIDEO_ENCODER_FRAMERATE, framerate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF enhancement frame rate failed: %d\n", res);
-+    } else {
-+        AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, AMF_VIDEO_ENCODER_FRAMERATE, framerate);
-+    }
++    AMF_INIT_RATE(ctx, Rate, AMF_VIDEO_ENCODER_FRAMERATE, &framerate);
 
      switch (avctx->profile) {
      case AV_PROFILE_H264_BASELINE:
-@@ -343,7 +358,8 @@ static av_cold int amf_encode_init_h264(AVCodecContext *avctx)
+@@ -343,7 +351,7 @@ static av_cold int amf_encode_init_h264(AVCodecContext *avctx)
 
      /// VBV Buffer
      if (avctx->rc_buffer_size != 0) {
 -        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, avctx->rc_buffer_size);
-+        res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, avctx->rc_buffer_size);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++        AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, avctx->rc_buffer_size);
          if (avctx->rc_initial_buffer_occupancy != 0) {
              int amf_buffer_fullness = avctx->rc_initial_buffer_occupancy * 64 / avctx->rc_buffer_size;
              if (amf_buffer_fullness > 64)
-@@ -383,17 +399,20 @@ static av_cold int amf_encode_init_h264(AVCodecContext *avctx)
+@@ -383,17 +391,17 @@ static av_cold int amf_encode_init_h264(AVCodecContext *avctx)
          AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_QP_B, ctx->qp_b);
 
      if (avctx->bit_rate) {
 -        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_TARGET_BITRATE, avctx->bit_rate);
-+        res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_TARGET_BITRATE, avctx->bit_rate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++        AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_TARGET_BITRATE, avctx->bit_rate);
      }
 
      if (ctx->rate_control_mode == AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR) {
          if (avctx->bit_rate) {
 -            AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_PEAK_BITRATE, avctx->bit_rate);
-+            res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_PEAK_BITRATE, avctx->bit_rate);
-+            AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++            AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_PEAK_BITRATE, avctx->bit_rate);
          }
      }
 
      if (avctx->rc_max_rate) {
 -        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_PEAK_BITRATE, avctx->rc_max_rate);
-+        res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_PEAK_BITRATE, avctx->rc_max_rate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++        AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_PEAK_BITRATE, avctx->rc_max_rate);
      } else if (ctx->rate_control_mode == AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR) {
          av_log(ctx, AV_LOG_DEBUG, "rate control mode is vbr_peak but max_rate is not set, default max_rate will be applied.\n");
      }
-@@ -635,7 +654,9 @@ static const FFCodecDefault defaults[] = {
+@@ -635,7 +643,9 @@ static const FFCodecDefault defaults[] = {
      { "aspect",     "0"   },
      { "qmin",       "-1"  },
      { "qmax",       "-1"  },
@@ -352,7 +350,7 @@ index 214fac6..810a7f9 100644
      { "g",          "-1"  },
      { "slices",     "1"   },
      { "flags",      "+loop"},
-@@ -657,10 +678,12 @@ const FFCodec ff_h264_amf_encoder = {
+@@ -657,10 +667,12 @@ const FFCodec ff_h264_amf_encoder = {
      .init           = amf_encode_init_h264,
      FF_CODEC_RECEIVE_PACKET_CB(ff_amf_receive_packet),
      .close          = ff_amf_encode_close,
@@ -366,7 +364,7 @@ index 214fac6..810a7f9 100644
      .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE |
                        FF_CODEC_CAP_INIT_CLEANUP,
 diff --git a/libavcodec/amfenc_hevc.c b/libavcodec/amfenc_hevc.c
-index 4e280fc..d385118 100644
+index 4e280fc..87d0821 100644
 --- a/libavcodec/amfenc_hevc.c
 +++ b/libavcodec/amfenc_hevc.c
 @@ -30,6 +30,7 @@
@@ -377,7 +375,7 @@ index 4e280fc..d385118 100644
      { "usage",                   "Set the encoding usage",       OFFSET(usage), AV_OPT_TYPE_INT,   {.i64 = -1 }, -1, AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY_HIGH_QUALITY, VE, .unit = "usage" },
      { "transcoding",             "Generic Transcoding",                      0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_HEVC_USAGE_TRANSCODING               }, 0, 0, VE, .unit = "usage" },
      { "ultralowlatency",         "Ultra low latency usecase",                0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY         }, 0, 0, VE, .unit = "usage" },
-@@ -199,7 +200,21 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
+@@ -199,7 +200,14 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
 
      AMF_ASSIGN_PROPERTY_SIZE(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, framesize);
 
@@ -389,52 +387,41 @@ index 4e280fc..d385118 100644
 +        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF temporal layers failed: %d\n", res);
 +    }
 +
-+    if (ctx->temporal_layers == 2) {
-+        AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, L"TL0.QL0." AMF_VIDEO_ENCODER_HEVC_FRAMERATE, framerate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF base frame rate failed: %d\n", res);
-+        AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, L"TL1.QL0." AMF_VIDEO_ENCODER_HEVC_FRAMERATE, framerate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF enhancement frame rate failed: %d\n", res);
-+    } else {
-+        AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_FRAMERATE, framerate);
-+    }
++    AMF_INIT_RATE(ctx, Rate, AMF_VIDEO_ENCODER_HEVC_FRAMERATE, &framerate);
 
      switch (avctx->profile) {
      case AV_PROFILE_HEVC_MAIN:
-@@ -370,7 +385,8 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
+@@ -370,7 +378,7 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
      AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, ctx->rate_control_mode);
 
      if (avctx->rc_buffer_size) {
 -        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, avctx->rc_buffer_size);
-+        res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, avctx->rc_buffer_size);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++        AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, avctx->rc_buffer_size);
 
          if (avctx->rc_initial_buffer_occupancy != 0) {
              int amf_buffer_fullness = avctx->rc_initial_buffer_occupancy * 64 / avctx->rc_buffer_size;
-@@ -407,17 +423,20 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
+@@ -407,17 +415,17 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
      }
 
      if (avctx->bit_rate) {
 -        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, avctx->bit_rate);
-+        res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, avctx->bit_rate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++        AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, avctx->bit_rate);
      }
 
      if (ctx->rate_control_mode == AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR) {
          if (avctx->bit_rate) {
 -            AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, avctx->bit_rate);
-+            res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, avctx->bit_rate);
-+            AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++            AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, avctx->bit_rate);
          }
      }
 
      if (avctx->rc_max_rate) {
 -        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, avctx->rc_max_rate);
-+        res = ff_amf_rate_int(ctx, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, avctx->rc_max_rate);
-+        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF rate property failed: %d\n", res);
++        AMF_INIT_RATE(ctx, Int64, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, avctx->rc_max_rate);
      } else if (ctx->rate_control_mode == AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR) {
          av_log(ctx, AV_LOG_DEBUG, "rate control mode is vbr_peak but max_rate is not set, default max_rate will be applied.\n");
      }
-@@ -561,7 +580,9 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
+@@ -561,7 +569,9 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
  static const FFCodecDefault defaults[] = {
      { "refs",       "-1"  },
      { "aspect",     "0"   },
@@ -445,7 +432,7 @@ index 4e280fc..d385118 100644
      { "g",          "-1"  },
      { "slices",     "1"   },
      { "qmin",       "-1"  },
-@@ -584,10 +605,12 @@ const FFCodec ff_hevc_amf_encoder = {
+@@ -584,10 +594,12 @@ const FFCodec ff_hevc_amf_encoder = {
      .init           = amf_encode_init_hevc,
      FF_CODEC_RECEIVE_PACKET_CB(ff_amf_receive_packet),
      .close          = ff_amf_encode_close,
