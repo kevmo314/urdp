@@ -63,6 +63,8 @@ Only libvpx VP9 (Linux) can choose references so far, so it's the default codec 
 
 The GCC + Loss V2 estimator runs on the feedback. Arrival times use the viewer's clock, restarted from the host's if it's more than a second from where it should be. SCTP's own congestion window halves on any loss, so its minimum is raised to 4 MiB and the estimator decides instead.
 
+The data channel counts bytes in flight as part of its backlog. Before capturing, the host allows one round trip plus 150 ms of video at the encoder's current bitrate, with 64 KiB of headroom. After a quiet scene the bandwidth estimate can fall far below that bitrate. Using the estimate here would stall capture just as motion resumes.
+
 The host doesn't capture while the oldest unacknowledged packet has waited 150 ms longer than the path's lowest recent round trip, while more than 3 frames wait for the viewer's decoder, or after feedback stops. Frames, repairs and probes together keep at most 1 MiB outstanding in the data channel, which also bounds how long clipboard and cursor messages can wait behind video. A frame that can't be sent within half a second is given up, and the next one is a recovery frame. Keyframes a viewer causes, however it asks, are at least 200 ms apart.
 
 The channel allows one SCTP retransmission instead of none. With none, pion counts every packet as abandoned as soon as it's sent and answers each acknowledgement with a FORWARD-TSN. The browser acknowledges those at once, and that echo can fill a slow link.

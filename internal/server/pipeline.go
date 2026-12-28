@@ -375,7 +375,7 @@ func (p *pipeline) run() {
 			applyCapture()
 			pendingFormat = false
 		}
-		if !probing && p.link != nil && !p.link.waitReady(p.stop) {
+		if !probing && p.link != nil && !p.link.waitReady(p.stop, kbps*1000) {
 			return
 		}
 		captureStart := time.Now()
