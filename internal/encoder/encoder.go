@@ -45,6 +45,7 @@ func ParseCodec(s string) (Codec, error) {
 // Options configures an encoder.
 type Options struct {
 	SRGB        bool // signal the source transfer function when explicitly known
+	FullChroma  bool // require 4:4:4
 	TenBit      bool // require 10-bit output; never silently downgrade a negotiated profile
 	FPS         int
 	BitrateKbps int // rate ceiling (VBV/HRD max)
@@ -110,10 +111,11 @@ var ErrReopen = errors.New("encoder must be reopened")
 
 // Backend is one way of encoding a codec.
 type Backend struct {
-	Name     string
-	Codec    Codec
-	Hardware bool
-	TenBit   bool
+	FullChroma bool
+	Name       string
+	Codec      Codec
+	Hardware   bool
+	TenBit     bool
 	// New opens an encoder; it should fail fast if the hardware or driver
 	// is missing so the next backend can be tried.
 	New func(w, h int, o Options) (Encoder, error)
@@ -162,7 +164,7 @@ func Codecs(o Options) []Codec {
 	var out []Codec
 	for _, c := range []Codec{AV1, H265, H264, VP9, VP8} {
 		for _, b := range Backends(c) {
-			if allowed(b, o.Backend) && (!o.TenBit || b.TenBit) {
+			if (!o.FullChroma || b.FullChroma) && allowed(b, o.Backend) && (!o.TenBit || b.TenBit) {
 				out = append(out, c)
 				break
 			}
@@ -188,7 +190,7 @@ func allowed(b Backend, want string) bool {
 func New(c Codec, w, h int, o Options) (Encoder, error) {
 	var errs []error
 	for _, b := range Backends(c) {
-		if !allowed(b, o.Backend) || (o.TenBit && !b.TenBit) {
+		if (o.FullChroma && !b.FullChroma) || !allowed(b, o.Backend) || (o.TenBit && !b.TenBit) {
 			continue
 		}
 		key := fmt.Sprintf("%s@%dx%d", b.Name, w, h)

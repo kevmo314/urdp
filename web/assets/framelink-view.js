@@ -10,8 +10,9 @@ export function unsupported(transport, scope = globalThis) {
   return '';
 }
 
-export async function decodableCodecs() {
+export async function decodableCodecs(fullChroma = false) {
   const checks = await Promise.all(Object.entries(CODECS).map(async ([name, codec]) => {
+    if (!fullChroma && name.startsWith('AV1-444')) return false;
     try { return (await VideoDecoder.isConfigSupported({ codec, optimizeForLatency: true })).supported && name; } catch { return false; }
   }));
   return checks.filter(Boolean);

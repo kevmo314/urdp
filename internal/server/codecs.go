@@ -111,9 +111,16 @@ func offeredVideoCodecs(sdp string) []string {
 type videoFormat struct {
 	codec encoder.Codec
 	ten   bool
+	full  bool
 }
 
 func (f videoFormat) name() string {
+	if f.full {
+		if f.ten {
+			return "AV1-444-10"
+		}
+		return "AV1-444"
+	}
 	if f.ten {
 		return string(f.codec) + "-10"
 	}
@@ -144,11 +151,21 @@ func (s *Server) selectVideo(requested string, offered []string, link, allowTen 
 	opts.TenBit = true
 	ten := encoder.Codecs(opts)
 	for _, c := range prefs {
+		if link && c == encoder.AV1 {
+			opts.FullChroma = true
+			for _, depth := range []bool{true, false} {
+				f := videoFormat{codec: c, ten: depth, full: true}
+				opts.TenBit = depth
+				if slices.Contains(offered, f.name()) && slices.Contains(encoder.Codecs(opts), c) {
+					return f
+				}
+			}
+		}
 		if allowTen && slices.Contains(ten, c) && slices.Contains(offered, string(c)+"-10") {
-			return videoFormat{c, true}
+			return videoFormat{codec: c, ten: true}
 		}
 		if slices.Contains(eight, c) && slices.Contains(offered, string(c)) {
-			return videoFormat{c, false}
+			return videoFormat{codec: c}
 		}
 	}
 	return videoFormat{}

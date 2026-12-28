@@ -128,3 +128,31 @@ func TestTenBitStreams(t *testing.T) {
 		})
 	}
 }
+
+func TestAV1FullChroma(t *testing.T) {
+	for _, ten := range []bool{false, true} {
+		opts := Options{FullChroma: true, TenBit: ten}
+		if !slices.Contains(Codecs(opts), AV1) {
+			if ten {
+				continue
+			}
+			t.Fatal("missing 444 support")
+		}
+		e, err := New(AV1, 320, 180, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames := encodeSequence(t, e, 320, 180, 4, 0, 2)
+		e.Close()
+		checkDecodes(t, "AV01", 320, 180, frames)
+		path := writeIVF(t, "AV01", 320, 180, frames)
+		out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=pix_fmt,profile", "-of", "default=nw=1", path).CombinedOutput()
+		want := "yuv444p"
+		if ten {
+			want += "10le"
+		}
+		if err != nil || !strings.Contains(string(out), "profile=High\n") || !strings.Contains(string(out), "pix_fmt="+want+"\n") {
+			t.Fatalf("expected High %s, got %s %v", want, out, err)
+		}
+	}
+}

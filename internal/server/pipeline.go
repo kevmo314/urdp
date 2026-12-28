@@ -22,13 +22,13 @@ import (
 // pipeline captures and encodes one source and fans the result out to
 // every viewer through a shared track.
 type pipeline struct {
-	id       string
-	key      string // in Server.pipelines
-	src      capture.Source
-	codec    encoder.Codec
-	track    *webrtc.TrackLocalStaticRTP
-	opts     encoder.Options
-	tenReady chan struct{} // closed after the first successful 10-bit keyframe
+	id           string
+	key          string // in Server.pipelines
+	src          capture.Source
+	codec        encoder.Codec
+	track        *webrtc.TrackLocalStaticRTP
+	opts         encoder.Options
+	profileReady chan struct{} // closed after the first successful profile keyframe
 
 	keyframe atomic.Bool
 	done     chan struct{} // closed when the capture loop exits
@@ -147,6 +147,7 @@ func (p *pipeline) congested(now time.Time) bool {
 }
 
 type pipelineStats struct {
+	FullChroma     bool
 	BitDepth       int
 	SourceTransfer string
 	Width, Height  int
@@ -174,7 +175,7 @@ func newPipeline(id string, c encoder.Codec, src capture.Source, opts encoder.Op
 
 // newLinkPipeline sends to link's viewer alone, if link is set.
 func newLinkPipeline(id string, c encoder.Codec, src capture.Source, opts encoder.Options, link *frameLink) (*pipeline, error) {
-	v := (videoFormat{c, opts.TenBit}).rtp()
+	v := (videoFormat{codec: c, ten: opts.TenBit}).rtp()
 	track, err := webrtc.NewTrackLocalStaticRTP(
 		webrtc.RTPCodecCapability{MimeType: v.mime, ClockRate: 90000, SDPFmtpLine: v.fmtp},
 		"video", "urdp-"+id)
@@ -186,8 +187,8 @@ func newLinkPipeline(id string, c encoder.Codec, src capture.Source, opts encode
 		done: make(chan struct{}), stop: make(chan struct{}),
 		viewers: map[*session]*viewerRate{}, link: link,
 	}
-	if opts.TenBit {
-		p.tenReady = make(chan struct{})
+	if opts.TenBit || opts.FullChroma {
+		p.profileReady = make(chan struct{})
 	}
 	go p.run()
 	return p, nil
@@ -195,9 +196,9 @@ func newLinkPipeline(id string, c encoder.Codec, src capture.Source, opts encode
 
 // Hardware registration alone does not guarantee support at this size.
 // Confirm the profile before committing it to the answer.
-func (p *pipeline) confirmTenBit() bool {
+func (p *pipeline) confirmProfile() bool {
 	select {
-	case <-p.tenReady:
+	case <-p.profileReady:
 		return true
 	case <-p.done:
 		return false
@@ -224,10 +225,10 @@ func (p *pipeline) run() {
 	defer close(p.done)
 	defer p.src.Close()
 
-	probing := p.opts.TenBit
+	probing := p.opts.TenBit || p.opts.FullChroma
 	var srgb bool
 	depth := 8
-	if probing {
+	if p.opts.TenBit {
 		depth = 10
 		if src, ok := p.src.(interface{ EnableTenBit() }); ok {
 			src.EnableTenBit()
@@ -446,14 +447,14 @@ func (p *pipeline) run() {
 			if probing {
 				data, key, err := enc.Encode(f, 0, true)
 				if err != nil || !key || len(data) == 0 {
-					log.Printf("source %s: 10-bit keyframe failed (%v)", p.id, err)
+					log.Printf("source %s: profile keyframe failed (%v)", p.id, err)
 					return
 				}
 				if p.codec == encoder.H265 && !hevcMain10(data) {
 					log.Printf("source %s: expected HEVC Main 10 sequence header", p.id)
 					return
 				}
-				close(p.tenReady)
+				close(p.profileReady)
 			}
 			lastOpenErr = ""
 			bufferMs, badBufferMs = 0, 0
@@ -563,7 +564,7 @@ func (p *pipeline) run() {
 		if srgb {
 			transfer = "srgb"
 		}
-		p.stats = pipelineStats{BitDepth: depth, SourceTransfer: transfer,
+		p.stats = pipelineStats{FullChroma: p.opts.FullChroma, BitDepth: depth, SourceTransfer: transfer,
 			Width: ew, Height: eh, Rates: rates,
 			SendMs:      float64(sending.Microseconds()) / 1000,
 			CaptureMs:   float64(t0.Sub(captureStart).Microseconds()) / 1000, // includes waiting for an update
