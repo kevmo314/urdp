@@ -142,8 +142,15 @@ func (s *windowsSource) Capture(wait time.Duration) (*Frame, bool, error) {
 	return &s.frame, hr == 0, nil
 }
 
+// EnableHDR10 requests linear scRGB before the first frame is captured.
+func (s *windowsSource) EnableHDR10() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.native != nil && C.capture_hdr10(s.native) >= 0
+}
+
 // D3D11Texture is a Windows frame left in GPU memory: an ID3D11Texture2D
-// (DXGI_FORMAT_B8G8R8A8_UNORM, at least Width x Height) on an
+// (BGRA8 or FP16 scRGB in HDR mode, at least Width x Height) on an
 // ID3D11Device. It is owned by the source and overwritten by the next
 // Capture.
 type D3D11Texture struct {

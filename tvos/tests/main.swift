@@ -37,7 +37,11 @@ precondition(sent.last! == (8, 6, true, false))
 let header = "a=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n"
 let base = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n"
 let offer = base + header + "a=rtcp-fb:96 nack\r\n"
+let oldSettings = Data(#"{"codec":"H265","lossV2":false,"adaptive":false,"forwardPads":true}"#.utf8)
+let oldOptions = try! JSONDecoder().decode(StreamOptions.self, from: oldSettings)
+precondition(oldOptions.hdr10 == nil && oldOptions.codec == "H265")
 var options = StreamOptions()
+options.hdr10 = true
 precondition(options.offerSDP(offer) == offer)
 options.adaptive = true
 precondition(options.offerSDP(offer) == base + "a=rtcp-fb:96 nack\r\n")

@@ -2,6 +2,7 @@ import Foundation
 
 struct StreamOptions: Codable, Equatable {
     var codec = ""
+    var hdr10: Bool? // absent on previously saved servers
     var lossV2 = false
     var adaptive = false
     var forwardPads = true

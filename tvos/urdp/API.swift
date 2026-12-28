@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 /// A saved urdp host.
 struct Server: Codable, Identifiable, Hashable {
@@ -183,11 +184,15 @@ struct API {
     /// Posts an SDP offer for a source and returns the answer SDP.
     /// Throws SourceGone if the source no longer exists.
     func offer(source: Source, sdp: String, options: StreamOptions) async throws -> String {
-        let query = source.kind == .controller ? [URLQueryItem(name: "mode", value: "controller")] : [
+        var query = source.kind == .controller ? [URLQueryItem(name: "mode", value: "controller")] : [
             URLQueryItem(name: "source", value: source.id),
             URLQueryItem(name: "codec", value: options.codec),
             URLQueryItem(name: "cc", value: options.lossV2 ? "loss-v2" : "")
         ]
+        if source.kind != .controller, options.codec == "H265", options.hdr10 == true,
+           AVPlayer.availableHDRModes.contains(.hdr10) {
+            query.append(URLQueryItem(name: "hdr", value: "10"))
+        }
         var r = request("/api/offer", query: query)
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")

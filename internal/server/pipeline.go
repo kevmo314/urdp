@@ -234,6 +234,12 @@ func (p *pipeline) run() {
 		}
 	}
 
+	if p.opts.HDR10 {
+		src, ok := p.src.(interface{ EnableHDR10() bool })
+		if !ok || !src.EnableHDR10() {
+			return
+		}
+	}
 	var enc encoder.Encoder
 	var lastOpenErr string
 	defer func() {
@@ -286,7 +292,7 @@ func (p *pipeline) run() {
 	applyCapture := func() {
 		gs, hasGPU := p.src.(interface{ SetGPUOutput(bool) error })
 		sc, hasScale := p.src.(interface{ SetScale(int) bool })
-		gpu := hasGPU && enc != nil && acceptsGPU(enc)
+		gpu := hasGPU && (p.opts.HDR10 || enc != nil && acceptsGPU(enc))
 		if gpu {
 			// On failure capture keeps its old format: GPU-capable
 			// encoders take CPU frames too, and GPU-only frames are
@@ -560,7 +566,9 @@ func (p *pipeline) run() {
 		ew, eh := enc.Size()
 		p.statsMu.Lock()
 		transfer := "unknown"
-		if srgb {
+		if p.opts.HDR10 {
+			transfer = "pq"
+		} else if srgb {
 			transfer = "srgb"
 		}
 		p.stats = pipelineStats{BitDepth: depth, SourceTransfer: transfer,
