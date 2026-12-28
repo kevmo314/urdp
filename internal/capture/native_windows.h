@@ -23,6 +23,7 @@ long capture_displays(capture_display **out, int *count);
 long capture_open_display(unsigned int adapter, unsigned int output, capture_native **out);
 void capture_dpi(void);
 long capture_open(uint64_t hwnd, capture_native **out);
+long capture_hdr10(capture_native *s);
 long capture_bounds(capture_native *s, capture_rect *r);
 // A frame is either CPU pixels or, in GPU mode, a D3D11 texture (BGRA,
 // at least w x h) on device. The texture is owned by the capture and is

@@ -21,6 +21,10 @@ struct StreamSettings: View {
                              values: [""] + (info?.codecs ?? ["H264", "H265", "AV1", "VP9", "VP8"])) {
                     $0.isEmpty ? "Automatic" : $0
                 }
+                if options.codec == "H265" {
+                    Toggle("HDR10 on compatible displays", isOn: Binding(
+                        get: { options.hdr10 == true }, set: { options.hdr10 = $0 }))
+                }
                 StreamChoice(title: "Congestion control", selection: $options.lossV2, values: [false, true]) {
                     $0 ? "GCC + Loss V2" : "GCC"
                 }

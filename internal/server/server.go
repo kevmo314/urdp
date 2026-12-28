@@ -449,11 +449,15 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 // one if needed. Viewers of the same source share it when they use the same
 // codec and bit depth. A frame link has a pipeline to itself, since what it encodes
 // depends on what its one viewer received.
-func (s *Server) acquire(id string, format videoFormat, link *frameLink) (*pipeline, error) {
+func (s *Server) acquire(id string, format videoFormat, link *frameLink, hdr bool) (*pipeline, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := id + "@" + format.name()
+	if hdr {
+		key += "-HDR10"
+	}
 	opts := s.cfg.Encoder
+	opts.HDR10 = hdr
 	opts.TenBit = format.ten
 	opts.FullChroma = format.full
 	if link != nil {
@@ -552,7 +556,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unknown transport", http.StatusBadRequest)
 			return
 		}
-		answer, err = s.negotiate(strings.Trim(q.Get("source"), "/"), offer, q.Get("codec"), q.Get("cc") == "loss-v2", decodes)
+		answer, err = s.negotiate(q.Get("hdr") == "10", strings.Trim(q.Get("source"), "/"), offer, q.Get("codec"), q.Get("cc") == "loss-v2", decodes)
 	}
 	if errors.Is(err, capture.ErrNotFound) {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -569,7 +573,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 // complete answer (non-trickle: candidates are embedded in the SDP). If
 // decodes is set, video goes through a frame link instead of a WebRTC
 // track, in one of the codecs it names.
-func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec string, useV2 bool, decodes []string) (*viewerAnswer, error) {
+func (s *Server) negotiate(hdr bool, id string, offer webrtc.SessionDescription, codec string, useV2 bool, decodes []string) (*viewerAnswer, error) {
 	cfg := s.cfg
 	var link *frameLink
 	var linkInfo *linkAnswer
@@ -594,7 +598,18 @@ func (s *Server) negotiate(id string, offer webrtc.SessionDescription, codec str
 			return nil, errors.New("no video codec in common")
 		}
 		var err error
-		p, err = s.acquire(id, format, link)
+		if hdr && link == nil && format.codec == encoder.H265 && format.ten {
+			p, err = s.acquire(id, format, nil, true)
+			if err == nil {
+				if p.confirmProfile() {
+					cfg.videoFormat = format
+					break
+				}
+				s.release(p)
+			}
+			hdr = false
+		}
+		p, err = s.acquire(id, format, link, false)
 		if err != nil {
 			if link != nil {
 				link.close()

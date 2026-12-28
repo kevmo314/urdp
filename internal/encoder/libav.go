@@ -280,7 +280,11 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 		if ctx == nil {
 			return nil, averr("open "+name, cerr)
 		}
-		if o.SRGB {
+		if o.HDR10 {
+			ctx.color_primaries = C.AVCOL_PRI_BT2020
+			ctx.color_trc = C.AVCOL_TRC_SMPTE2084
+			ctx.colorspace = C.AVCOL_SPC_BT2020_NCL
+		} else if o.SRGB {
 			ctx.color_trc = C.AVCOL_TRC_IEC61966_2_1
 		}
 		if gpu {
@@ -313,10 +317,16 @@ func newLibav(name string, codec Codec, opts []string, w, h int, o Options) (Enc
 			e.ctx, e.gpu, e.device = ctx, true, o.GPUDevice
 			e.hw = C.av_frame_alloc()
 		} else {
+			if o.HDR10 {
+				return nil, err
+			}
 			log.Printf("encoder: %s can't take GPU frames, using CPU frames: %v", name, err)
 		}
 	}
 	if e.ctx == nil {
+		if o.HDR10 {
+			return nil, errors.New("HDR10 requires GPU input")
+		}
 		ctx, err := open(false)
 		if err != nil {
 			return nil, err
@@ -421,6 +431,9 @@ func (e *libavEncoder) receive() ([]byte, bool, error) {
 	e.buf = append(e.buf[:0], unsafe.Slice((*byte)(unsafe.Pointer(e.pkt.data)), int(e.pkt.size))...)
 	key := C.pkt_is_key(e.pkt) != 0
 	C.av_packet_unref(e.pkt)
+	if key && e.ctx.color_trc == C.AVCOL_TRC_SMPTE2084 {
+		e.buf = withHDR10Metadata(e.buf)
+	}
 	return e.buf, key, nil
 }
 

@@ -2,6 +2,19 @@
 
 A native viewer for tvOS 17 and later. Add a urdp server, then select a display or window. The app uses WebRTC for audio, video and input. It presents decoded frames immediately through `AVSampleBufferDisplayLayer`. With H.265 it asks for 10-bit video, which bands less in dark gradients, and falls back to 8-bit if the host can't encode it.
 
+## HDR10
+
+On a Windows host with an HDR monitor, turn on Windows HDR and select that display
+(or a single-monitor desktop). On Apple TV choose **Stream Settings → H265 → HDR10
+on compatible displays**. The viewer requests HDR only when the output supports it.
+The host probes HEVC Main 10 using AMF or NVENC before connecting. Check
+`stats.SourceTransfer` for `pq` under `/api/stats`.
+
+This path converts linear FP16 scRGB to limited-range BT.2020/PQ on the GPU.
+The mastering volume has a 1,000-nit ceiling. Brighter highlights clip.
+App windows, rotated outputs, stitched desktops and unsupported hardware use the
+existing SDR path. Reconnect after changing the display's HDR setting.
+
 ## Choosing a session
 
 - **Stream Settings** saves preferences per server on this Apple TV. Choose a codec, GCC or GCC + Loss V2, and whether to forward controllers. Live requests immediate playout. Adaptive buffer lets WebRTC adjust to jitter. Applying changes during playback reconnects the stream.

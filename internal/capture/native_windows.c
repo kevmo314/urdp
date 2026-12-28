@@ -6,7 +6,7 @@
 #include <d3d10.h>
 #include <d3d11.h>
 #include <dwmapi.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
@@ -40,7 +40,7 @@ struct capture_native {
     size_t rotated_size;
     capture_wgc *wgc;
     // GPU mode: frames stay in gpu (D3D11_USAGE_DEFAULT) on device.
-    int gpu_mode;
+    int gpu_mode, hdr10;
     ID3D11Texture2D *gpu;
     // Monitors of a composite on the parent's adapter share its device,
     // so their textures can be composited on the GPU.
@@ -203,14 +203,25 @@ static HRESULT desktop_init(capture_native *s) {
         } else if (!s->device)
             hr = create_device((IDXGIAdapter *)adapter, &s->device, &s->context);
     }
+    if (SUCCEEDED(hr) && s->hdr10) {
+        IDXGIOutput6 *out6 = NULL;
+        DXGI_OUTPUT_DESC1 display;
+        hr = IDXGIOutput_QueryInterface(output, &IID_IDXGIOutput6, (void **)&out6);
+        if (SUCCEEDED(hr))
+            hr = IDXGIOutput6_GetDesc1(out6, &display);
+        RELEASE(out6);
+        if (SUCCEEDED(hr) && (display.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                             desc.Rotation != DXGI_MODE_ROTATION_IDENTITY))
+            hr = DXGI_ERROR_UNSUPPORTED;
+    }
     for (int attempt = 0; SUCCEEDED(hr) && attempt < 2; attempt++) {
         hr = IDXGIOutput_QueryInterface(output, &IID_IDXGIOutput5, (void **)&output5);
         if (SUCCEEDED(hr)) {
-            const DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            const DXGI_FORMAT format = s->hdr10 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
             hr = IDXGIOutput5_DuplicateOutput1(output5, (IUnknown *)s->device, 0, 1, &format,
                                                &s->dup);
         }
-        if (FAILED(hr)) {
+        if (FAILED(hr) && !s->hdr10) {
             hr = IDXGIOutput_QueryInterface(output, &IID_IDXGIOutput1, (void **)&output1);
             if (SUCCEEDED(hr))
                 hr = IDXGIOutput1_DuplicateOutput(output1, (IUnknown *)s->device, &s->dup);
@@ -232,6 +243,14 @@ static HRESULT desktop_init(capture_native *s) {
     RELEASE(factory);
     return hr;
 }
+// Only an individual HDR desktop output has an unambiguous color space.
+long capture_hdr10(capture_native *s) {
+    if (s->hwnd || s->outputs)
+        return DXGI_ERROR_UNSUPPORTED;
+    s->hdr10 = s->gpu_mode = 1;
+    return desktop_init(s);
+}
+
 static HRESULT window_bounds(capture_native *s) {
     if (s->hwnd) {
         RECT client;
@@ -395,6 +414,8 @@ long capture_open(uint64_t hwnd, capture_native **out) {
     return S_OK;
 }
 static HRESULT gdi_frame(capture_native *s) {
+    if (s->hdr10)
+        return DXGI_ERROR_WAIT_TIMEOUT; // GDI would silently clip the highlights.
     int w = s->rect.w, h = s->rect.h;
     s->present = capture_now_100ns();
     if (s->hwnd && !IsWindow(s->hwnd))
@@ -490,7 +511,7 @@ static HRESULT texture_frame(capture_native *s, ID3D11Texture2D *texture, const 
                              const DXGI_OUTDUPL_FRAME_INFO *info) {
     D3D11_TEXTURE2D_DESC d, desc;
     ID3D11Texture2D_GetDesc(texture, &d);
-    if (d.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+    if (d.Format != (s->hdr10 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM))
         return DXGI_ERROR_UNSUPPORTED;
     desc = d;
     if (box) {

@@ -44,6 +44,7 @@ func ParseCodec(s string) (Codec, error) {
 
 // Options configures an encoder.
 type Options struct {
+	HDR10       bool // require scRGB input and PQ/BT.2020 HEVC Main 10
 	SRGB        bool // signal the source transfer function when explicitly known
 	FullChroma  bool // require 4:4:4
 	TenBit      bool // require 10-bit output; never silently downgrade a negotiated profile
@@ -194,6 +195,12 @@ func New(c Codec, w, h int, o Options) (Encoder, error) {
 			continue
 		}
 		key := fmt.Sprintf("%s@%dx%d", b.Name, w, h)
+		if o.HDR10 {
+			if !o.TenBit || (b.Name != "libav-hevc_nvenc" && b.Name != "libav-hevc_amf") {
+				continue
+			}
+			key += "/hdr10"
+		}
 		if o.SRGB {
 			key += "/srgb"
 		}

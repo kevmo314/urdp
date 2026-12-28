@@ -64,12 +64,16 @@ final class TenBitDecoder: NSObject, LKRTCVideoDecoder {
                 self?.lock.unlock()
                 return
             }
-            // Label colors like the library's decoder, so both depths look alike.
-            CVBufferRemoveAttachment(picture, kCVImageBufferCGColorSpaceKey)
-            for (key, value) in [(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
-                                 (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB),
-                                 (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2)] {
-                CVBufferSetAttachment(picture, key, value, .shouldPropagate)
+            // Preserve PQ, Rec.2020 and mastering metadata supplied by VideoToolbox.
+            let transfer = CVBufferCopyAttachment(picture, kCVImageBufferTransferFunctionKey, nil)
+            if transfer as? String != kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String {
+                // Label colors like the library's decoder, so both depths look alike.
+                CVBufferRemoveAttachment(picture, kCVImageBufferCGColorSpaceKey)
+                for (key, value) in [(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
+                                     (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB),
+                                     (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2)] {
+                    CVBufferSetAttachment(picture, key, value, .shouldPropagate)
+                }
             }
             let frame = LKRTCVideoFrame(buffer: LKRTCCVPixelBuffer(pixelBuffer: picture), rotation: ._0, timeStampNs: 0)
             frame.timeStamp = Int32(bitPattern: stamp)

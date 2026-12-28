@@ -685,7 +685,7 @@ func TestTenBitWebRTC(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-gathered
-	answer, err := s.negotiate("", *pc.LocalDescription(), "VP9", false, nil)
+	answer, err := s.negotiate(false, "", *pc.LocalDescription(), "VP9", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

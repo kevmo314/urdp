@@ -8,14 +8,16 @@ package encoder
 // it to YUV on the GPU.
 
 /*
-#cgo LDFLAGS: -ld3d11
+#cgo LDFLAGS: -ld3d11 -ld3dcompiler
 #define COBJMACROS
 #include <d3d11.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
 
-static int setup_d3d11(AVCodecContext *c, void *device, int w, int h) {
+#include "hdr10_windows.h"
+
+static int setup_d3d11(AVCodecContext *c, void *device, int w, int h, const char *shader) {
 	AVBufferRef *dev = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
 	if (!dev) return AVERROR(ENOMEM);
 	AVD3D11VADeviceContext *d = ((AVHWDeviceContext *)dev->data)->hwctx;
@@ -27,7 +29,7 @@ static int setup_d3d11(AVCodecContext *c, void *device, int w, int h) {
 	if (!frames) { av_buffer_unref(&dev); return AVERROR(ENOMEM); }
 	AVHWFramesContext *fc = (AVHWFramesContext *)frames->data;
 	fc->format = AV_PIX_FMT_D3D11;
-	fc->sw_format = AV_PIX_FMT_BGRA;
+	fc->sw_format = shader ? AV_PIX_FMT_P010LE : AV_PIX_FMT_BGRA;
 	fc->width = w;
 	fc->height = h;
 	// Separate textures, not FFmpeg's default texture array: AMF reads
@@ -36,9 +38,13 @@ static int setup_d3d11(AVCodecContext *c, void *device, int w, int h) {
 	// frame, as needed; only one or two are ever in use.
 	fc->initial_pool_size = 0;
 	((AVD3D11VAFramesContext *)fc->hwctx)->BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-	if ((r = av_hwframe_ctx_init(frames)) < 0) { av_buffer_unref(&frames); av_buffer_unref(&dev); return r; }
+	if (shader) {
+        ((AVD3D11VAFramesContext *)fc->hwctx)->BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        if ((r = hdr_init(fc,d->device,shader)) < 0) { av_buffer_unref(&frames); av_buffer_unref(&dev); return r; }
+    }
+    if ((r = av_hwframe_ctx_init(frames)) < 0) { av_buffer_unref(&frames); av_buffer_unref(&dev); return r; }
 	c->pix_fmt = AV_PIX_FMT_D3D11;
-	c->sw_pix_fmt = AV_PIX_FMT_BGRA;
+	c->sw_pix_fmt = fc->sw_format;
 	c->hw_frames_ctx = frames;
 	c->hw_device_ctx = dev;
 	return 0;
@@ -82,6 +88,7 @@ static AVFrame *alloc_bgra(int w, int h) {
 import "C"
 
 import (
+	_ "embed"
 	"errors"
 	"fmt"
 	"unsafe"
@@ -89,15 +96,21 @@ import (
 	"github.com/kevmo314/urdp/internal/capture"
 )
 
+//go:embed hdr10.hlsl
+var hdrShader string
+
 func libavGPUSetup(ctx *C.AVCodecContext, device any, w, h int) error {
-	if ctx.pix_fmt == C.AV_PIX_FMT_P010LE {
+	var shader *C.char
+	if ctx.color_trc == C.AVCOL_TRC_SMPTE2084 {
+		shader = cstr(hdrShader)
+	} else if ctx.pix_fmt == C.AV_PIX_FMT_P010LE {
 		return fmt.Errorf("D3D11 import is 8-bit")
 	}
 	d, ok := device.(capture.D3D11Device)
 	if !ok || d == nil {
 		return fmt.Errorf("unsupported GPU device %T", device)
 	}
-	if r := C.setup_d3d11(ctx, unsafe.Pointer(d), C.int(w), C.int(h)); r < 0 {
+	if r := C.setup_d3d11(ctx, unsafe.Pointer(d), C.int(w), C.int(h), shader); r < 0 {
 		return averr("D3D11 frames", r)
 	}
 	return nil
@@ -118,7 +131,19 @@ func (e *libavEncoder) sendGPU(f *capture.Frame, ptsMs int64, keyframe bool) err
 		if capture.D3D11Device(t.Device) != e.device {
 			return fmt.Errorf("%w: capture GPU device changed", ErrReopen)
 		}
-		C.copy_texture(e.ctx, e.hw, t.Texture, C.int(t.Mip))
+		if e.ctx.color_trc == C.AVCOL_TRC_SMPTE2084 {
+			if hr := C.hdr_convert(e.ctx, e.hw, t.Texture, C.int(t.Mip)); hr < 0 {
+				return fmt.Errorf("HDR10 conversion failed: 0x%x", uint32(hr))
+			}
+			e.hw.color_trc = e.ctx.color_trc
+			e.hw.color_primaries = e.ctx.color_primaries
+			e.hw.colorspace = e.ctx.colorspace
+			e.hw.color_range = e.ctx.color_range
+		} else {
+			C.copy_texture(e.ctx, e.hw, t.Texture, C.int(t.Mip))
+		}
+	case e.ctx.color_trc == C.AVCOL_TRC_SMPTE2084:
+		return errors.New("HDR10 requires FP16 textures")
 	case f.Pix != nil:
 		if e.bgra == nil {
 			if e.bgra = C.alloc_bgra(C.int(e.w), C.int(e.h)); e.bgra == nil {
