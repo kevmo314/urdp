@@ -4,17 +4,16 @@
 //
 //   node scripts/e2e.mjs [url] [seconds] [max-p50-ms]
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const [url = 'http://localhost:8000/?probe', secs = '10', maxP50 = '200'] = process.argv.slice(2);
 const chromeBin = process.env.CHROME || 'google-chrome';
 const profile = mkdtempSync(join(tmpdir(), 'urdp-e2e-'));
-const port = 9333;
 const chrome = spawn(chromeBin, ['--kiosk', '--no-first-run', '--no-default-browser-check',
   '--autoplay-policy=no-user-gesture-required',
-  `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, url], { stdio: 'ignore' });
+  `--user-data-dir=${profile}`, '--remote-debugging-port=0', url], { stdio: 'ignore' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const done = async (code) => {
   chrome.kill();
@@ -27,7 +26,8 @@ let ws;
 for (let i = 0; i < 100 && !ws; i++) {
   await sleep(200);
   try {
-    const page = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === 'page');
+    const port = parseInt(readFileSync(join(profile, 'DevToolsActivePort'), 'utf8'), 10);
+    const page = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === 'page' && t.url.startsWith(url));
     if (page) ws = new WebSocket(page.webSocketDebuggerUrl);
   } catch { /* not up yet */ }
 }
@@ -42,8 +42,18 @@ const evaluate = (expression) => new Promise((r) => {
   ws.send(JSON.stringify({ id: i, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
 });
 
-await sleep(1500);
-await evaluate("document.getElementById('start').click()");
+// Chrome can expose the target before the viewer module has installed its handler.
+let started = false;
+for (let i = 0; i < 100 && !started; i++) {
+  started = await evaluate(`(() => {
+    const button = document.getElementById('start');
+    if (!button?.onclick || button.disabled) return false;
+    button.click();
+    return true;
+  })()`);
+  if (!started) await sleep(100);
+}
+if (!started) { console.error('viewer Connect button never became ready'); await done(1); }
 const p50s = [];
 const transport = new URL(url).searchParams.get('transport');
 for (let i = 0; i < +secs; i++) {
