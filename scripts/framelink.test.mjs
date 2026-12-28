@@ -225,3 +225,10 @@ test('memory pressure shortens playout and reset releases remaining pictures', t
   assert.deepEqual(closed, [0, 2]);
   assert.equal(q.bytes, 0);
 });
+
+test('refresh jitter near a frame boundary does not alternate skips and repeats', t => {
+  const { push, tick, shown } = playback(t, 100);
+  for (let i = 0; i < 4; i++) push(i, i * 17, 0);
+  for (const time of [116, 135, 150, 168]) tick(time);
+  assert.deepEqual(shown, [0, 1, 2, 3]);
+});

@@ -10,7 +10,9 @@ WebCodecs only exists in secure contexts: `localhost` or HTTPS. A page at `http:
 
 ## Playback
 
-The worker decodes complete frames as soon as their references are available and reports them immediately. Live draws each decoded frame directly to the canvas. With `?transport=dc&smooth=250`, each display refresh draws the newest frame due on the host capture timeline, delayed by 250 ms. The queue holds at most 240 decoded frames and shortens the delay under memory pressure (a 256 MiB estimate at four bytes per pixel). Changing the hint takes effect without reconnecting. Switching to Live shows the newest queued picture and releases the rest.
+The worker decodes complete frames as soon as their references are available and reports them immediately. Live draws each decoded frame directly to the canvas. With `?transport=dc&smooth=250`, the worker follows the host capture timeline with a 250 ms delay. Each refresh draws one due frame. If a second frame is at least 5 ms overdue, the worker catches up to the newest due frame. This avoids alternating skips and repeats near a refresh boundary. The queue holds at most 240 decoded frames and shortens the delay under memory pressure (a 256 MiB estimate at four bytes per pixel). Changing the hint takes effect without reconnecting. Switching to Live shows the newest queued picture and releases the rest.
+
+Chrome can accelerate the worker’s 2D canvas. When benchmarking, check Canvas and Compositing in `chrome://gpu` and use a GPU-backed display. A WebGL renderer name alone does not tell you how fast the desktop presents frames. To identify the decoder, inspect `kVideoDecoderName` in the worker’s DevTools Protocol `Media.playerPropertiesChanged` events.
 
 ## Packets
 

@@ -337,7 +337,11 @@ export class PlayoutBuffer {
   render = time => {
     this.raf = undefined;
     const until = time - this.delay;
-    while (this.frames.length > 1 && this.frames[1].at <= until) this.take(false);
+    // A capture just across the refresh boundary can cause a skip followed
+    // by an empty refresh. Only catch up once the next frame is clearly due.
+    if (this.frames[1]?.at <= until - 5) {
+      while (this.frames[1]?.at <= until) this.take(false);
+    }
     if (this.frames[0]?.at <= until) this.take(true);
     if (this.frames.length) this.raf = requestAnimationFrame(this.render);
   };
