@@ -91,4 +91,4 @@ Limits:
 
 ## AI Disclosure
 
-The code is essentially all written by AI, but I wouldn't say it's vibe coded. I make regular contributions to [Pion](https://github.com/pion) and have worked in the live video space for many years now, so I still have strong opinions about how the entire stack works.
+The code is essentially all written by AI, but I wouldn't say it's vibe coded. I make regular contributions to [Pion](https://github.com/pion) and have worked in the live video space for many years now, so I still have strong opinions about how the entire stack works. Feel free to peruse my GitHub or email me at kevmo314@gmail.com if you'd like, I love talking about live video.
