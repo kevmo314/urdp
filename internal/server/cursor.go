@@ -78,17 +78,17 @@ func (s *session) sendCursor(c capture.Cursor) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	msg := struct {
-		Type     string  `json:"t"`
-		ID       *uint64 `json:"id,omitempty"`
-		CSS      string  `json:"css,omitempty"`
-		PNG      []byte  `json:"png,omitempty"`
-		X        *int    `json:"x,omitempty"`
-		Y        *int    `json:"y,omitempty"`
-		Hidden   bool    `json:"hidden,omitempty"`
-		Relative bool    `json:"relative,omitempty"`
+		Type        string  `json:"t"`
+		ID          *uint64 `json:"id,omitempty"`
+		CSS         string  `json:"css,omitempty"`
+		PNG         []byte  `json:"png,omitempty"`
+		X           *int    `json:"x,omitempty"`
+		Y           *int    `json:"y,omitempty"`
+		Hidden      bool    `json:"hidden,omitempty"`
+		PointerLock bool    `json:"pointerLock,omitempty"`
 	}{Type: "cursor", Hidden: c.Hidden}
 	if s.disp != nil {
-		msg.Relative = s.disp.SetRelativePointer(c.Hidden)
+		msg.PointerLock = s.disp.SupportsPointerLock()
 	}
 	if !c.Hidden {
 		msg.ID = &c.Serial
