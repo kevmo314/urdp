@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 406" width="840" height="406" role="img" aria-labelledby="title desc">
-  <title id="title">Distinct frames per second in the WebRTC viewer</title>
-  <desc id="desc">WebRTC at 1440p with Live, 250 ms and 500 ms playback. Mild jitter measured 54.00, 59.13 and 59.13 fps. Repeated stalls measured 54.22, 58.96 and 54.04 fps.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 474" width="840" height="474" role="img" aria-labelledby="title desc">
+  <title id="title">Distinct frames per second in the browser</title>
+  <desc id="desc">WebRTC Live, 250 ms, 500 ms and WebCodecs Live at 1440p. Mild jitter measured 54.00, 59.13, 59.13 and 54.57 fps. Repeated stalls measured 54.22, 58.96, 54.04 and 44.30 fps.</desc>
   <defs>
     <linearGradient id="bg" x2="0" y2="1">
       <stop stop-color="#18264a"/><stop offset="1" stop-color="#0a1023"/>
@@ -13,29 +13,31 @@
       .group { font-weight: 600 }
     </style>
   </defs>
-  <rect width="840" height="406" rx="18" fill="url(#bg)"/>
+  <rect width="840" height="474" rx="18" fill="url(#bg)"/>
   <text x="28" y="40" class="title">Visible frames per second</text>
   <text x="810" y="39" text-anchor="end" class="caption">1440p  /  H.264  /  60 fps source</text>
 
   <rect x="28" y="65" width="12" height="12" rx="3" fill="#79abff"/>
-  <text x="49" y="76">Live</text>
-  <rect x="112" y="65" width="12" height="12" rx="3" fill="#50e2c3"/>
-  <text x="133" y="76">250 ms</text>
-  <rect x="221" y="65" width="12" height="12" rx="3" fill="#ffc477"/>
-  <text x="242" y="76">500 ms</text>
-  <path stroke="#394969" d="M28 100H812 M28 235H812 M720 100V370"/>
+  <text x="49" y="76">WebRTC Live</text>
+  <rect x="174" y="65" width="12" height="12" rx="3" fill="#50e2c3"/>
+  <text x="195" y="76">250 ms</text>
+  <rect x="283" y="65" width="12" height="12" rx="3" fill="#ffc477"/>
+  <text x="304" y="76">500 ms</text>
+  <rect x="392" y="65" width="12" height="12" rx="3" fill="#d1a3ff"/>
+  <text x="413" y="76">WebCodecs Live</text>
+  <path stroke="#394969" d="M28 100H812 M28 269H812 M720 100V438"/>
   <g text-anchor="middle">
     <text x="662" y="77" class="caption">60 Hz video</text>
     <text x="769" y="77" class="caption">1 kHz probe</text>
-    <text x="176" y="387" class="caption">0</text>
-    <text x="316" y="387" class="caption">20</text>
-    <text x="456" y="387" class="caption">40</text>
-    <text x="596" y="387" class="caption">60</text>
+    <text x="176" y="455" class="caption">0</text>
+    <text x="316" y="455" class="caption">20</text>
+    <text x="456" y="455" class="caption">40</text>
+    <text x="596" y="455" class="caption">60</text>
   </g>
-  <path stroke="#405075" stroke-dasharray="3 5" d="M176 111V364 M316 111V364 M456 111V364 M596 111V364"/>
-  <text x="28" y="173" class="group">Mild jitter</text>
-  <text x="28" y="296" class="group">55 ms stalls</text>
-  <text x="28" y="318" class="caption">Twice a second</text>
+  <path stroke="#405075" stroke-dasharray="3 5" d="M176 111V432 M316 111V432 M456 111V432 M596 111V432"/>
+  <text x="28" y="190" class="group">Mild jitter</text>
+  <text x="28" y="347" class="group">55 ms stalls</text>
+  <text x="28" y="369" class="caption">Twice a second</text>
   <!-- Both groups use a zero baseline and seven pixels per fps. -->
   <g text-anchor="middle">
     <rect x="176" y="122" width="378" height="22" rx="4" fill="#79abff"/>
@@ -44,13 +46,17 @@
     <text x="662" y="173" class="value">59.13</text><text x="769" y="173">59.18</text>
     <rect x="176" y="190" width="413.91" height="22" rx="4" fill="#ffc477"/>
     <text x="662" y="207" class="value">59.13</text><text x="769" y="207">59.52</text>
+    <rect x="176" y="224" width="381.99" height="22" rx="4" fill="#d1a3ff"/>
+    <text x="662" y="241" class="value">54.57</text><text x="769" y="241">59.61</text>
   </g>
   <g text-anchor="middle">
-    <rect x="176" y="257" width="379.54" height="22" rx="4" fill="#79abff"/>
-    <text x="662" y="274" class="value">54.22</text><text x="769" y="274">54.35</text>
-    <rect x="176" y="291" width="412.72" height="22" rx="4" fill="#50e2c3"/>
-    <text x="662" y="308" class="value">58.96</text><text x="769" y="308">59.00</text>
-    <rect x="176" y="325" width="378.28" height="22" rx="4" fill="#ffc477"/>
-    <text x="662" y="342" class="value">54.04</text><text x="769" y="342">59.57</text>
+    <rect x="176" y="291" width="379.54" height="22" rx="4" fill="#79abff"/>
+    <text x="662" y="308" class="value">54.22</text><text x="769" y="308">54.35</text>
+    <rect x="176" y="325" width="412.72" height="22" rx="4" fill="#50e2c3"/>
+    <text x="662" y="342" class="value">58.96</text><text x="769" y="342">59.00</text>
+    <rect x="176" y="359" width="378.28" height="22" rx="4" fill="#ffc477"/>
+    <text x="662" y="376" class="value">54.04</text><text x="769" y="376">59.57</text>
+    <rect x="176" y="393" width="310.1" height="22" rx="4" fill="#d1a3ff"/>
+    <text x="662" y="410" class="value">44.30</text><text x="769" y="410">44.74</text>
   </g>
 </svg>
