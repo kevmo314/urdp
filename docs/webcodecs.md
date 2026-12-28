@@ -75,6 +75,8 @@ An earlier version could also use WebTransport datagrams. quic-go only offers co
 
 ## Temporal scalability
 
-Linux libvpx VP9 uses two temporal layers on the data channel. At 60 fps the base layer carries about 30 fps. The intervening frames use the same references without replacing any of them. Losing an entire enhancement frame therefore costs one picture. The next base picture can decode without waiting for feedback. The sender still repairs the last desktop update until a newer picture supersedes it.
+The data channel uses two temporal layers with Linux libvpx VP9 and Windows AMF H.264, HEVC and AV1. At 60 fps the base layer carries about 30 fps. The intervening frames use the same references without replacing any of them. Losing an entire enhancement frame therefore costs one picture. The next base picture can decode without waiting for feedback. The sender still repairs the last desktop update until a newer picture supersedes it.
+
+AMF selects each frame’s layer internally. The sender reads the AVC and HEVC output layer from the driver and the AV1 temporal ID from the frame header. If the driver rejects two layers, the encoder retries with one. Standard WebRTC video keeps its existing settings.
 
 Loss of a base picture can still stall playback. Parity, retransmissions and prediction from a confirmed reference remain available. The longer interval between base pictures can reduce compression efficiency during motion.

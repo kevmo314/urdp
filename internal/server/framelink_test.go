@@ -150,7 +150,7 @@ func TestFrameLinkRecovery(t *testing.T) {
 					id := l.next
 					sent[id] = data
 					_ = refs
-					if err := l.send(data, key, start.Add(now)); err != nil {
+					if err := l.send(data, key, false, start.Add(now)); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -263,7 +263,7 @@ func TestFrameLinkDecoderReset(t *testing.T) {
 	l.attach(simConn{send: func(b []byte) { sent = append(sent, b) }})
 	step := func(reset bool) (keys int, frames int) {
 		_, key := l.plan(true, false)
-		if err := l.send([]byte("frame"), key, now); err != nil {
+		if err := l.send([]byte("frame"), key, false, now); err != nil {
 			t.Fatal(err)
 		}
 		if reset {
@@ -344,7 +344,7 @@ func linkFuzz(ops []byte) {
 		case 0, 1:
 			if l.ready() {
 				_, key := l.plan(op&8 != 0, op&16 != 0)
-				_ = l.send(make([]byte, int(op)*40+1), key, now)
+				_ = l.send(make([]byte, int(op)*40+1), key, false, now)
 			}
 		case 2:
 			now = now.Add(time.Duration(op) * time.Millisecond)
@@ -561,7 +561,7 @@ func TestLinkKeyframeLimit(t *testing.T) {
 			l.attach(simConn{send: func([]byte) {}})
 			for range 600 { // 10 s
 				_, key := l.plan(canRefer, false)
-				if err := l.send(make([]byte, 60_000), key, now); err != nil {
+				if err := l.send(make([]byte, 60_000), key, false, now); err != nil {
 					t.Fatal(err)
 				}
 				now = now.Add(time.Second / 60)
@@ -585,7 +585,7 @@ func TestLinkKeyframeNotHonored(t *testing.T) {
 		if _, key := l.plan(false, false); !key {
 			t.Fatal("stopped asking")
 		}
-		if err := l.send(make([]byte, 100), false, time.Now()); err != nil {
+		if err := l.send(make([]byte, 100), false, false, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if sent != 0 || l.next != 1 || !l.recovering() {
@@ -593,7 +593,7 @@ func TestLinkKeyframeNotHonored(t *testing.T) {
 		}
 	}
 	l.plan(false, false)
-	if err := l.send(make([]byte, 100), true, time.Now()); err != nil || sent == 0 || l.recovering() {
+	if err := l.send(make([]byte, 100), true, false, time.Now()); err != nil || sent == 0 || l.recovering() {
 		t.Error("not satisfied by a keyframe", err, sent)
 	}
 }
@@ -679,7 +679,7 @@ func TestLinkRecoveryDuringKeyframeLimit(t *testing.T) {
 		l.attach(simConn{send: func([]byte) {}})
 		for range 2 {
 			_, key := l.plan(canRefer, false)
-			if err := l.send(make([]byte, 5000), key, now); err != nil {
+			if err := l.send(make([]byte, 5000), key, false, now); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -758,7 +758,7 @@ func sendFrames(t *testing.T, l *frameLink, sizes ...int) {
 	t.Helper()
 	for _, n := range sizes {
 		_, key := l.plan(true, false)
-		if err := l.send(make([]byte, n), key, l.now()); err != nil {
+		if err := l.send(make([]byte, n), key, false, l.now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -830,7 +830,7 @@ func TestLinkRejectedFrame(t *testing.T) {
 	sendFrames(t, l, 100)
 	l.plan(true, false)
 	refs := l.refs
-	if err := l.send(make([]byte, linkPayload*maxShards+1), false, time.Now()); err == nil {
+	if err := l.send(make([]byte, linkPayload*maxShards+1), false, false, time.Now()); err == nil {
 		t.Fatal("accepted an oversized frame")
 	}
 	if l.next != 2 || l.refs != refs || len(l.frames) != 1 {
@@ -910,7 +910,7 @@ func TestFrameLinkTemporalLayers(t *testing.T) {
 		if key != (id == 1) || !key && (refs.Update == 0) != (id%2 == 0) {
 			t.Fatalf("frame %d: key %v, slots %+v", id, key, refs)
 		}
-		if err := l.send([]byte("frame"), key, time.Now()); err != nil {
+		if err := l.send([]byte("frame"), key, false, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if l.frames[id].abandoned {
@@ -922,5 +922,34 @@ func TestFrameLinkTemporalLayers(t *testing.T) {
 	}
 	if !slices.Equal(decoded, []uint32{1, 3, 5, 7, 9}) {
 		t.Fatalf("base frames delivered: %v", decoded)
+	}
+}
+
+// Hardware reports a picture's layer only after encoding. Layer placement
+// can change across keyframes, so never infer dependencies from frame parity.
+func TestFrameLinkNativeLayers(t *testing.T) {
+	l, err := newFrameLink(5_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := newJSViewer(t)
+	var got []uint32
+	l.attach(simConn{send: func(b []byte) {
+		id := binary.LittleEndian.Uint32(b[4:])
+		if id == 2 || id == 5 {
+			return
+		}
+		for _, f := range viewer.call(map[string]any{"packet": b, "now": 1}).Frames {
+			got = append(got, f.ID)
+		}
+	}})
+	for id := 1; id <= 6; id++ {
+		_, key := l.plan(false, id == 4)
+		if err := l.send([]byte("frame"), key, id == 2 || id == 5, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(got, []uint32{1, 3, 4, 6}) {
+		t.Fatalf("decoded %v", got)
 	}
 }

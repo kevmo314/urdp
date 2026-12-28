@@ -53,6 +53,8 @@ type Options struct {
 	// KeyintSeconds is the periodic keyframe interval; keyframes are also
 	// produced on demand when the receiver reports loss (PLI).
 	KeyintSeconds int
+	// TemporalLayers requests disposable enhancement pictures for the frame link.
+	TemporalLayers bool
 	// Backend restricts the choice to the named backend ("x264", ...);
 	// "software" or "hardware" restrict by kind; "" picks automatically.
 	Backend string

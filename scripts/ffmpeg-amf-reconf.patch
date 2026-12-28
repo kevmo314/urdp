@@ -1,11 +1,70 @@
 diff --git a/libavcodec/amfenc.c b/libavcodec/amfenc.c
-index 20bc22d..0d83043 100644
+index 20bc22d..845b082 100644
 --- a/libavcodec/amfenc.c
 +++ b/libavcodec/amfenc.c
-@@ -389,6 +389,73 @@ static AMF_RESULT amf_release_attached_frame_ref(AMFEncoderContext *ctx, AMFBuff
+@@ -34,6 +34,7 @@
+ #include "libavutil/time.h"
+
+ #include "amfenc.h"
++#include "av1_parse.h"
+ #include "encode.h"
+
+ #define AMF_AV_FRAME_REF    L"av_frame_ref"
+@@ -101,7 +102,7 @@ static int amf_init_encoder(AVCodecContext *avctx)
+
+     switch (avctx->codec->id) {
+         case AV_CODEC_ID_H264:
+-            codec_id = AMFVideoEncoderVCE_AVC;
++            codec_id = ctx->temporal_layers > 1 ? AMFVideoEncoderVCE_SVC : AMFVideoEncoderVCE_AVC;
+             break;
+         case AV_CODEC_ID_HEVC:
+             codec_id = AMFVideoEncoder_HEVC;
+@@ -190,6 +191,31 @@ static int amf_copy_surface(AVCodecContext *avctx, const AVFrame *frame,
+     return 0;
+ }
+
++// AMF exposes the temporal layer on AVC and HEVC output buffers.
++// AV1 carries it in the frame OBU extension instead.
++static int amf_disposable(AVCodecContext *avctx, AVPacket *pkt, AMFBuffer *buffer)
++{
++    if (avctx->codec_id == AV_CODEC_ID_AV1) {
++        for (int pos = 0; pos < pkt->size;) {
++            int64_t size;
++            int start, type, tid, sid;
++            int len = parse_obu_header(pkt->data + pos, pkt->size - pos,
++                                       &size, &start, &type, &tid, &sid);
++            if (len <= 0)
++                return 0;
++            if (type == AV1_OBU_FRAME || type == AV1_OBU_FRAME_HEADER)
++                return tid == 1;
++            pos += len;
++        }
++        return 0;
++    } else {
++        const wchar_t *prop = avctx->codec_id == AV_CODEC_ID_H264 ?
++            AMF_VIDEO_ENCODER_OUTPUT_TEMPORAL_LAYER : AMF_VIDEO_ENCODER_HEVC_OUTPUT_TEMPORAL_LAYER;
++        AMFVariantStruct layer = {0};
++        return buffer->pVtbl->GetProperty(buffer, prop, &layer) == AMF_OK && layer.int64Value == 1;
++    }
++}
++
+ static int amf_copy_buffer(AVCodecContext *avctx, AVPacket *pkt, AMFBuffer *buffer)
+ {
+     AMFEncoderContext *ctx = avctx->priv_data;
+@@ -205,6 +231,9 @@ static int amf_copy_buffer(AVCodecContext *avctx, AVPacket *pkt, AMFBuffer *buff
+     }
+     memcpy(pkt->data, buffer->pVtbl->GetNative(buffer), size);
+
++    if (ctx->temporal_layers == 2 && amf_disposable(avctx, pkt, buffer))
++        pkt->flags |= AV_PKT_FLAG_DISPOSABLE;
++
+     switch (avctx->codec->id) {
+     case AV_CODEC_ID_H264:
+         buffer->pVtbl->GetProperty(buffer, AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &var);
+@@ -389,6 +418,73 @@ static AMF_RESULT amf_release_attached_frame_ref(AMFEncoderContext *ctx, AMFBuff
      return res;
  }
- 
+
 +av_cold int ff_amf_encode_reconf(AVCodecContext *avctx, AVDictionary **dict)
 +{
 +    AMFEncoderContext *ctx = avctx->priv_data;
@@ -77,10 +136,18 @@ index 20bc22d..0d83043 100644
  {
      AMFEncoderContext      *ctx = avctx->priv_data;
 diff --git a/libavcodec/amfenc.h b/libavcodec/amfenc.h
-index 6a38020..cd27e70 100644
+index 6a38020..dc9d1a5 100644
 --- a/libavcodec/amfenc.h
 +++ b/libavcodec/amfenc.h
-@@ -149,6 +149,7 @@ extern const AVCodecHWConfigInternal *const ff_amfenc_hw_configs[];
+@@ -66,6 +66,7 @@ typedef struct AMFEncoderContext {
+     // common encoder options
+
+     // Static options, have to be set before Init() call
++    int                 temporal_layers;
+     int                 usage;
+     int                 profile;
+     int                 level;
+@@ -149,6 +150,7 @@ extern const AVCodecHWConfigInternal *const ff_amfenc_hw_configs[];
  * Common encoder initization function
  */
  int ff_amf_encode_init(AVCodecContext *avctx);
@@ -89,10 +156,31 @@ index 6a38020..cd27e70 100644
  * Common encoder termination function
  */
 diff --git a/libavcodec/amfenc_av1.c b/libavcodec/amfenc_av1.c
-index a572d43..6deb2c5 100644
+index a572d43..40a1fc5 100644
 --- a/libavcodec/amfenc_av1.c
 +++ b/libavcodec/amfenc_av1.c
-@@ -724,7 +724,9 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
+@@ -30,6 +30,7 @@
+ #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
+ static const AVOption options[] = {
+
++    { "temporal_layers", "Temporal layers", OFFSET(temporal_layers), AV_OPT_TYPE_INT, { .i64 = 1 }, 1, 2, VE },
+     { "usage",                  "Set the encoding usage",                   OFFSET(usage),  AV_OPT_TYPE_INT,   {.i64 = -1 }, -1, AMF_VIDEO_ENCODER_AV1_USAGE_LOW_LATENCY_HIGH_QUALITY, VE, .unit = "usage" },
+     { "transcoding",            "Generic Transcoding",                      0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_AV1_USAGE_TRANSCODING               }, 0, 0, VE, .unit = "usage" },
+     { "ultralowlatency",        "ultra low latency transcoding",             0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY         }, 0, 0, VE, .unit = "usage" },
+@@ -575,6 +576,12 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
+     ctx->query_timeout_supported = res == AMF_OK && var.int64Value;
+
+     // init encoder
++    if (ctx->temporal_layers > 1) {
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_MAX_NUM_TEMPORAL_LAYERS, ctx->temporal_layers);
++        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF max temporal layers failed: %d\n", res);
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_NUM_TEMPORAL_LAYERS, ctx->temporal_layers);
++        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF temporal layers failed: %d\n", res);
++    }
+     res = ctx->encoder->pVtbl->Init(ctx->encoder, ctx->format, avctx->width, avctx->height);
+     AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR_BUG, "encoder->Init() failed with error %d\n", res);
+
+@@ -724,7 +731,9 @@ static av_cold int amf_encode_init_av1(AVCodecContext* avctx)
  static const FFCodecDefault defaults[] = {
      { "refs",       "-1"  },
      { "aspect",     "0"   },
@@ -103,7 +191,7 @@ index a572d43..6deb2c5 100644
      { "g",          "-1"  },
      { "qmin",       "-1"  },
      { "qmax",       "-1"  },
-@@ -746,10 +748,12 @@ const FFCodec ff_av1_amf_encoder = {
+@@ -746,10 +755,12 @@ const FFCodec ff_av1_amf_encoder = {
      .init           = amf_encode_init_av1,
      FF_CODEC_RECEIVE_PACKET_CB(ff_amf_receive_packet),
      .close          = ff_amf_encode_close,
@@ -117,10 +205,31 @@ index a572d43..6deb2c5 100644
      .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
      CODEC_PIXFMTS_ARRAY(ff_amf_pix_fmts),
 diff --git a/libavcodec/amfenc_h264.c b/libavcodec/amfenc_h264.c
-index 214fac6..a653905 100644
+index 214fac6..c8d1693 100644
 --- a/libavcodec/amfenc_h264.c
 +++ b/libavcodec/amfenc_h264.c
-@@ -635,7 +635,9 @@ static const FFCodecDefault defaults[] = {
+@@ -32,6 +32,7 @@
+ static const AVOption options[] = {
+     // Static
+     /// Usage
++    { "temporal_layers", "Temporal layers", OFFSET(temporal_layers), AV_OPT_TYPE_INT, { .i64 = 1 }, 1, 2, VE },
+     { "usage",          "Encoder Usage",        OFFSET(usage),  AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY_HIGH_QUALITY, VE, .unit = "usage" },
+     { "transcoding",    "Generic Transcoding",          0,      AV_OPT_TYPE_CONST, { .i64 = AMF_VIDEO_ENCODER_USAGE_TRANSCODING       }, 0, 0, VE, .unit = "usage" },
+     { "ultralowlatency","Ultra low latency usecase",    0,      AV_OPT_TYPE_CONST, { .i64 = AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY }, 0, 0, VE, .unit = "usage" },
+@@ -553,6 +554,12 @@ static av_cold int amf_encode_init_h264(AVCodecContext *avctx)
+     ctx->query_timeout_supported = res == AMF_OK && var.int64Value;
+
+     // Initialize Encoder
++    if (ctx->temporal_layers > 1) {
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_MAX_NUM_TEMPORAL_LAYERS, ctx->temporal_layers);
++        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF max temporal layers failed: %d\n", res);
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_NUM_TEMPORAL_ENHANCMENT_LAYERS, ctx->temporal_layers);
++        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF temporal layers failed: %d\n", res);
++    }
+     res = ctx->encoder->pVtbl->Init(ctx->encoder, ctx->format, avctx->width, avctx->height);
+     AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR_BUG, "encoder->Init() failed with error %d\n", res);
+
+@@ -635,7 +642,9 @@ static const FFCodecDefault defaults[] = {
      { "aspect",     "0"   },
      { "qmin",       "-1"  },
      { "qmax",       "-1"  },
@@ -131,7 +240,7 @@ index 214fac6..a653905 100644
      { "g",          "-1"  },
      { "slices",     "1"   },
      { "flags",      "+loop"},
-@@ -657,10 +659,12 @@ const FFCodec ff_h264_amf_encoder = {
+@@ -657,10 +666,12 @@ const FFCodec ff_h264_amf_encoder = {
      .init           = amf_encode_init_h264,
      FF_CODEC_RECEIVE_PACKET_CB(ff_amf_receive_packet),
      .close          = ff_amf_encode_close,
@@ -145,10 +254,31 @@ index 214fac6..a653905 100644
      .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE |
                        FF_CODEC_CAP_INIT_CLEANUP,
 diff --git a/libavcodec/amfenc_hevc.c b/libavcodec/amfenc_hevc.c
-index 4e280fc..42a98fc 100644
+index 4e280fc..5fb6ceb 100644
 --- a/libavcodec/amfenc_hevc.c
 +++ b/libavcodec/amfenc_hevc.c
-@@ -561,7 +561,9 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
+@@ -30,6 +30,7 @@
+ #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
+
+ static const AVOption options[] = {
++    { "temporal_layers", "Temporal layers", OFFSET(temporal_layers), AV_OPT_TYPE_INT, { .i64 = 1 }, 1, 2, VE },
+     { "usage",                   "Set the encoding usage",       OFFSET(usage), AV_OPT_TYPE_INT,   {.i64 = -1 }, -1, AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY_HIGH_QUALITY, VE, .unit = "usage" },
+     { "transcoding",             "Generic Transcoding",                      0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_HEVC_USAGE_TRANSCODING               }, 0, 0, VE, .unit = "usage" },
+     { "ultralowlatency",         "Ultra low latency usecase",                0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY         }, 0, 0, VE, .unit = "usage" },
+@@ -485,6 +486,12 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
+     ctx->query_timeout_supported = res == AMF_OK && var.int64Value;
+
+     // init encoder
++    if (ctx->temporal_layers > 1) {
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_MAX_NUM_TEMPORAL_LAYERS, ctx->temporal_layers);
++        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF max temporal layers failed: %d\n", res);
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_NUM_TEMPORAL_LAYERS, ctx->temporal_layers);
++        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOSYS), "AMF temporal layers failed: %d\n", res);
++    }
+     res = ctx->encoder->pVtbl->Init(ctx->encoder, ctx->format, avctx->width, avctx->height);
+     AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR_BUG, "encoder->Init() failed with error %d\n", res);
+
+@@ -561,7 +568,9 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
  static const FFCodecDefault defaults[] = {
      { "refs",       "-1"  },
      { "aspect",     "0"   },
@@ -159,7 +289,7 @@ index 4e280fc..42a98fc 100644
      { "g",          "-1"  },
      { "slices",     "1"   },
      { "qmin",       "-1"  },
-@@ -584,10 +586,12 @@ const FFCodec ff_hevc_amf_encoder = {
+@@ -584,10 +593,12 @@ const FFCodec ff_hevc_amf_encoder = {
      .init           = amf_encode_init_hevc,
      FF_CODEC_RECEIVE_PACKET_CB(ff_amf_receive_packet),
      .close          = ff_amf_encode_close,
@@ -179,10 +309,10 @@ index 45c9105..99b09ac 100644
 @@ -187,7 +187,8 @@ static int opt_set_init(void *obj, const char *name, int search_flags,
          return AVERROR(EINVAL);
      }
- 
+
 -    if (!(o->flags & AV_OPT_FLAG_RUNTIME_PARAM)) {
 +    // A fake object has no instance state to check during option validation.
 +    if (tgt && !(o->flags & AV_OPT_FLAG_RUNTIME_PARAM)) {
          unsigned *state_flags = NULL;
          const AVClass *class;
- 
+
