@@ -32,6 +32,7 @@ func main() {
 	var (
 		configPath = flag.String("config", "", "settings file (default: user config directory/urdp/settings.json)")
 		addr       = flag.String("addr", ":8000", "HTTP listen address")
+		advertise  = flag.Bool("advertise", true, "announce this server on private LANs via Bonjour")
 		fps        = flag.Int("fps", 60, "capture/encode frame rate")
 		bitrate    = flag.Int("bitrate", 20000, "maximum video bitrate in kbps")
 		keyint     = flag.Int("keyint", 30, "seconds between periodic keyframes (they're also sent whenever a viewer reports loss)")
@@ -168,6 +169,9 @@ func main() {
 		log.Printf("warning: no -password set; anyone who can reach this port controls this machine")
 	}
 	hs := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	if *advertise {
+		go advertiseLAN(ln.Addr().(*net.TCPAddr))
+	}
 	log.Fatal(hs.Serve(ln))
 }
 

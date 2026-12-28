@@ -31,6 +31,16 @@ URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; all
 - Open **⌨** on desktop or **Keys** on mobile in the stream toolbar to type with a mouse or touchscreen. Tap one or more modifiers, then a key to send a shortcut. Tap a modifier again to release it. The keyboard shows Win, Super, or Command and Option based on the host OS. The labels assume US QWERTY and the host applies its active layout.
 - Add `?probe` when viewing the same machine's desktop to measure capture→display latency in the browser (see below).
 
+## Find a host on Apple TV
+
+Open **Add Server → Nearby Servers** to pick a computer on the same LAN.
+urdp announces its name and HTTP port via Bonjour (`_urdp._tcp`) by default on
+multicast interfaces with a private address matching the listener. Use
+`-advertise=false` to opt out. Shared Wi-Fi and virtual networks can qualify too.
+Only run on trusted networks, since anyone who can reach a passwordless host
+can control it. Verify the address before entering a password. Save checks and
+stores the numeric address, so add it again if DHCP changes it.
+
 ## AI agents (MCP)
 
 urdp serves an [MCP](https://modelcontextprotocol.io) endpoint at `/mcp`, so an agent can see and drive the host. Turn it off with `-mcp=false`.

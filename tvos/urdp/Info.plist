@@ -52,6 +52,10 @@
 	<string>urdp only receives video from your computer; it doesn't use a camera.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>urdp only plays audio from your computer; it doesn't use a microphone.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_urdp._tcp</string>
+	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>urdp connects to remote desktop hosts on your network.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
