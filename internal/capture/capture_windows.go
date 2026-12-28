@@ -18,11 +18,12 @@ import (
 var dpiOnce sync.Once
 
 type windowsSource struct {
-	mu     sync.Mutex
-	native *C.capture_native
-	id     uint64
-	bounds image.Rectangle
-	frame  Frame
+	mu       sync.Mutex
+	native   *C.capture_native
+	id       uint64
+	boundsMu sync.Mutex
+	bounds   image.Rectangle
+	frame    Frame
 }
 
 func captureError(op string, hr C.long) error {
@@ -55,9 +56,13 @@ func (s *windowsSource) resize() error {
 	if hr := C.capture_bounds(s.native, &r); hr < 0 {
 		return captureError("capture bounds", hr)
 	}
+	s.boundsMu.Lock()
+	defer s.boundsMu.Unlock()
 	s.bounds = image.Rect(int(r.x), int(r.y), int(r.x+r.w), int(r.y+r.h))
 	return nil
 }
+
+func (s *windowsSource) Wake() { C.capture_wake(s.native) }
 
 // WGC can fall back to synchronous GDI after a device failure.
 func (s *windowsSource) EventDriven() bool {
@@ -177,8 +182,8 @@ func cbool(b bool) C.int {
 	return 0
 }
 func (s *windowsSource) Bounds() image.Rectangle {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.boundsMu.Lock()
+	defer s.boundsMu.Unlock()
 	return s.bounds
 }
 func (s *windowsSource) WindowID() uint64 { return s.id }

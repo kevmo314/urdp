@@ -88,6 +88,13 @@ func TestWindowCapture(t *testing.T) {
 	if d := time.Since(start); d < 80*time.Millisecond {
 		t.Errorf("idle capture returned after %v, want ~100ms", d)
 	}
+	timer := time.AfterFunc(10*time.Millisecond, src.(*x11Source).Wake)
+	defer timer.Stop()
+	startWake := time.Now()
+	if _, changed, err := src.Capture(time.Second); err != nil || changed || time.Since(startWake) > 500*time.Millisecond {
+		t.Fatalf("wake: changed=%v err=%v elapsed=%v", changed, err, time.Since(startWake))
+	}
+
 	exec.Command("xdotool", "windowsize", FormatID(win.ID), "500", "300").Run()
 	if _, changed, err := src.Capture(time.Second); err != nil || !changed {
 		t.Errorf("capture after resize: changed=%v err=%v", changed, err)

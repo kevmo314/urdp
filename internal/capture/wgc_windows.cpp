@@ -172,7 +172,7 @@ extern "C" HRESULT capture_wgc_open(HWND hwnd, ID3D11Device *device, capture_wgc
         if (SUCCEEDED(s->session.As(&border)))
             border->put_IsBorderRequired(false);
         // Let FrameArrived follow the compositor. The default WGC throttle
-        // can skip refreshes even at 60 Hz. URDP caps consumption separately.
+        // can skip refreshes even at 60 Hz.
         ComPtr<CaptureSession5> pacing;
         if (SUCCEEDED(s->session->QueryInterface(
                 iidCaptureSession5, reinterpret_cast<void **>(pacing.GetAddressOf()))))
@@ -201,7 +201,7 @@ extern "C" HRESULT capture_wgc_open(HWND hwnd, ID3D11Device *device, capture_wgc
     *out = s;
     return S_OK;
 }
-extern "C" HRESULT capture_wgc_frame(capture_wgc *s, unsigned int timeout_ms, int64_t *present,
+extern "C" HRESULT capture_wgc_frame(capture_wgc *s, HANDLE wake, unsigned int timeout_ms, int64_t *present,
                                      ID3D11Texture2D **texture, D3D11_BOX *box) {
     Apartment apartment;
     if (FAILED(apartment.hr))
@@ -222,8 +222,9 @@ extern "C" HRESULT capture_wgc_frame(capture_wgc *s, unsigned int timeout_ms, in
         ULONGLONG now = GetTickCount64();
         if (now >= deadline)
             return S_FALSE;
-        DWORD result = WaitForSingleObject(s->arrived->event, (DWORD)(deadline - now));
-        if (result == WAIT_TIMEOUT)
+        HANDLE events[] = {s->arrived->event, wake};
+        DWORD result = WaitForMultipleObjects(2, events, FALSE, (DWORD)(deadline - now));
+        if (result == WAIT_TIMEOUT || result == WAIT_OBJECT_0 + 1)
             return S_FALSE;
         if (result == WAIT_FAILED)
             return HRESULT_FROM_WIN32(GetLastError());

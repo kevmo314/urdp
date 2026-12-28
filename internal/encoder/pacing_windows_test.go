@@ -48,7 +48,6 @@ func TestWindowsPresentPacing(t *testing.T) {
 	start := time.Now()
 	count := 0
 	for time.Since(start) < 4*time.Second {
-		a := time.Now()
 		f, changed, err := src.Capture(interval)
 		b := time.Now()
 		if err != nil {

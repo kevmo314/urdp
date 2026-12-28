@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kevmo314/urdp/internal/encoder"
@@ -838,4 +839,28 @@ func TestLinkRejectedFrame(t *testing.T) {
 	if _, key := l.plan(true, false); !key {
 		t.Error("no keyframe afterwards")
 	}
+}
+
+func (l *frameLink) ready() bool { ok, _ := l.admission(); return ok }
+
+func TestLinkDrainWakesCapture(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l, _ := newFrameLink(5_000_000)
+		defer l.close()
+		var backlog atomic.Int64
+		backlog.Store(maxBacklog)
+		l.attach(simConn{backlog: &backlog})
+		ready := make(chan bool, 1)
+		go func() { ready <- l.waitReady(nil) }()
+		synctest.Wait()
+		if len(ready) != 0 {
+			t.Fatal("capture admitted while backed up")
+		}
+		backlog.Store(0)
+		l.notify()
+		synctest.Wait()
+		if len(ready) == 0 || !<-ready {
+			t.Fatal("drain did not resume capture")
+		}
+	})
 }

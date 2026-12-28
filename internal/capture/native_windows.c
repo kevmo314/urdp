@@ -25,7 +25,7 @@ struct capture_native {
     capture_native **outputs;
     int output_count, next_output;
     unsigned char *composite;
-    HANDLE poll_timer;
+    HANDLE poll_timer, wake;
     int full_update;
     UINT move_bytes, dirty_bytes;
     capture_rect rect;
@@ -407,7 +407,8 @@ long capture_open(uint64_t hwnd, capture_native **out) {
     }
     if (hwnd) {
         hr = create_device(NULL, &s->device, &s->context);
-        if (SUCCEEDED(hr))
+        s->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (SUCCEEDED(hr) && s->wake)
             capture_wgc_open(s->hwnd, s->device, &s->wgc);
     }
     *out = s;
@@ -651,6 +652,9 @@ static HRESULT texture_frame(capture_native *s, ID3D11Texture2D *texture, const 
 }
 static HRESULT composite_frame(capture_native *s, unsigned int timeout_ms);
 static long frame(capture_native *s, capture_image *image, unsigned int timeout_ms);
+void capture_wake(capture_native *s) {
+    if (s->wake) SetEvent(s->wake);
+}
 int capture_event_driven(capture_native *s) {
     return !s->hwnd || s->wgc != NULL;
 }
@@ -661,7 +665,10 @@ long capture_frame(capture_native *s, capture_image *image, unsigned int timeout
     // re-init below then duplicates Winlogon; switching back does the same
     // for Default. Opening Winlogon needs SYSTEM (see windesk.h).
     windesk_scope d = windesk_enter();
-    long hr = frame(s, image, timeout_ms);
+    // DXGI has no cancel handle. Bound shutdown there and revalidate a
+    // captured HWND periodically even when DWM stops sending frames.
+    unsigned limit = s->wgc && !s->direct ? 1000 : 50;
+    long hr = frame(s, image, timeout_ms < limit ? timeout_ms : limit);
     windesk_leave(d);
     image->present = s->present;
     return hr;
@@ -707,7 +714,7 @@ static long frame(capture_native *s, capture_image *image, unsigned int timeout_
             ID3D11Texture2D *texture = NULL;
             D3D11_BOX box;
             int64_t present = 0;
-            hr = capture_wgc_frame(s->wgc, timeout_ms, &present, &texture, &box);
+            hr = capture_wgc_frame(s->wgc, s->wake, timeout_ms, &present, &texture, &box);
             if (hr == S_OK) {
                 s->present = present ? present : capture_now_100ns();
                 s->rect.w = box.right - box.left;
@@ -888,6 +895,7 @@ void capture_close(capture_native *s) {
     dx_reader_close(s->reader);
     free(s->outputs);
     free(s->composite);
+    if (s->wake) CloseHandle(s->wake);
     if (s->poll_timer)
         CloseHandle(s->poll_timer);
     capture_wgc_close(s->wgc);
