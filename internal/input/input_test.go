@@ -1,6 +1,7 @@
 package input
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"slices"
@@ -157,5 +158,24 @@ func TestRelativeWindow(t *testing.T) {
 	}
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("got %v want %v", r.calls, want)
+	}
+}
+
+// stuck can't move the pointer, as when Windows refuses to.
+type stuck struct{ recorder }
+
+func (s *stuck) MouseMove(x, y int) error { return errors.New("no") }
+
+func TestButtonsWhenThePointerCannotMove(t *testing.T) {
+	rec := &stuck{}
+	d := &Dispatcher{Inj: rec, Bounds: func() image.Rectangle { return image.Rect(0, 0, 10, 10) }}
+	for _, m := range []string{`{"t":"d","b":0,"x":0.5,"y":0.5}`, `{"t":"u","b":0,"x":0.5,"y":0.5}`} {
+		if err := d.Handle([]byte(m)); err == nil {
+			t.Errorf("%s: the failed move went unreported", m)
+		}
+	}
+	// A press must not land elsewhere, but a release has to go through.
+	if want := []string{"button 0 false"}; !slices.Equal(rec.calls, want) {
+		t.Errorf("calls %q, want %q", rec.calls, want)
 	}
 }

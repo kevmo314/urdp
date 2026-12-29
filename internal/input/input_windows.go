@@ -19,7 +19,17 @@ static void input_dpi(void) {
 // input reach UAC's secure prompt and the lock screen (see windesk.h).
 static DWORD input_move(int x, int y) {
     windesk_scope d = windesk_enter();
-    DWORD err = SetCursorPos(x, y) ? 0 : GetLastError();
+    DWORD err = 0;
+    SetLastError(0);
+    if (!SetCursorPos(x, y)) {
+        // It can fail without giving a reason, which must not look like success.
+        err = GetLastError();
+        POINT p;
+        if (GetCursorPos(&p) && p.x == x && p.y == y)
+            err = 0;
+        else if (!err)
+            err = ERROR_ACCESS_DENIED;
+    }
     windesk_leave(d);
     return err;
 }

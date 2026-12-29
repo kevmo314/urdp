@@ -766,6 +766,7 @@ async function loadTree() {
   const get = (u) => fetch(u).then((r) => (r.ok ? r.json() : [])).catch(() => []);
   let [info, displays, windows] = await Promise.all([get('/api/info'), get('/api/displays'), get('/api/windows')]);
   if (info.hostname) document.getElementById('host').textContent = info.hostname;
+  document.getElementById('admin-warning').hidden = !info.needsAdmin;
   applyInfo(info);
 
   const groups = new Map();

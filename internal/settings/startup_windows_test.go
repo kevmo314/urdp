@@ -39,6 +39,7 @@ func TestStartupStripsInternalFlags(t *testing.T) {
 		{"-boot-service", "-addr", ":8000", "-config", "old.json"},
 		{"--boot-service=true", "-addr", ":8000", "-boot-worker"},
 		{"-startup-action", "enable", "-addr", ":8000"},
+		InstallArgs([]string{exe, "install", "-addr", ":8000"})[1:],
 		{"--startup-action=disable", "--boot-worker=true", "-addr", ":8000"},
 	} {
 		got, err := windows.DecomposeCommandLine(startupCommand(exe, args, config))

@@ -383,7 +383,10 @@ func (s *Server) handleWindows(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	host, _ := os.Hostname()
-	writeJSON(w, map[string]any{"hostname": host, "os": runtime.GOOS, "codecs": encoder.Codecs(s.cfg.Encoder)})
+	writeJSON(w, map[string]any{
+		"hostname": host, "os": runtime.GOOS, "codecs": encoder.Codecs(s.cfg.Encoder),
+		"needsAdmin": settings.NeedsAdmin(),
+	})
 }
 
 func (s *Server) handleDisplays(w http.ResponseWriter, r *http.Request) {

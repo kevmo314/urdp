@@ -3,6 +3,7 @@ package input
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"math"
@@ -143,13 +144,16 @@ func (d *Dispatcher) Apply(e Event) error {
 		if down && d.WindowID != 0 {
 			_ = d.Inj.Focus(d.WindowID)
 		}
+		var moved error
 		if !e.Relative {
-			if err := d.Inj.MouseMove(d.point(e.X, e.Y)); err != nil {
-				return err
+			// Never press in the wrong place, but always let go: a button left
+			// down would turn the next moves into a drag.
+			if moved = d.Inj.MouseMove(d.point(e.X, e.Y)); moved != nil && down {
+				return moved
 			}
 		}
 		d.buttons[e.B] = down
-		return d.Inj.MouseButton(e.B, down)
+		return errors.Join(moved, d.Inj.MouseButton(e.B, down))
 	case "w":
 		// Browsers report ~100-120px per notch; accumulate fractional
 		// scrolling (trackpads) until a full notch is reached.

@@ -12,10 +12,14 @@ import (
 // file without delete sharing. Keep the original intact and retry the rename;
 // permanent permission errors still return within one second.
 func replaceFile(from, to string) error {
+	return retryLocked(func() error { return os.Rename(from, to) })
+}
+
+func retryLocked(f func() error) error {
 	deadline := time.Now().Add(time.Second)
 	delay := 10 * time.Millisecond
 	for {
-		err := os.Rename(from, to)
+		err := f()
 		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) &&
 			!errors.Is(err, windows.ERROR_SHARING_VIOLATION) &&
 			!errors.Is(err, windows.ERROR_LOCK_VIOLATION) {

@@ -60,7 +60,8 @@ html.native #display > * { object-fit: fill; }
 #stream-panel h2 { margin: 14px 0 8px; color: #91adcb; font: 600 11px system-ui; letter-spacing: .08em; text-transform: uppercase; }
 #stream-panel label { display: grid; grid-template-columns: 43% 57%; align-items: center; margin-block: 5px; }
 #stream-panel label:has(select[hidden]) { display: none; }
-#codec-warning { color: #ffcb86; }
+#codec-warning, #admin-warning { color: #ffcb86; }
+#admin-warning { margin: 8px 0; max-width: 72ch; }
 #stream-panel select { width: 100%; min-width: 0; text-overflow: ellipsis; }
 #stream-panel details { margin-top: 14px; border-block: 1px solid #ffffff1c; }
 #stream-panel summary { cursor: pointer; padding: 11px 0; }

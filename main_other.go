@@ -2,4 +2,16 @@
 
 package main
 
-func platformCommand() bool { return false }
+import (
+	"log"
+
+	"github.com/kevmo314/urdp/internal/settings"
+)
+
+func platformCommand() bool {
+	handled, err := settings.StartupCommand()
+	if err != nil {
+		log.Fatal(err)
+	}
+	return handled
+}
