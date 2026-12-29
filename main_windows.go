@@ -16,6 +16,9 @@ var installDrivers = flag.Bool("install-drivers", false, "install bundled Window
 var uninstallDrivers = flag.Bool("uninstall-drivers", false, "remove drivers installed by urdp; retain pre-existing devices")
 var driverLog = flag.String("driver-log", "", "internal elevated driver setup log")
 
+// platformArgs turns "urdp install [flags]" into the flags for it.
+func platformArgs(args []string) []string { return settings.InstallArgs(args) }
+
 func platformCommand() bool {
 	handled, err := settings.StartupCommand()
 	if err != nil {

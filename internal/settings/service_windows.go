@@ -1,7 +1,6 @@
 package settings
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -17,34 +16,19 @@ import (
 var (
 	bootService   = flag.Bool("boot-service", false, "internal Windows boot service")
 	bootWorker    = flag.Bool("boot-worker", false, "internal Windows console worker")
-	startupAction = flag.String("startup-action", "", "internal elevated boot startup setup")
+	startupAction = flag.String("startup-action", "", "internal elevated service setup")
 )
 
 // StartupCommand is called after flag.Parse, before initializing the server.
 func StartupCommand() (bool, error) {
 	if *startupAction != "" {
-		if *startupAction != "enable" && *startupAction != "disable" {
-			return true, errors.New("invalid startup action")
-		}
-		if !windows.GetCurrentProcessToken().IsElevated() {
-			return true, errors.New("boot startup setup requires administrator rights")
-		}
-		config := flag.Lookup("config").Value.String()
-		startup, err := PlatformStartup(config)
-		if err != nil {
-			return true, err
-		}
-		return true, startup.(*windowsStartup).setService(*startupAction == "enable")
+		return true, runStartupAction(*startupAction)
 	}
 	if !*bootService && !*bootWorker {
 		return false, nil
 	}
 	// SCM has no terminal. Keep diagnostics from both supervisor and worker.
-	dir := filepath.Join(os.Getenv("ProgramData"), "urdp")
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return true, err
-	}
-	out, err := os.OpenFile(filepath.Join(dir, "startup.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	out, err := openLog()
 	if err != nil {
 		return true, err
 	}
@@ -54,6 +38,17 @@ func StartupCommand() (bool, error) {
 	}
 	defer out.Close()
 	return true, svc.Run(serviceName, &consoleService{})
+}
+
+func logPath() string {
+	return filepath.Join(os.Getenv("ProgramData"), "urdp", "startup.log")
+}
+
+func openLog() (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(logPath()), 0755); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(logPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 }
 
 type consoleService struct{}

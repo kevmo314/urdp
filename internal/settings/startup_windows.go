@@ -26,6 +26,11 @@ func PlatformStartup(configPath string) (Startup, error) {
 	if err != nil {
 		return nil, err
 	}
+	return startupFor(exe, configPath), nil
+}
+
+// startupFor runs exe at startup with this process's arguments.
+func startupFor(exe, configPath string) *windowsStartup {
 	args := append([]string(nil), os.Args[1:]...)
 	// A service does not inherit the interactive user's environment. Carry the
 	// effective password into its arguments so boot startup keeps authentication.
@@ -38,7 +43,7 @@ func PlatformStartup(configPath string) (Startup, error) {
 	if password := flag.Lookup("password"); !explicitPassword && password != nil && password.Value.String() != "" {
 		args = append(args, "-password", password.Value.String())
 	}
-	return &windowsStartup{command: startupCommand(exe, args, configPath)}, nil
+	return &windowsStartup{command: startupCommand(exe, args, configPath)}
 }
 
 func startupCommand(exe string, args []string, configPath string) string {
@@ -93,11 +98,21 @@ func (s *windowsStartup) Set(enabled bool) error {
 		if err := s.setService(enabled); err != nil {
 			return err
 		}
-	} else if err := s.elevate(enabled); err != nil {
-		return err
+	} else {
+		action := "disable"
+		if enabled {
+			action = "enable"
+		}
+		if err := s.elevate(action); err != nil {
+			return err
+		}
 	}
-	// Remove the old per-user sign-in entry in the original caller's profile,
-	// including when UAC was approved with a different administrator account.
+	return removeRunKey()
+}
+
+// removeRunKey removes the old per-user sign-in entry in the original caller's
+// profile, including when UAC was approved with a different administrator account.
+func removeRunKey() error {
 	key, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.SET_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
 		return nil

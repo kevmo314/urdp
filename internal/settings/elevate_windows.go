@@ -26,14 +26,11 @@ type shellExecuteInfo struct {
 	Process    windows.Handle
 }
 
-func (s *windowsStartup) elevate(enabled bool) error {
+// elevate runs a -startup-action as administrator and waits for it.
+func (s *windowsStartup) elevate(action string) error {
 	args, err := windows.DecomposeCommandLine(s.command)
 	if err != nil {
 		return err
-	}
-	action := "disable"
-	if enabled {
-		action = "enable"
 	}
 	params := windows.ComposeCommandLine(append([]string{"-startup-action", action}, args[1:]...))
 	info := shellExecuteInfo{
@@ -46,7 +43,7 @@ func (s *windowsStartup) elevate(enabled bool) error {
 	info.Size = uint32(unsafe.Sizeof(info))
 	ok, _, callErr := windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW").Call(uintptr(unsafe.Pointer(&info)))
 	if ok == 0 {
-		return fmt.Errorf("administrator approval for boot startup: %w", callErr)
+		return fmt.Errorf("administrator approval: %w", callErr)
 	}
 	defer windows.CloseHandle(info.Process)
 	if _, err := windows.WaitForSingleObject(info.Process, windows.INFINITE); err != nil {
@@ -57,7 +54,7 @@ func (s *windowsStartup) elevate(enabled bool) error {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("boot startup setup failed (exit %d); run urdp as administrator to see the error", code)
+		return fmt.Errorf("%s failed (exit %d); see %s", action, code, logPath())
 	}
 	return nil
 }

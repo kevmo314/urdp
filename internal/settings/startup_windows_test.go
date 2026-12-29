@@ -39,6 +39,7 @@ func TestStartupStripsInternalFlags(t *testing.T) {
 		{"-boot-service", "-addr", ":8000", "-config", "old.json"},
 		{"--boot-service=true", "-addr", ":8000", "-boot-worker"},
 		{"-startup-action", "enable", "-addr", ":8000"},
+		InstallArgs([]string{exe, "install", "-addr", ":8000"})[1:],
 		{"--startup-action=disable", "--boot-worker=true", "-addr", ":8000"},
 	} {
 		got, err := windows.DecomposeCommandLine(startupCommand(exe, args, config))
@@ -106,5 +107,18 @@ func TestPlatformStartupPreservesPassword(t *testing.T) {
 				t.Fatalf("got %d password arguments, want 1", count)
 			}
 		})
+	}
+}
+
+func TestInstallArgs(t *testing.T) {
+	for _, tc := range []struct{ args, want []string }{
+		{[]string{"urdp"}, []string{"urdp"}},
+		{[]string{"urdp", "-password", "install"}, []string{"urdp", "-password", "install"}},
+		{[]string{"urdp", "install", "-addr", ":1"}, []string{"urdp", "-startup-action", "install", "-addr", ":1"}},
+		{[]string{"urdp", "uninstall"}, []string{"urdp", "-startup-action", "uninstall"}},
+	} {
+		if got := InstallArgs(tc.args); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("InstallArgs(%q) = %q, want %q", tc.args, got, tc.want)
+		}
 	}
 }

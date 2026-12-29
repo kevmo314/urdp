@@ -48,6 +48,7 @@ func main() {
 		screen     = flag.String("screen", "", "Linux: start a monitorless X server of this size, e.g. 1920x1080, and stream it")
 		usb        = flag.Bool("usb", false, "experimental: let viewers attach their USB devices (WebUSB) to this host via USB/IP")
 	)
+	os.Args = platformArgs(os.Args)
 	flag.Parse()
 
 	if platformCommand() {
