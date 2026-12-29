@@ -22,7 +22,7 @@ function render(state) {
   startup.checked = state.startOnStartup;
   startupSupported = state.startupSupported;
   startup.disabled = !startupSupported;
-  if (!startupSupported) document.getElementById('startup-hint').textContent = 'Automatic startup is currently supported on Windows only.';
+  if (!startupSupported) document.getElementById('startup-hint').textContent = 'On Linux and macOS, run “urdp install” on the host to start urdp automatically.';
   const overrides = document.getElementById('overrides');
   overrides.hidden = !state.overrides?.length;
   overrides.textContent = `Command-line options override saved defaults: ${(state.overrides || []).join(', ')}. Remove these options when launching urdp to use the saved values.`;

@@ -32,7 +32,7 @@ func (s *windowsStartup) elevate(action string) error {
 	if err != nil {
 		return err
 	}
-	params := windows.ComposeCommandLine(append([]string{"-startup-action", action}, args[1:]...))
+	params := windows.ComposeCommandLine(append([]string{"-startup-action", "elevated-" + action}, args[1:]...))
 	info := shellExecuteInfo{
 		Mask:       0x00000040 | 0x00000400, // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI
 		Verb:       windows.StringToUTF16Ptr("runas"),

@@ -385,7 +385,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	host, _ := os.Hostname()
 	writeJSON(w, map[string]any{
 		"hostname": host, "os": runtime.GOOS, "codecs": encoder.Codecs(s.cfg.Encoder),
-		"needsAdmin": input.NeedsAdmin(),
+		"needsAdmin": settings.NeedsAdmin(),
 	})
 }
 

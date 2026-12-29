@@ -17,6 +17,10 @@ const (
 	runKey      = `Software\Microsoft\Windows\CurrentVersion\Run`
 )
 
+// NeedsAdmin reports whether Windows keeps this process's input from windows
+// that run as administrator. It drops such clicks and keys without an error.
+func NeedsAdmin() bool { return !windows.GetCurrentProcessToken().IsElevated() }
+
 type windowsStartup struct{ command string }
 
 // PlatformStartup keeps the absolute settings path and server arguments when

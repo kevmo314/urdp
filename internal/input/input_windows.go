@@ -17,35 +17,19 @@ static void input_dpi(void) {
 // Injection goes to the desktop the calling thread is on, so each call
 // joins the input desktop first: with urdp running as SYSTEM that lets
 // input reach UAC's secure prompt and the lock screen (see windesk.h).
-static int input_at(int x, int y) {
-    POINT p;
-    return GetCursorPos(&p) && p.x == x && p.y == y;
-}
-// SetCursorPos now and then fails without a reason (it leaves a stale error
-// code), so check where the pointer is and try an injected move as well.
-static DWORD input_move_here(int x, int y) {
-    SetLastError(0);
-    if (SetCursorPos(x, y) || input_at(x, y))
-        return 0;
-    DWORD err = GetLastError();
-    int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (width > 0 && height > 0 && x >= left && y >= top && x < left + width && y < top + height) {
-        // Rounded up: Windows rounds the pixel it derives from this down.
-        INPUT in = {0};
-        in.type = INPUT_MOUSE;
-        in.mi.dx = (LONG)(((int64_t)(x - left) * 65536 + width - 1) / width);
-        in.mi.dy = (LONG)(((int64_t)(y - top) * 65536 + height - 1) / height);
-        in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        // Injected moves are applied in order with the click that follows.
-        if (SendInput(1, &in, sizeof(in)) == 1)
-            return 0;
-    }
-    return err ? err : ERROR_ACCESS_DENIED;
-}
 static DWORD input_move(int x, int y) {
     windesk_scope d = windesk_enter();
-    DWORD err = input_move_here(x, y);
+    DWORD err = 0;
+    SetLastError(0);
+    if (!SetCursorPos(x, y)) {
+        // It can fail without giving a reason, which must not look like success.
+        err = GetLastError();
+        POINT p;
+        if (GetCursorPos(&p) && p.x == x && p.y == y)
+            err = 0;
+        else if (!err)
+            err = ERROR_ACCESS_DENIED;
+    }
     windesk_leave(d);
     return err;
 }

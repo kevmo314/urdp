@@ -14,9 +14,8 @@ import (
 )
 
 var (
-	bootService   = flag.Bool("boot-service", false, "internal Windows boot service")
-	bootWorker    = flag.Bool("boot-worker", false, "internal Windows console worker")
-	startupAction = flag.String("startup-action", "", "internal elevated service setup")
+	bootService = flag.Bool("boot-service", false, "internal Windows boot service")
+	bootWorker  = flag.Bool("boot-worker", false, "internal Windows console worker")
 )
 
 // StartupCommand is called after flag.Parse, before initializing the server.

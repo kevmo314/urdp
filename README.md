@@ -27,19 +27,6 @@ Download a [prebuilt binary](https://github.com/kevmo314/urdp/releases) for your
 URDP_PASSWORD=hunter2 ./urdp -hosts desk.example.com   # require a password; allow that hostname
 ```
 
-### Run as a Windows service
-
-Windows keeps the clicks and keys of ordinary programs from apps that run as administrator. To control those, UAC prompts and the lock screen, install urdp as a service:
-
-```sh
-urdp.exe install -addr :8000    # flags after "install" are the server's
-urdp.exe uninstall              # settings are kept
-```
-
-This asks for administrator approval, copies urdp to `%ProgramFiles%\urdp`, and starts it now and at every boot, before sign-in. Quit any urdp that is already running first. To update, run `install` again from the new `urdp.exe` with the same flags. The log is `%ProgramData%\urdp\startup.log`. Windows doesn't ask about firewall access for services, so allow `%ProgramFiles%\urdp\urdp.exe` yourself if viewers can't connect.
-
-The service runs as SYSTEM: anyone who can open the viewer controls the whole machine. Set `-password`, or only expose it to people you trust.
-
 When streaming a Linux window, clicks go to the position you point at, even if the app hides its cursor. For games that use relative mouse movement, choose **Stream → Input & devices → Capture mouse** in a supported browser. Press **Esc** to release the mouse.
 
 ## Playback benchmark

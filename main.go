@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -48,7 +47,7 @@ func main() {
 		screen     = flag.String("screen", "", "Linux: start a monitorless X server of this size, e.g. 1920x1080, and stream it")
 		usb        = flag.Bool("usb", false, "experimental: let viewers attach their USB devices (WebUSB) to this host via USB/IP")
 	)
-	os.Args = platformArgs(os.Args)
+	os.Args = settings.InstallArgs(os.Args)
 	flag.Parse()
 
 	if platformCommand() {
@@ -73,14 +72,7 @@ func main() {
 	}
 	supervise()
 
-	if *configPath == "" {
-		path, err := settings.DefaultPath()
-		if err != nil {
-			log.Fatal(err)
-		}
-		*configPath = path
-	}
-	path, err := filepath.Abs(*configPath)
+	path, err := settings.Path(*configPath)
 	if err != nil {
 		log.Fatal(err)
 	}
